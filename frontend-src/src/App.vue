@@ -632,7 +632,7 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
        <span class="muted small num">块 {{h.chunk??'—'}}<span v-if="h.score!=null"> · 分 {{(+h.score).toFixed(3)}}</span></span></div>
       <p class="small" style="margin:6px 0 0;white-space:pre-wrap">{{h.text}}</p></div>
      <p v-if="kbQ&&!kbHits.length&&!kbSearching" class="muted small">{{t('无命中（或尚未搜索）。')}}</p></div>
-    <div class="grid" style="margin-bottom:14px;grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">
+    <div class="grid" style="margin-bottom:14px;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr))">
      <div class="card"><h3>{{t('导入文档')}}</h3>
       <div class="field"><label>{{t('标题')}}</label><input class="inp" v-model="kbImport.title" placeholder="文档标题"></div>
       <div class="row">
@@ -681,7 +681,7 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
      <select class="inp" style="width:170px" v-model="wikiTag">
       <option value="">{{t('全部标签')}}</option><option v-for="tag in wikiTags" :key="tag" :value="tag">{{tag}}</option></select>
     </div>
-    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">
+    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr))">
      <div v-for="w in wikiShown" :key="w.id" class="card">
       <div class="row"><b style="flex:1">{{w.title}}</b>
        <span v-if="w.category" class="chip info">{{w.category}}</span>
@@ -950,7 +950,7 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
 </template>
 <style scoped>
 .chatpage{height:calc(100dvh - 150px);min-height:480px}
-@media(max-width:820px){.chatpage{height:calc(100dvh - 210px)}}
+@media(max-width:820px){.chatpage{height:calc(100dvh - 196px);min-height:300px}}
 .savebar{position:sticky;bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
  background:var(--glass);backdrop-filter:blur(14px);border:1px solid var(--line);
  border-radius:14px;padding:10px 12px;margin-top:14px;box-shadow:var(--shadow);z-index:5}

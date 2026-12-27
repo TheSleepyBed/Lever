@@ -1,5 +1,5 @@
 <script setup>
-import {computed,ref,watch,onMounted,onBeforeUnmount} from 'vue'
+import {computed,ref,watch,onMounted,onBeforeUnmount,nextTick} from 'vue'
 import {VueFlow,Background,Controls,MiniMap} from '@xyflow/vue'
 import '@xyflow/vue/dist/style.css'
 import NodeCard from './NodeCard.vue'
@@ -26,23 +26,27 @@ const dragging=ref(null)
 const dockVertical=computed(()=>dock.value.edge==='left'||dock.value.edge==='right')
 const expandBack=computed(()=>dockVertical.value
  ?dock.value.along>wrapSize.value.h*.55:dock.value.along>wrapSize.value.w*.55)
+/* Grip centre offset from the dock's leading edge at the halved dock
+   size (padding 5 + grip 15/2 ≈ 14). */
+const GRIP_OFF=14
 const dockStyle=computed(()=>{
  if(dragging.value)return{left:dragging.value.x+'px',top:dragging.value.y+'px',
-  transform:'translate(-50%,-26px)'}
- const lim=(dockVertical.value?wrapSize.value.h:wrapSize.value.w)-36
- const a=Math.max(36,Math.min(dock.value.along,lim)),s={[dock.value.edge]:'12px'}
- if(dockVertical.value){if(expandBack.value)s.bottom=(wrapSize.value.h-a-26)+'px';else s.top=(a-26)+'px'}
- else if(expandBack.value)s.right=(wrapSize.value.w-a-26)+'px';else s.left=(a-26)+'px'
+  transform:'translate(-50%,-'+GRIP_OFF+'px)'}
+ const lim=(dockVertical.value?wrapSize.value.h:wrapSize.value.w)-24
+ const a=Math.max(24,Math.min(dock.value.along,lim)),s={[dock.value.edge]:'12px'}
+ if(dockVertical.value){if(expandBack.value)s.bottom=(wrapSize.value.h-a-GRIP_OFF)+'px';else s.top=(a-GRIP_OFF)+'px'}
+ else if(expandBack.value)s.right=(wrapSize.value.w-a-GRIP_OFF)+'px';else s.left=(a-GRIP_OFF)+'px'
  return s})
 function persistDock(){localStorage.setItem('pa-dock',JSON.stringify(dock.value))}
-function toggleDock(){dock.value.collapsed=!dock.value.collapsed;persistDock()}
+function toggleDock(){dock.value.collapsed=!dock.value.collapsed;persistDock();
+ if(recipesOpen.value){nextTick(measureDock);setTimeout(measureDock,600)}}
 function dockDragStart(e){
  if(e.button!==undefined&&e.button!==0)return
- e.preventDefault()
+ e.preventDefault();recipesOpen.value=false;menuFor.value=null
  const r=wrapRef.value.getBoundingClientRect()
  const move=ev=>{dragging.value={
-  x:Math.max(32,Math.min(r.width-32,ev.clientX-r.left)),
-  y:Math.max(32,Math.min(r.height-32,ev.clientY-r.top))}}
+  x:Math.max(20,Math.min(r.width-20,ev.clientX-r.left)),
+  y:Math.max(20,Math.min(r.height-20,ev.clientY-r.top))}}
  move(e)
  const up=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up)
   const p=dragging.value;dragging.value=null;if(!p)return
@@ -55,8 +59,8 @@ function dockDragStart(e){
 const pickerStyle=computed(()=>{
  const{w,h}=wrapSize.value,a=dock.value.along,s={}
  const up=dockVertical.value?a>h*.5:dock.value.edge==='bottom'
- if(dock.value.edge==='right')s.right='94px'
- else if(dock.value.edge==='left')s.left='94px'
+ if(dock.value.edge==='right')s.right='var(--dockoff)'
+ else if(dock.value.edge==='left')s.left='var(--dockoff)'
  else s.left=Math.max(12,Math.min(a-320,w-700))+'px'
  if(up)s.bottom='16px';else s.top='16px'
  s.transformOrigin=(dock.value.edge==='right'?'right':dock.value.edge==='left'?'left':'center')
@@ -181,14 +185,205 @@ function stripSecrets(v){
     o[k]=val.split('\n').filter(l=>!/api[_-]?key|password|secret|token|authorization|cookie/i.test(l)).join('\n');continue}
    o[k]=stripSecrets(val)}return o}
  return v}
-function exportRecipe(){
- const recipe=stripSecrets({name:props.nodes.length?'workflow':'',version:1,
+/* Shared recipe JSON for export + library save: same node projection
+   and stripSecrets pass, so a saved recipe is exactly what export
+   would have written. */
+function buildRecipe(name){
+ return stripSecrets({name,version:1,
   nodes:props.nodes.map(n=>({id:n.id,type:n.type,name:n.name,x:n.x,y:n.y,objective:n.objective,preset:n.preset,config:n.config||{},exposed:n.exposed})),
   edges:props.edges,models:props.models.map(m=>m.name),
-  dependencies:props.missing.map(m=>({name:m.name,version:m.version||''}))})
+  dependencies:props.missing.map(m=>({name:m.name,version:m.version||''}))})}
+function exportRecipe(){
+ const recipe=buildRecipe(props.nodes.length?'workflow':'')
  const a=document.createElement('a')
  a.href=URL.createObjectURL(new Blob([JSON.stringify(recipe,null,2)],{type:'application/json'}))
  a.download='recipe.json';a.click();emit('toast','配方已导出（密钥与本机路径已剔除）')}
+/* ===== Saved-recipe library =====
+   Backend: /api/recipes CRUD (see contract). Demo mode mirrors it in
+   localStorage, storing the same preview shape the backend returns.
+   currentRecipe remembers which library entry the canvas came from
+   (loaded / first saved / imported) so Save overwrites it in place. */
+const recipesOpen=ref(false),recipes=ref([]),recipesBusy=ref(false),recipesErr=ref('')
+const currentRecipe=ref(null) /* {id,name} | null */
+const menuFor=ref(null),menuPos=ref({top:0}),renameId=ref(null),renameText=ref('')
+const deleteId=ref(null),recipeBusyId=ref(null),saveBusy=ref(false)
+const saveNameOpen=ref(false),saveNameText=ref('')
+const dockRef=ref(null),panelRef=ref(null),dockRect=ref(null)
+const DEMO_KEY='pa-recipes-demo-v1'
+function demoStore(){
+ let raw=null;try{raw=localStorage.getItem(DEMO_KEY)}catch(_){}
+ if(raw===null){ /* first demo visit: seed two clickable examples */
+  const seed=[
+   {id:'demo-r1',name:'示例 · 研究→汇总',created_at:Date.now()-864e5,updated_at:Date.now()-36e5,
+    preview:{name:'示例 · 研究→汇总',version:1,models:[],dependencies:[],edges:[
+     {from:'a',to:'b',kind:'text'},{from:'b',to:'c',kind:'envelope'}],nodes:[
+     {id:'a',type:'search',name:'联网查资料',x:60,y:170,objective:'搜索主题的官方说明',preset:'researcher',config:{},exposed:true},
+     {id:'b',type:'llm',name:'提炼要点',x:380,y:170,objective:'把资料提炼成要点清单',preset:'analyst',config:{},exposed:true},
+     {id:'c',type:'file',name:'产出报告',x:700,y:170,objective:'汇总成 Markdown 报告',preset:'writer',config:{},exposed:false}]}},
+   {id:'demo-r2',name:'示例 · 定时晨报',created_at:Date.now()-1728e5,updated_at:Date.now()-72e5,
+    preview:{name:'示例 · 定时晨报',version:1,models:[],dependencies:[],edges:[
+     {from:'a',to:'b',kind:'envelope'}],nodes:[
+     {id:'a',type:'schedule',name:'每天 9 点',x:60,y:170,objective:'0 9 * * *',preset:'cron',config:{cron:'0 9 * * *'},exposed:true},
+     {id:'b',type:'llm',name:'写晨报',x:400,y:170,objective:'汇总昨日任务写成晨报',preset:'writer',config:{},exposed:true}]}}]
+  try{localStorage.setItem(DEMO_KEY,JSON.stringify(seed))}catch(_){}
+  return seed}
+ try{const v=JSON.parse(raw);return Array.isArray(v)?v:[]}catch(_){return[]}}
+function demoWrite(list){try{localStorage.setItem(DEMO_KEY,JSON.stringify(list))}catch(_){}}
+const recipeMeta=r=>({id:r.id,name:r.name,
+ node_count:r.node_count??r.preview?.nodes?.length??0,
+ edge_count:r.edge_count??r.preview?.edges?.length??0,
+ created_at:r.created_at,updated_at:r.updated_at})
+/* One entry point for both backends; returns {ok,data|err}. */
+async function recipesCall(method,path,body){
+ if(props.demo){
+  const list=demoStore(),id=path.split('/')[3]
+  const find=()=>list.find(r=>String(r.id)===String(id))
+  if(method==='GET'&&!id)return{ok:true,data:{recipes:list.map(recipeMeta)}}
+  if(method==='GET'){const r=find();return r?{ok:true,data:{recipe:{...recipeMeta(r),preview:structuredClone(r.preview)}}}:{ok:false,err:'配方不存在'}}
+  if(method==='POST'&&!id){const now=Date.now()
+   const r={id:'demo-'+now.toString(36),name:body.name,created_at:now,updated_at:now,
+    preview:structuredClone(body.recipe)}
+   list.unshift(r);demoWrite(list);return{ok:true,data:{recipe:{...recipeMeta(r),preview:r.preview}}}}
+  if(method==='POST'){const src=find();if(!src)return{ok:false,err:'配方不存在'}
+   const now=Date.now(),copy=structuredClone(src)
+   copy.id='demo-'+now.toString(36);copy.name=src.name+' 副本'
+   copy.created_at=now;copy.updated_at=now
+   if(copy.preview)copy.preview.name=copy.name
+   list.unshift(copy);demoWrite(list);return{ok:true,data:{recipe:recipeMeta(copy)}}}
+  const r=find();if(!r)return{ok:false,err:'配方不存在'}
+  if(method==='PATCH'){r.name=body.name;if(r.preview)r.preview.name=body.name}
+  if(method==='PUT'){if(body.name)r.name=body.name;r.preview=structuredClone(body.recipe)}
+  if(method==='DELETE'){demoWrite(list.filter(x=>x!==r));return{ok:true,data:{}}}
+  r.updated_at=Date.now();demoWrite(list);return{ok:true,data:{recipe:recipeMeta(r)}}}
+ const r=await api(path,{method,body:body?JSON.stringify(body):undefined})
+ return r.ok&&r.data?.ok!==false?{ok:true,data:r.data}
+  :{ok:false,err:r.data?.error?.message||r.data?.error||'请求失败（'+r.status+'）'}}
+async function loadRecipes(){
+ recipesBusy.value=true;recipesErr.value=''
+ const r=await recipesCall('GET','/api/recipes')
+ recipesBusy.value=false
+ if(r.ok)recipes.value=(r.data.recipes||[]).map(recipeMeta)
+ else recipesErr.value=typeof r.err==='string'?r.err:'配方库载入失败'}
+function measureDock(){
+ if(!dockRef.value||!wrapRef.value)return
+ const d=dockRef.value.getBoundingClientRect(),w=wrapRef.value.getBoundingClientRect()
+ dockRect.value={left:d.left-w.left,top:d.top-w.top,width:d.width,height:d.height}}
+watch(wrapSize,()=>{if(recipesOpen.value)measureDock()})
+watch(()=>dock.value.edge,()=>{if(recipesOpen.value)nextTick(measureDock)})
+/* Panel hugs the dock's inner side with a 5px gap; vertical dock ->
+   same height as the dock, horizontal dock -> below/above it with a
+   capped height. Width ~260px, shrunk so it never leaves the wrap. */
+const panelStyle=computed(()=>{
+ const{w,h}=wrapSize.value,d=dockRect.value,edge=dock.value.edge,s={}
+ if(!d)return{right:'58px',top:'12px',width:'min(260px,calc(100% - 76px))',height:'min(420px,calc(100% - 24px))'}
+ if(edge==='left'||edge==='right'){
+  const width=Math.max(150,Math.min(260,w-d.width-12-5-10))
+  const height=Math.min(d.height,h-16)
+  s.width=width+'px';s.height=height+'px'
+  s.top=Math.max(8,Math.min(d.top,h-height-8))+'px'
+  if(edge==='right')s.right=(w-d.left+5)+'px';else s.left=(d.left+d.width+5)+'px'
+  s.transformOrigin=(edge==='right'?'right':'left')+' center'
+ }else{
+  const width=Math.max(170,Math.min(260,w-16))
+  s.width=width+'px'
+  s.left=Math.max(8,Math.min(d.left,w-width-8))+'px'
+  if(edge==='top'){s.top=(d.top+d.height+5)+'px'
+   s.height=Math.min(380,Math.max(160,h-d.top-d.height-17))+'px';s.transformOrigin='center top'}
+  else{s.bottom=(h-d.top+5)+'px'
+   s.height=Math.min(380,Math.max(160,d.top-17))+'px';s.transformOrigin='center bottom'}
+ }
+ return s})
+async function toggleRecipes(){
+ recipesOpen.value=!recipesOpen.value;menuFor.value=null
+ if(recipesOpen.value){await nextTick();measureDock();loadRecipes()}}
+function fmtWhen(ts){
+ if(!ts)return''
+ const d=new Date(ts);if(isNaN(d))return''
+ const mins=Math.floor((Date.now()-d)/6e4)
+ if(mins<1)return'刚刚';if(mins<60)return mins+' 分钟前'
+ if(mins<1440)return Math.floor(mins/60)+' 小时前'
+ if(mins<10080)return Math.floor(mins/1440)+' 天前'
+ return d.toLocaleDateString()}
+function applyPreview(p){
+ const nodes=structuredClone(p.nodes||[]).map(n=>({config:{},exposed:false,meta:'',preset:'',objective:'',...n,status:'queued'}))
+ emit('update:nodes',nodes);emit('update:edges',structuredClone(p.edges||[]))
+ if(nodes[0])emit('select',nodes[0].id)}
+async function useRecipe(r){
+ if(recipeBusyId.value)return
+ recipeBusyId.value=r.id
+ const res=await recipesCall('GET','/api/recipes/'+encodeURIComponent(r.id))
+ recipeBusyId.value=null
+ const p=res.data?.recipe?.preview
+ if(!res.ok||!p)return emit('toast','载入失败：'+(res.err||'配方内容缺失'))
+ applyPreview(p)
+ currentRecipe.value={id:r.id,name:res.data.recipe.name||r.name}
+ recipesOpen.value=false;menuFor.value=null
+ emit('toast','已载入配方「'+currentRecipe.value.name+'」（未运行）')}
+function openMenu(r,ev){
+ if(menuFor.value===r.id){menuFor.value=null;return}
+ renameId.value=null;deleteId.value=null;menuFor.value=r.id
+ const btn=ev.currentTarget.getBoundingClientRect()
+ const panel=panelRef.value?.getBoundingClientRect()
+ if(panel){const below=btn.bottom-panel.top+4
+  menuPos.value={top:below+138>panel.height?Math.max(8,btn.top-panel.top-142):below}}}
+async function renameRecipe(r){
+ const name=renameText.value.trim();if(!name)return emit('toast','名称不能为空')
+ recipeBusyId.value=r.id
+ const res=await recipesCall('PATCH','/api/recipes/'+encodeURIComponent(r.id),{name})
+ recipeBusyId.value=null
+ if(!res.ok)return emit('toast','改名失败：'+res.err)
+ r.name=name;renameId.value=null
+ if(currentRecipe.value?.id===r.id)currentRecipe.value.name=name
+ emit('toast','已改名为「'+name+'」')}
+async function deleteRecipe(r){
+ recipeBusyId.value=r.id
+ const res=await recipesCall('DELETE','/api/recipes/'+encodeURIComponent(r.id))
+ recipeBusyId.value=null
+ if(!res.ok)return emit('toast','删除失败：'+res.err)
+ recipes.value=recipes.value.filter(x=>x.id!==r.id);deleteId.value=null;menuFor.value=null
+ if(currentRecipe.value?.id===r.id)currentRecipe.value=null
+ emit('toast','已删除配方「'+r.name+'」')}
+async function duplicateRecipe(r){
+ menuFor.value=null;if(!r)return;recipeBusyId.value=r.id
+ const res=await recipesCall('POST','/api/recipes/'+encodeURIComponent(r.id)+'/duplicate')
+ recipeBusyId.value=null
+ if(!res.ok)return emit('toast','增加副本失败：'+res.err)
+ if(res.data?.recipe)recipes.value.unshift(recipeMeta(res.data.recipe));else loadRecipes()
+ emit('toast','已增加副本「'+(res.data?.recipe?.name||r.name+' 副本')+'」')}
+/* Save icon: first save asks for a name, later saves overwrite the
+   current library entry. */
+function onSaveClick(){
+ if(!props.nodes.length)return emit('toast','画布为空，先添加节点再保存')
+ if(stack.value.length)return emit('toast','先返回上层保存子图再保存配方')
+ if(currentRecipe.value)saveCurrent()
+ else{saveNameText.value='未命名配方';saveNameOpen.value=true
+  nextTick(()=>document.getElementById('pa-save-name')?.select())}}
+async function saveCurrent(){
+ if(saveBusy.value)return
+ saveBusy.value=true
+ const{name,id}=currentRecipe.value
+ const res=await recipesCall('PUT','/api/recipes/'+encodeURIComponent(id),
+  {name,recipe:buildRecipe(name)})
+ saveBusy.value=false
+ if(!res.ok){
+  if(/不存在|not found|404/i.test(String(res.err))){currentRecipe.value=null
+   emit('toast','原配方已不在库中，请重新命名保存');onSaveClick();return}
+  return emit('toast','保存失败：'+res.err)}
+ const i=recipes.value.findIndex(x=>x.id===id)
+ if(i>=0&&res.data?.recipe)recipes.value[i]={...recipes.value[i],...recipeMeta(res.data.recipe)}
+ emit('toast','已保存配方「'+name+'」')}
+async function confirmSaveName(){
+ const name=saveNameText.value.trim();if(!name)return emit('toast','名称不能为空')
+ if(saveBusy.value)return
+ saveBusy.value=true
+ const res=await recipesCall('POST','/api/recipes',{name,recipe:buildRecipe(name)})
+ saveBusy.value=false
+ if(!res.ok)return emit('toast','保存失败：'+res.err)
+ const saved=res.data?.recipe
+ currentRecipe.value={id:saved?.id,name:saved?.name||name}
+ saveNameOpen.value=false
+ if(saved)recipes.value.unshift(recipeMeta(saved))
+ emit('toast','已保存配方「'+currentRecipe.value.name+'」到配方库')}
 /* Recipe import: file / paste / drag-drop -> backend validation
    (version, node types, edges; secrets + reserved fields stripped)
    -> preview -> confirm loads onto canvas. Never auto-runs. */
@@ -208,11 +403,23 @@ function onImportFile(ev){const f=ev.target.files?.[0];ev.target.value=''
  if(!f)return
  if(f.size>1024*1024){importErr.value='配方文件超过 1MB 上限，已拒绝';return}
  f.text().then(txt=>{importText.value=txt;previewRecipe(txt)})}
-function confirmImport(){const p=importPreview.value;if(!p)return
+async function confirmImport(){const p=importPreview.value;if(!p)return
  emit('update:nodes',structuredClone(p.nodes));emit('update:edges',structuredClone(p.edges||[]))
  if(p.nodes[0])emit('select',p.nodes[0].id)
  importOpen.value=false;importPreview.value=null;importText.value=''
- emit('toast','配方「'+p.name+'」已导入画布（未执行），请检查缺失能力后运行')}
+ /* Imported recipes join the library automatically and become the
+    current recipe, so later Save overwrites this entry. */
+ const recipe=stripSecrets({name:p.name,version:p.version||1,
+  nodes:p.nodes.map(n=>({id:n.id,type:n.type,name:n.name,x:n.x,y:n.y,
+   objective:n.objective||'',preset:n.preset||'',config:n.config||{},exposed:!!n.exposed})),
+  edges:p.edges||[],models:p.models||[],dependencies:p.dependencies||[]})
+ const res=await recipesCall('POST','/api/recipes',{name:p.name,recipe})
+ if(res.ok){const saved=res.data?.recipe
+  currentRecipe.value={id:saved?.id,name:saved?.name||p.name}
+  if(saved)recipes.value.unshift(recipeMeta(saved))
+  emit('toast','配方「'+p.name+'」已导入画布并存入配方库（未执行），请检查缺失能力后运行')}
+ else{currentRecipe.value=null
+  emit('toast','配方「'+p.name+'」已导入画布（未执行），但存入配方库失败：'+res.err)}}
 function onDrop(ev){ev.preventDefault();const f=ev.dataTransfer.files[0];if(!f)return
  importOpen.value=true;f.text().then(txt=>{importText.value=txt;previewRecipe(txt)})}
 let flowApi=null
@@ -226,7 +433,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
 <div class="canvaswrap" ref="wrapRef" :class="'dock-'+dock.edge">
  <div class="titlepill"><b>{{nodes.length?'工作流':''}}</b><span class="muted small num">{{stats}}</span>
   <span class="chip" :class="missing.length?'err':'ok'">{{missing.length?`缺失 ${missing.length}`:'所需能力均已加载'}}</span></div>
- <nav class="dock" :class="{vert:dockVertical,rev:expandBack,collapsed:dock.collapsed,dragging:!!dragging}"
+ <nav class="dock" ref="dockRef" :class="{vert:dockVertical,rev:expandBack,collapsed:dock.collapsed,dragging:!!dragging}"
    :style="dockStyle" aria-label="工作流工具">
   <button class="dockbtn grip" :aria-label="t('拖动工具列（松手吸附边框）')" @pointerdown="dockDragStart">
    <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="5" r="1.7"/><circle cx="15" cy="5" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="19" r="1.7"/><circle cx="15" cy="19" r="1.7"/></svg>
@@ -235,7 +442,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
    @click="pickerOpen=!pickerOpen">
    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 4.5v15M4.5 12h15"/></svg>
    <span class="tip">{{t('添加节点')}}</span></button>
-  <button class="dockbtn tpl" :aria-label="t('模板库')" @click="emit('templates')">
+  <button class="dockbtn tpl" :aria-label="t('模板库')" @click="currentRecipe=null;emit('templates')">
    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3.5h11a1 1 0 0 1 1 1v11"/><rect x="3.5" y="8.5" width="13" height="12" rx="2.5"/><path d="M7 12.5h6M7 16h4"/></svg>
    <span class="tip">{{t('模板库')}}</span></button>
   <button class="dockbtn cap" :class="{on:sideOpen}" :aria-label="sideOpen?t('最小化能力面板'):t('打开能力面板')"
@@ -243,8 +450,16 @@ function doSearch(){const q=search.value.trim();if(!q)return
    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M15 4.5v15"/></svg>
    <span v-if="missing.length" class="dockbadge num">{{missing.length}}</span>
    <span class="tip">{{sideOpen?t('最小化能力面板'):t('打开能力面板')}}</span></button>
+  <button class="dockbtn save" :class="{on:!!currentRecipe,busy:saveBusy}"
+   :aria-label="t('保存配方')" @click="onSaveClick">
+   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3.5h11L20.5 8v12a1 1 0 0 1-1 1h-14a1 1 0 0 1-1-1v-15.5a1 1 0 0 1 .5-1Z"/><path d="M8 3.5v5h8v-5"/><rect x="7.5" y="13.5" width="9" height="7" rx="1"/></svg>
+   <span v-if="currentRecipe" class="dockdot"></span>
+   <span class="tip">{{currentRecipe?t('保存配方')+'「'+currentRecipe.name+'」':t('保存配方')}}</span></button>
+  <button class="dockbtn lib" :class="{on:recipesOpen}" :aria-label="t('已保存配方')" @click="toggleRecipes">
+   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 21 8l-9 4.5L3 8Z"/><path d="m3.5 12.5 8.5 4.2 8.5-4.2"/><path d="m3.5 16.8 8.5 4.2 8.5-4.2"/></svg>
+   <span class="tip">{{t('已保存配方')}}</span></button>
   <div class="dockmore"><div class="dockmore-in">
-   <button class="dockbtn" :aria-label="t('一键示例')" @click="emit('example')">
+   <button class="dockbtn" :aria-label="t('一键示例')" @click="currentRecipe=null;emit('example')">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M11 3.5 12.8 9 18.5 11 12.8 13 11 18.5 9.2 13 3.5 11 9.2 9Z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8Z" fill="currentColor" stroke="none"/></svg>
     <span class="tip">{{t('一键示例')}}</span></button>
    <button class="dockbtn" :aria-label="t('导出配方')" @click="exportRecipe">
@@ -269,6 +484,64 @@ function doSearch(){const q=search.value.trim();if(!q)return
    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9.5 12 15.5 18 9.5"/></svg>
    <span class="tip">{{dock.collapsed?t('展开工具列'):t('收起工具列')}}</span></button>
  </nav>
+ <div v-if="recipesOpen" class="recipesbg" @click="recipesOpen=false;menuFor=null"></div>
+ <section v-if="recipesOpen" class="recipes" ref="panelRef" :style="panelStyle"
+  :aria-label="t('已保存配方')">
+  <header class="recipes-head">
+   <b>{{t('已保存配方')}}</b>
+   <span class="chip num">{{recipes.length}}</span>
+   <span v-if="currentRecipe" class="muted small recipes-cur">{{t('当前')}}：{{currentRecipe.name}}</span>
+   <button class="recipes-x" :aria-label="t('关闭')" @click="recipesOpen=false;menuFor=null">×</button>
+  </header>
+  <div class="recipes-list" @scroll="menuFor=null">
+   <p v-if="recipesBusy" class="recipes-note">{{t('载入中…')}}</p>
+   <div v-else-if="recipesErr" class="recipes-note">
+    <p>{{t('配方库载入失败')}}：{{recipesErr}}</p>
+    <button class="btn sm" @click="loadRecipes">{{t('重试')}}</button></div>
+   <div v-else-if="!recipes.length" class="recipes-empty">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 21 8l-9 4.5L3 8Z"/><path d="m3.5 12.5 8.5 4.2 8.5-4.2"/><path d="m3.5 16.8 8.5 4.2 8.5-4.2"/></svg>
+    <b>{{t('还没有已保存配方')}}</b>
+    <p class="muted small">{{t('点工具列的保存图标，把当前画布存成配方；导入的配方也会自动存进来。')}}</p>
+    <button class="btn sm primary" @click="onSaveClick">{{t('保存当前画布')}}</button>
+   </div>
+   <template v-else>
+    <div v-for="(r,i) in recipes" :key="r.id" class="recipe-row"
+     :class="{cur:currentRecipe?.id===r.id,busy:recipeBusyId===r.id}"
+     :style="{animationDelay:Math.min(i,10)*35+'ms'}">
+     <template v-if="renameId===r.id">
+      <input class="inp recipe-rename" v-model="renameText" :aria-label="t('改名')"
+       @keyup.enter="renameRecipe(r)" @keyup.esc="renameId=null">
+      <button class="btn sm primary" :disabled="recipeBusyId===r.id" @click="renameRecipe(r)">{{t('确认')}}</button>
+      <button class="btn sm" @click="renameId=null">{{t('取消')}}</button>
+     </template>
+     <template v-else-if="deleteId===r.id">
+      <span class="recipe-del">{{t('删除')}}「{{r.name}}」？</span>
+      <button class="btn sm danger" :disabled="recipeBusyId===r.id" @click="deleteRecipe(r)">{{t('删除')}}</button>
+      <button class="btn sm" @click="deleteId=null">{{t('取消')}}</button>
+     </template>
+     <template v-else>
+      <button class="recipe-main" :title="t('点击载入画布（不自动运行）')" @click="useRecipe(r)">
+       <span class="recipe-name"><i v-if="currentRecipe?.id===r.id" class="recipe-dot"></i>{{r.name}}</span>
+       <span class="recipe-meta num">{{r.node_count}} {{t('节点')}} · {{r.edge_count}} {{t('连线')}}<template v-if="r.updated_at"> · {{fmtWhen(r.updated_at)}}</template></span>
+      </button>
+      <button class="recipe-more" :class="{on:menuFor===r.id}" :aria-label="t('配方操作')"
+       @click.stop="openMenu(r,$event)">
+       <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="19" cy="12" r="1.9"/></svg>
+      </button>
+     </template>
+    </div>
+   </template>
+  </div>
+  <template v-if="menuFor">
+   <div class="recipes-menubg" @click="menuFor=null"></div>
+   <div class="recipes-menu" :style="{top:menuPos.top+'px'}" role="menu">
+    <button @click="renameId=menuFor;renameText=recipes.find(x=>x.id===menuFor)?.name||'';menuFor=null;
+      nextTick(()=>panelRef?.querySelector('.recipe-rename')?.select())">{{t('改名')}}</button>
+    <button @click="duplicateRecipe(recipes.find(x=>x.id===menuFor))">{{t('增加副本')}}</button>
+    <button class="danger" @click="deleteId=menuFor;menuFor=null">{{t('删除')}}</button>
+   </div>
+  </template>
+ </section>
  <div v-if="pickerOpen" class="pickerbg" @click="pickerOpen=false"></div>
  <div v-if="pickerOpen" class="picker card" :style="pickerStyle">
   <div class="pickercats">
@@ -460,6 +733,19 @@ function doSearch(){const q=search.value.trim();if(!q)return
   </aside>
  </div>
 
+ <div v-if="saveNameOpen" class="modal-bg" @click.self="saveNameOpen=false">
+  <div class="modal savemodal">
+   <h3 style="margin-top:0">{{t('保存配方')}}</h3>
+   <p class="muted small">{{t('给当前画布起个名字存入配方库，之后点保存图标会直接覆盖这一份。')}}</p>
+   <div class="field"><label>{{t('配方名称')}}</label>
+    <input id="pa-save-name" class="inp" v-model="saveNameText" maxlength="80"
+     @keyup.enter="confirmSaveName" @keyup.esc="saveNameOpen=false"></div>
+   <div class="row" style="justify-content:flex-end">
+    <button class="btn" @click="saveNameOpen=false">{{t('取消')}}</button>
+    <button class="btn primary" :disabled="saveBusy" @click="confirmSaveName">{{saveBusy?t('保存中…'):t('保存到配方库')}}</button>
+   </div>
+  </div>
+ </div>
  <div v-if="importOpen" class="modal-bg" @click.self="importOpen=false">
   <div class="modal">
    <h3 style="margin-top:0">{{t('导入配方')}}</h3>
@@ -491,17 +777,19 @@ function doSearch(){const q=search.value.trim();if(!q)return
 </div>
 </template>
 <style scoped>
-.canvaswrap{display:flex;flex-direction:column;height:100%;min-height:0;flex:1;position:relative}
+.canvaswrap{display:flex;flex-direction:column;height:100%;min-height:0;flex:1;position:relative;
+/* halved dock metrics (was btn42/add57/tpl50/pad8/gap6/r27); mobile bumps touch targets below */
+--db:23px;--da:31px;--dt:27px;--dpad:5px;--dgap:3px;--dr:16px;--dgrip:15px;--dockoff:62px}
 /* floating title pill (toolbar row removed: canvas takes the full area) */
 .titlepill{position:absolute;top:12px;left:12px;z-index:12;display:flex;align-items:center;gap:10px;
 padding:8px 16px;border-radius:999px;background:var(--glass);backdrop-filter:blur(20px) saturate(1.6);
 border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);box-shadow:var(--shadow);
 animation:pillIn .5s cubic-bezier(.22,1.25,.36,1) both;transition:left .45s cubic-bezier(.22,1,.36,1),top .45s cubic-bezier(.22,1,.36,1)}
-.dock-left .titlepill{left:96px}.dock-top .titlepill{top:98px}
+.dock-left .titlepill{left:var(--dockoff)}.dock-top .titlepill{top:var(--dockoff)}
 @keyframes pillIn{from{opacity:0;transform:translateY(-10px) scale(.96)}}
 /* ===== liquid-glass floating dock ===== */
-.dock{position:absolute;z-index:30;display:flex;align-items:center;gap:6px;padding:8px;
-border-radius:27px;color:var(--ink);
+.dock{position:absolute;z-index:30;display:flex;align-items:center;gap:var(--dgap);padding:var(--dpad);
+border-radius:var(--dr);color:var(--ink);
 background:linear-gradient(150deg,color-mix(in srgb,var(--surface) 58%,transparent),
  color-mix(in srgb,var(--surface) 30%,transparent) 55%,color-mix(in srgb,var(--surface) 44%,transparent));
 backdrop-filter:blur(24px) saturate(1.8);-webkit-backdrop-filter:blur(24px) saturate(1.8);
@@ -517,71 +805,71 @@ background:linear-gradient(180deg,color-mix(in srgb,#fff 26%,transparent),transp
 .dock:not(.vert){flex-direction:row}.dock:not(.vert).rev{flex-direction:row-reverse}
 .dock.dragging{transition:box-shadow .2s;box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 55%,transparent),
  0 26px 56px rgba(10,10,25,.30);cursor:grabbing}
-.dockbtn{position:relative;flex:none;width:42px;height:42px;border:1px solid transparent;border-radius:15px;
+.dockbtn{position:relative;flex:none;width:var(--db);height:var(--db);border:1px solid transparent;border-radius:8px;
 background:transparent;color:var(--ink);display:grid;place-items:center;
 transition:background .28s,filter .28s,transform .38s cubic-bezier(.22,1.4,.36,1),box-shadow .28s,color .28s}
-.dockbtn svg{width:22px;height:22px;transition:transform .45s cubic-bezier(.22,1.3,.36,1)}
+.dockbtn svg{width:13px;height:13px;transition:transform .45s cubic-bezier(.22,1.3,.36,1)}
 .dockbtn:hover:not(:disabled){background:color-mix(in srgb,var(--ink) 10%,transparent);
 filter:brightness(.94);transform:scale(1.08)}
 .dockbtn:active:not(:disabled){transform:scale(.92);
 box-shadow:inset 0 2px 7px rgba(0,0,0,.30),0 1px 2px rgba(0,0,0,.16)}
 .dockbtn:disabled{opacity:.38;cursor:not-allowed}
-.dockbtn.grip{height:26px;color:var(--muted);cursor:grab;touch-action:none}
+.dockbtn.grip{height:var(--dgrip);color:var(--muted);cursor:grab;touch-action:none}
 .dockbtn.grip:active{cursor:grabbing}
-.dockbtn.chev{height:26px;color:var(--muted)}
-.dock:not(.vert) .grip,.dock:not(.vert) .chev{width:26px;height:42px}
+.dockbtn.chev{height:var(--dgrip);color:var(--muted)}
+.dock:not(.vert) .grip,.dock:not(.vert) .chev{width:var(--dgrip);height:var(--db)}
 .dock:not(.vert) .grip svg,.dock:not(.vert) .chev svg{transform:rotate(90deg)}
 .dock.vert.rev .chev svg{transform:rotate(180deg)}
 .dock.vert.collapsed .chev svg{transform:rotate(180deg)}
 .dock.vert.rev.collapsed .chev svg{transform:none}
 .dock:not(.vert).collapsed .chev svg{transform:rotate(-90deg)}
 /* add-node: biggest + inverted (black on light, white on dark) */
-.dockbtn.add{width:57px;height:57px;border-radius:20px;background:var(--ink);color:var(--bg);
+.dockbtn.add{width:var(--da);height:var(--da);border-radius:11px;background:var(--ink);color:var(--bg);
 box-shadow:0 10px 24px color-mix(in srgb,var(--ink) 38%,transparent),
  inset 0 1px 0 color-mix(in srgb,var(--bg) 35%,transparent)}
-.dockbtn.add svg{width:27px;height:27px}
+.dockbtn.add svg{width:16px;height:16px}
 .dockbtn.add:hover{background:var(--ink);filter:brightness(.86);transform:scale(1.09)}
 .dockbtn.add.on{outline:2px solid var(--accent);outline-offset:2px}
 .dockbtn.add.on svg{transform:rotate(45deg)}
 /* template library: second biggest, right beside add-node */
-.dockbtn.tpl{width:50px;height:50px;border-radius:18px;
+.dockbtn.tpl{width:var(--dt);height:var(--dt);border-radius:10px;
 background:color-mix(in srgb,var(--surface) 62%,transparent);
 border-color:color-mix(in srgb,var(--ink) 14%,transparent);
 box-shadow:0 6px 16px rgba(10,10,25,.14),inset 0 1px 0 color-mix(in srgb,#fff 50%,transparent)}
-.dockbtn.tpl svg{width:25px;height:25px}
-.dockbtn.run{width:50px;height:50px;border-radius:18px;background:var(--accent);color:#fff;
+.dockbtn.tpl svg{width:15px;height:15px}
+.dockbtn.run{width:var(--dt);height:var(--dt);border-radius:10px;background:var(--accent);color:#fff;
 box-shadow:0 8px 20px color-mix(in srgb,var(--accent) 45%,transparent),
  inset 0 1px 0 rgba(255,255,255,.35)}
 .dockbtn.run:hover:not(:disabled){background:var(--accent);filter:brightness(.92)}
-.dockbtn.mode.on,.dockbtn.cap.on{background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--accent);
+.dockbtn.mode.on,.dockbtn.cap.on,.dockbtn.save.on,.dockbtn.lib.on{background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--accent);
 border-color:color-mix(in srgb,var(--accent) 35%,transparent)}
-.dockbadge{position:absolute;top:-5px;right:-5px;min-width:18px;height:18px;padding:0 5px;border-radius:999px;
-background:#e5484d;color:#fff;font-size:11px;font-weight:700;display:grid;place-items:center;z-index:2}
-.docksep{flex:none;width:26px;height:1px;background:color-mix(in srgb,var(--ink) 16%,transparent);margin:2px 0}
-.dock:not(.vert) .docksep{width:1px;height:26px;margin:0 2px}
+.dockbadge{position:absolute;top:-5px;right:-5px;min-width:13px;height:13px;padding:0 3px;border-radius:999px;
+background:#e5484d;color:#fff;font-size:9px;font-weight:700;display:grid;place-items:center;z-index:2}
+.docksep{flex:none;width:14px;height:1px;background:color-mix(in srgb,var(--ink) 16%,transparent);margin:2px 0}
+.dock:not(.vert) .docksep{width:1px;height:14px;margin:0 2px}
 /* collapsible middle group: spring grid-rows/columns; side padding gives
    hover tips room to escape the overflow clip without widening the dock */
 .dockmore{display:grid;grid-template-rows:1fr;opacity:1;
 transition:grid-template-rows .55s cubic-bezier(.22,1.25,.36,1),opacity .35s}
-.dockmore-in{display:flex;flex-direction:column;align-items:center;gap:6px;overflow:hidden;
+.dockmore-in{display:flex;flex-direction:column;align-items:center;gap:var(--dgap);overflow:hidden;
 min-height:0;padding:0 130px;margin:0 -130px;pointer-events:none}
 .dockmore-in .dockbtn{pointer-events:auto}
 .dock.rev .dockmore-in{flex-direction:column-reverse}
 .dock:not(.vert) .dockmore{grid-template-rows:none;grid-template-columns:1fr;
 transition:grid-template-columns .55s cubic-bezier(.22,1.25,.36,1),opacity .35s}
-.dock:not(.vert) .dockmore-in{flex-direction:row;min-width:0;padding:64px 0;margin:-64px 0}
+.dock:not(.vert) .dockmore-in{flex-direction:row;min-width:0;padding:44px 0;margin:-44px 0}
 .dock:not(.vert).rev .dockmore-in{flex-direction:row-reverse}
 .dock.collapsed .dockmore{grid-template-rows:0fr;opacity:0}
 .dock:not(.vert).collapsed .dockmore{grid-template-columns:0fr}
 /* hover title: slides in from the dock's inner side */
 .tip{position:absolute;z-index:40;white-space:nowrap;pointer-events:none;opacity:0;
-background:var(--ink);color:var(--bg);font-size:12px;font-weight:650;padding:5px 11px;border-radius:999px;
+background:var(--ink);color:var(--bg);font-size:11px;font-weight:650;padding:4px 9px;border-radius:999px;
 box-shadow:0 8px 22px rgba(10,10,25,.28);
 transition:opacity .25s,transform .38s cubic-bezier(.22,1.35,.36,1)}
-.dock-right .tip{right:calc(100% + 15px);top:50%;transform:translate(7px,-50%) scale(.94)}
-.dock-left .tip{left:calc(100% + 15px);top:50%;transform:translate(-7px,-50%) scale(.94)}
-.dock-top .tip{top:calc(100% + 15px);left:50%;transform:translate(-50%,-7px) scale(.94)}
-.dock-bottom .tip{bottom:calc(100% + 15px);left:50%;transform:translate(-50%,7px) scale(.94)}
+.dock-right .tip{right:calc(100% + 9px);top:50%;transform:translate(7px,-50%) scale(.94)}
+.dock-left .tip{left:calc(100% + 9px);top:50%;transform:translate(-7px,-50%) scale(.94)}
+.dock-top .tip{top:calc(100% + 9px);left:50%;transform:translate(-50%,-7px) scale(.94)}
+.dock-bottom .tip{bottom:calc(100% + 9px);left:50%;transform:translate(-50%,7px) scale(.94)}
 .dockbtn:hover .tip{opacity:1;transition-delay:.14s}
 .dock-right .dockbtn:hover .tip,.dock-left .dockbtn:hover .tip{transform:translate(0,-50%) scale(1)}
 .dock-top .dockbtn:hover .tip,.dock-bottom .dockbtn:hover .tip{transform:translate(-50%,0) scale(1)}
@@ -590,20 +878,20 @@ display:flex;align-items:center;gap:12px;padding:7px 14px;border-radius:999px;wh
 background:var(--glass);backdrop-filter:blur(20px) saturate(1.6);
 border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);box-shadow:var(--shadow);
 animation:pillIn .45s cubic-bezier(.22,1.25,.36,1) both}
-.dock-top .crumb{top:150px}
+.dock-top .crumb{top:calc(var(--dockoff) + 44px)}
 .grapharea{flex:1;min-height:0;position:relative;overflow:hidden}
 .grapharea .vue-flow{position:absolute;inset:0}
-.palette{position:absolute;top:64px;left:12px;z-index:10;width:300px;max-width:40vw;
+.palette{position:absolute;top:64px;left:12px;z-index:10;width:min(300px,calc(100% - var(--dockoff) - 24px));
 transition:left .45s cubic-bezier(.22,1,.36,1),top .45s cubic-bezier(.22,1,.36,1)}
-.dock-left .palette{left:96px}.dock-top .palette{top:150px}
+.dock-left .palette{left:var(--dockoff)}.dock-top .palette{top:calc(var(--dockoff) + 44px)}
 .palette .search{border-radius:999px;box-shadow:var(--shadow);
 background:color-mix(in srgb,var(--surface) 78%,transparent);backdrop-filter:blur(16px) saturate(1.5)}
-.side{position:absolute;top:12px;right:12px;width:330px;max-width:38vw;max-height:calc(100% - 24px);
+.side{position:absolute;top:12px;right:12px;width:min(330px,calc(100% - var(--dockoff) - 24px));max-height:calc(100% - 24px);
 overflow:auto;z-index:10;animation:sideIn .5s cubic-bezier(.22,1.2,.36,1) both;
 transition:right .45s cubic-bezier(.22,1,.36,1),top .45s cubic-bezier(.22,1,.36,1)}
 @keyframes sideIn{from{opacity:0;transform:translateX(18px) scale(.98)}}
-.dock-right .side{right:96px}.dock-top .side{top:98px;max-height:calc(100% - 110px)}
-.dock-bottom .side{max-height:calc(100% - 110px)}
+.dock-right .side{right:var(--dockoff)}.dock-top .side{top:var(--dockoff);max-height:calc(100% - var(--dockoff) - 12px)}
+.dock-bottom .side{max-height:calc(100% - var(--dockoff) - 12px)}
 .sidemin{margin-left:auto;flex:none;width:26px;height:26px;border-radius:8px;border:1px solid var(--line);
 background:var(--surface);color:var(--muted);font-size:16px;line-height:1;cursor:pointer}
 .sidemin:hover{color:var(--ink);border-color:var(--accent)}
@@ -613,10 +901,10 @@ background:var(--surface);color:var(--muted);font-size:16px;line-height:1;cursor
 transition:border-color .25s,filter .25s}
 .miss:hover{filter:brightness(.985)}
 :deep(.vue-flow__controls){transition:right .45s,bottom .45s,left .45s;overflow:hidden;border-radius:12px}
-.dock-right :deep(.vue-flow__controls){right:96px}
-.dock-bottom :deep(.vue-flow__controls){bottom:98px}
-.dock-left :deep(.vue-flow__minimap){left:96px}
-.dock-bottom :deep(.vue-flow__minimap){bottom:98px}
+.dock-right :deep(.vue-flow__controls){right:var(--dockoff)}
+.dock-bottom :deep(.vue-flow__controls){bottom:var(--dockoff)}
+.dock-left :deep(.vue-flow__minimap){left:var(--dockoff)}
+.dock-bottom :deep(.vue-flow__minimap){bottom:var(--dockoff)}
 .legend{position:absolute;left:50%;transform:translateX(-50%);bottom:12px;z-index:10;
 display:flex;gap:8px;align-items:center;flex-wrap:nowrap;justify-content:center;max-width:92%;
 padding:7px 10px 7px 16px;border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);
@@ -624,7 +912,7 @@ border-radius:999px;color:var(--muted);font-size:12px;background:var(--glass);
 backdrop-filter:blur(20px) saturate(1.6);white-space:nowrap;overflow-x:auto;box-shadow:var(--shadow);
 animation:legendIn .5s cubic-bezier(.22,1.25,.36,1) both}
 @keyframes legendIn{from{opacity:0;transform:translate(-50%,14px) scale(.97)}}
-.dock-bottom .legend{bottom:98px}
+.dock-bottom .legend{bottom:var(--dockoff)}
 .legendx{flex:none;width:22px;height:22px;border:0;border-radius:50%;display:grid;place-items:center;
 background:color-mix(in srgb,var(--ink) 9%,transparent);color:var(--muted);font-size:11px;line-height:1;
 transition:background .25s,color .25s,transform .35s cubic-bezier(.22,1.4,.36,1)}
@@ -634,17 +922,17 @@ padding:6px 16px;border-radius:999px;border:1px solid color-mix(in srgb,var(--in
 background:var(--glass);backdrop-filter:blur(20px) saturate(1.6);color:var(--muted);
 font-size:12px;font-weight:650;box-shadow:var(--shadow);
 animation:legendIn .45s cubic-bezier(.22,1.25,.36,1) both;transition:filter .25s,color .25s}
-.dock-bottom .legendmini{bottom:98px}
+.dock-bottom .legendmini{bottom:var(--dockoff)}
 .legendmini:hover{filter:brightness(.94);color:var(--ink)}
 .formarea{flex:1;min-height:0;overflow:auto;display:flex;gap:16px;align-items:flex-start;
-padding:76px 110px 18px 18px;transition:padding .45s cubic-bezier(.22,1,.36,1)}
-.dock-left .formarea{padding-left:110px;padding-right:18px}
-.dock-top .formarea{padding-top:150px}
-.dock-bottom .formarea{padding-bottom:110px}
+padding:76px calc(var(--dockoff) + 6px) 18px 18px;transition:padding .45s cubic-bezier(.22,1,.36,1)}
+.dock-left .formarea{padding-left:calc(var(--dockoff) + 6px);padding-right:18px}
+.dock-top .formarea{padding-top:calc(var(--dockoff) + 44px)}
+.dock-bottom .formarea{padding-bottom:calc(var(--dockoff) + 6px)}
 .formcol{flex:1;min-width:0;max-width:760px}
 .formside{width:300px;flex:none;position:sticky;top:0}
 .pickerbg{position:absolute;inset:0;z-index:40}
-.picker{position:absolute;z-index:41;width:min(680px,calc(100% - 124px));max-height:calc(100% - 32px);
+.picker{position:absolute;z-index:41;width:min(680px,calc(100% - var(--dockoff) - 24px));max-height:calc(100% - 32px);
 overflow:auto;background:color-mix(in srgb,var(--surface) 86%,transparent);
 backdrop-filter:blur(26px) saturate(1.7);border-radius:20px;
 animation:pickerIn .48s cubic-bezier(.22,1.3,.36,1) both}
@@ -665,18 +953,125 @@ box-shadow:0 8px 20px rgba(10,10,25,.12)}
 transition:transform .35s cubic-bezier(.22,1.4,.36,1),color .25s}
 .pickerclose:hover{color:var(--ink);transform:rotate(90deg) scale(1.1)}
 .dot{width:9px;height:9px;border-radius:50%;flex:none;display:inline-block}
+/* ===== saved-recipe library panel: liquid glass, springs out of the
+   dock (transform-origin set inline toward the dock edge) ===== */
+.dockdot{position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;
+background:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--surface) 70%,transparent);z-index:2}
+.dockbtn.save.busy svg{animation:savePulse .7s var(--ease) infinite alternate}
+@keyframes savePulse{from{opacity:.45;transform:scale(.9)}to{opacity:1;transform:scale(1.08)}}
+.recipesbg{position:absolute;inset:0;z-index:28}
+.recipes{position:absolute;z-index:29;display:flex;flex-direction:column;overflow:hidden;
+border-radius:18px;color:var(--ink);
+background:linear-gradient(150deg,color-mix(in srgb,var(--surface) 62%,transparent),
+ color-mix(in srgb,var(--surface) 34%,transparent) 55%,color-mix(in srgb,var(--surface) 48%,transparent));
+backdrop-filter:blur(26px) saturate(1.8);-webkit-backdrop-filter:blur(26px) saturate(1.8);
+border:1px solid color-mix(in srgb,var(--ink) 13%,transparent);
+box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 55%,transparent),
+ inset 0 -1px 0 color-mix(in srgb,var(--ink) 8%,transparent),0 18px 44px rgba(10,10,25,.20);
+animation:recipesIn .52s cubic-bezier(.22,1.3,.36,1) both}
+.recipes::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+background:linear-gradient(180deg,color-mix(in srgb,#fff 24%,transparent),transparent 40%)}
+@keyframes recipesIn{from{opacity:0;transform:scale(.82)}}
+.recipes-head{position:relative;display:flex;align-items:center;gap:8px;padding:12px 12px 10px;
+border-bottom:1px solid color-mix(in srgb,var(--ink) 9%,transparent)}
+.recipes-head b{font-size:14px;white-space:nowrap}
+.recipes-cur{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recipes-x{margin-left:auto;flex:none;width:24px;height:24px;border:0;border-radius:50%;display:grid;
+place-items:center;background:color-mix(in srgb,var(--ink) 9%,transparent);color:var(--muted);
+font-size:15px;line-height:1;transition:background .25s,color .25s,transform .35s cubic-bezier(.22,1.4,.36,1)}
+.recipes-x:hover{background:var(--err);color:#fff;filter:brightness(.94);transform:scale(1.12) rotate(90deg)}
+.recipes-x:active{transform:scale(.92);box-shadow:inset 0 2px 6px rgba(0,0,0,.30)}
+.recipes-list{position:relative;flex:1;min-height:0;overflow-y:auto;padding:8px;
+display:flex;flex-direction:column;gap:4px;scrollbar-width:thin}
+.recipes-note{color:var(--muted);font-size:13px;text-align:center;padding:18px 10px;margin:0}
+.recipes-empty{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;
+padding:26px 16px;color:var(--muted);animation:paneIn .45s cubic-bezier(.22,1.15,.36,1) both}
+.recipes-empty svg{width:34px;height:34px;opacity:.55}
+.recipes-empty b{color:var(--ink)}
+.recipes-empty p{margin:0}
+.recipe-row{position:relative;display:flex;align-items:center;gap:6px;border-radius:12px;padding:3px;
+animation:recipeRowIn .45s cubic-bezier(.22,1.25,.36,1) both;transition:background .25s,filter .25s,opacity .25s}
+@keyframes recipeRowIn{from{opacity:0;transform:translateY(9px) scale(.97)}}
+.recipe-row:hover{background:color-mix(in srgb,var(--ink) 7%,transparent);filter:brightness(.985)}
+.recipe-row.cur{background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.recipe-row.busy{opacity:.55;pointer-events:none}
+.recipe-main{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:1px;
+border:0;background:transparent;color:var(--ink);text-align:left;padding:6px 8px;border-radius:9px;
+transition:filter .25s,transform .35s cubic-bezier(.22,1.4,.36,1)}
+.recipe-main:hover{filter:brightness(.94)}
+.recipe-main:active{transform:scale(.97);box-shadow:inset 0 2px 6px rgba(0,0,0,.24)}
+.recipe-name{display:flex;align-items:center;gap:6px;max-width:100%;font-weight:650;font-size:13.5px;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recipe-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--accent)}
+.recipe-meta{color:var(--muted);font-size:11px;white-space:nowrap}
+.recipe-more{flex:none;width:28px;height:32px;border:0;border-radius:9px;display:grid;place-items:center;
+background:transparent;color:var(--muted);
+transition:background .25s,color .25s,filter .25s,transform .35s cubic-bezier(.22,1.4,.36,1)}
+.recipe-more svg{width:17px;height:17px}
+.recipe-more:hover,.recipe-more.on{background:color-mix(in srgb,var(--ink) 11%,transparent);
+color:var(--ink);filter:brightness(.94)}
+.recipe-more:active{transform:scale(.9);box-shadow:inset 0 2px 6px rgba(0,0,0,.28)}
+.recipe-rename{flex:1;min-width:0;padding:6px 9px;border-radius:9px;font-size:13px}
+.recipe-del{flex:1;min-width:0;font-size:12.5px;font-weight:600;color:var(--err);
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-left:6px}
+.recipes-menubg{position:absolute;inset:0;z-index:5}
+.recipes-menu{position:absolute;right:10px;z-index:6;width:138px;padding:5px;border-radius:14px;
+display:flex;flex-direction:column;
+background:linear-gradient(150deg,color-mix(in srgb,var(--surface) 78%,transparent),
+ color-mix(in srgb,var(--surface) 55%,transparent));
+backdrop-filter:blur(24px) saturate(1.8);-webkit-backdrop-filter:blur(24px) saturate(1.8);
+border:1px solid color-mix(in srgb,var(--ink) 13%,transparent);
+box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 55%,transparent),0 14px 34px rgba(10,10,25,.22);
+transform-origin:top right;animation:menuIn .38s cubic-bezier(.22,1.35,.36,1) both}
+@keyframes menuIn{from{opacity:0;transform:scale(.8) translateY(-5px)}}
+.recipes-menu button{border:0;background:transparent;color:var(--ink);text-align:left;
+padding:8px 11px;border-radius:9px;font-size:13px;font-weight:600;
+transition:background .22s,filter .22s,transform .3s cubic-bezier(.22,1.4,.36,1)}
+.recipes-menu button:hover{background:color-mix(in srgb,var(--ink) 9%,transparent);filter:brightness(.95)}
+.recipes-menu button:active{transform:scale(.96);box-shadow:inset 0 2px 6px rgba(0,0,0,.26)}
+.recipes-menu button.danger{color:var(--err)}
+.savemodal{max-width:400px}
+/* ===== small screens: dock touch targets grow back a little (still
+   far below the original), panels shrink to the viewport ===== */
 @media(max-width:900px){
  .grapharea{overflow:auto;display:flex;flex-direction:column}
- .grapharea .vue-flow{position:relative;flex:none;height:55dvh;min-height:380px;width:100%}
- .side{position:static;width:auto;max-width:none;margin:64px 96px 12px 12px;max-height:42dvh}
- .dock-left .side{margin-left:96px;margin-right:12px}
- .legend{position:static;transform:none;margin:0 96px 12px 12px;border-radius:14px;animation:none}
+ .grapharea .vue-flow{position:relative;flex:none;height:55dvh;min-height:min(380px,60dvh);width:100%}
+ .side{position:static;width:auto;max-width:none;margin:64px var(--dockoff) 12px 12px;max-height:42dvh}
+ .dock-left .side{margin-left:var(--dockoff);margin-right:12px}
+ .dock-top .side{margin-top:calc(var(--dockoff) + 52px)}
+ .legend{position:static;transform:none;margin:0 var(--dockoff) 12px 12px;border-radius:14px;animation:none;max-width:none}
+ .dock-left .legend{margin-left:var(--dockoff);margin-right:12px}
  .legendmini{position:static;transform:none;margin:0 auto 12px;animation:none}
- .palette{width:220px;max-width:52vw}
- .titlepill{max-width:calc(100% - 110px)}
+ .palette{width:min(230px,calc(100% - var(--dockoff) - 24px))}
+ .titlepill{max-width:calc(100% - var(--dockoff) - 12px)}
  .titlepill .num{display:none}
- .picker{left:12px!important;right:12px!important;width:auto}
- .formarea{flex-direction:column;padding-right:96px}
+ .picker{left:12px!important;right:12px!important;width:auto;max-height:calc(100% - 24px)}
+ .formarea{flex-direction:column;padding-right:calc(var(--dockoff) + 4px)}
+ .dock-left .formarea{padding-left:calc(var(--dockoff) + 4px);padding-right:14px}
  .formside{width:auto;position:static}
+ .formcol{max-width:none;width:100%}
+}
+@media(max-width:820px){
+ .canvaswrap{--db:30px;--da:38px;--dt:34px;--dpad:6px;--dgap:4px;--dr:20px;--dgrip:19px;--dockoff:74px}
+ .dockbtn svg{width:16px;height:16px}.dockbtn.add svg{width:19px;height:19px}
+ .dockbtn.tpl svg{width:18px;height:18px}
+ .titlepill{gap:7px;padding:6px 12px;font-size:13px}
+ .palette{top:56px}
+ .dock-top .palette{top:calc(var(--dockoff) + 44px)}
+ .crumb{max-width:calc(100% - var(--dockoff) - 16px);overflow-x:auto;scrollbar-width:none}
+ .pickergrid{grid-template-columns:repeat(auto-fill,minmax(138px,1fr))}
+ .pickercats{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
+ .pickercats button{flex:none}
+ .formarea{padding-top:64px}
+ .recipe-more{width:34px;height:38px}
+ .recipes-menu button{padding:10px 11px}
+}
+@media(max-width:480px){
+ .titlepill .chip{display:none}
+ .palette{top:52px}
+ .legend{font-size:11px;gap:5px;padding:6px 8px}
+ .formarea{padding-left:12px;padding-right:calc(var(--dockoff) + 2px)}
+ .dock-left .formarea{padding-left:calc(var(--dockoff) + 2px);padding-right:12px}
+ .recipes-head{padding:10px}
 }
 </style>

@@ -490,7 +490,10 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 :global([data-theme=dark]) .histrail{--hist:#60a5fa}
 @media(max-width:820px){.histrail{left:10px;top:70px;bottom:118px}}
 @media(max-width:640px){.msg{max-width:96%}.footsel{max-width:170px}.hint{display:none}
- .histrail.open{width:min(252px,78vw)}}
+ .histrail.open{width:min(252px,78vw)}
+ .attimg{max-width:min(260px,78vw)}.composer{padding:11px 12px 8px;border-radius:22px}
+ .capsule{padding:5px 11px;font-size:12px}.msgs{padding:8px 2px 14px;gap:12px}
+ .trayitem{max-width:min(250px,82vw)}.roundbtn{width:34px;height:34px}}
 </style>
 <style>
 .md p{margin:.35em 0}.md p:first-child{margin-top:0}.md p:last-child{margin-bottom:0}

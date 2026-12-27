@@ -267,7 +267,9 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 		}
 	}
 	if deps, ok := root["dependencies"].([]any); ok {
-		preview.Dependencies = deps
+		// Dependencies are echoed in the preview (and persisted by
+		// the saved-recipe library), so strip secrets here too.
+		preview.Dependencies = stripRecipeValue(deps, "dependencies", &stripped).([]any)
 	}
 	sort.Strings(stripped)
 	if len(stripped) > 50 {

@@ -23,12 +23,12 @@ display:flex;flex-direction:column;align-items:center;gap:3px;font-size:11px;tra
 .navbtn.on{background:var(--ink);color:var(--bg)}
 .badge-n{position:absolute;top:3px;right:8px;min-width:16px;height:16px;padding:0 4px;border-radius:9px;
 background:var(--err);color:#fff;font-size:10px;font-weight:700;display:grid;place-items:center}
-.main{flex:1;display:flex;flex-direction:column;min-width:0}
+.main{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
 .topbar{height:56px;flex:none;display:flex;align-items:center;gap:14px;padding:0 20px;
 background:var(--glass);backdrop-filter:blur(18px);border-bottom:1px solid var(--line);z-index:20}
 .topbar h1{font-size:17px;margin:0;font-weight:750;letter-spacing:-.01em}
 .topbar .sp{flex:1}
-.content{flex:1;overflow:auto;padding:20px}
+.content{flex:1;min-height:0;overflow:auto;padding:20px}
 .content.flush{padding:0;overflow:hidden;display:flex;flex-direction:column}
 .statusbar{flex:none;display:flex;gap:18px;align-items:center;padding:7px 20px;font-size:12px;color:var(--muted);
 background:var(--glass);backdrop-filter:blur(18px);border-top:1px solid var(--line);overflow-x:auto;white-space:nowrap}
@@ -56,8 +56,9 @@ background:var(--surface2);color:var(--muted)}
 .inp{width:100%;padding:9px 13px;border:1px solid var(--line);border-radius:10px;background:var(--surface);outline:none}
 .inp:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}
 textarea.inp{resize:vertical;min-height:64px}
-.grid{display:grid;gap:14px}.grid.c2{grid-template-columns:repeat(auto-fill,minmax(320px,1fr))}
-.grid.c3{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+.grid{display:grid;gap:14px}.grid.c2{grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr))}
+.grid.c3{grid-template-columns:repeat(auto-fill,minmax(min(230px,100%),1fr))}
+img,video{max-width:100%}
 .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .seg{display:inline-flex;background:var(--surface2);border-radius:999px;padding:3px}
 .seg button{border:0;background:transparent;padding:6px 16px;border-radius:999px;font-weight:650;font-size:13px;color:var(--muted)}
@@ -81,8 +82,23 @@ background:radial-gradient(900px 500px at 70% -10%,color-mix(in srgb,var(--accen
 .switch input:checked+i:after{left:21px}
 table.tbl{width:100%;border-collapse:collapse}table.tbl td,table.tbl th{padding:9px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 .logbox{font-family:var(--mono);font-size:12px;background:var(--surface2);border-radius:10px;padding:12px;white-space:pre-wrap;word-break:break-all;max-height:320px;overflow:auto}
-@media(max-width:820px){.shell{flex-direction:column}.rail{order:2;width:100%;flex-direction:row;overflow-x:auto;padding:6px;border-right:0;border-top:1px solid var(--line)}
-.logo{display:none}.navbtn{width:auto;flex:none;padding:6px 10px}.content{padding:14px}.topbar{padding:0 14px}}
+@media(max-width:820px){.shell{flex-direction:column}.rail{order:2;width:100%;flex-direction:row;overflow-x:auto;scrollbar-width:none;padding:6px 6px calc(6px + env(safe-area-inset-bottom));border-right:0;border-top:1px solid var(--line)}
+.logo{display:none}.navbtn{width:auto;flex:none;padding:6px 9px;font-size:10px}.navbtn svg{width:19px;height:19px}
+.content{padding:14px}.topbar{height:50px;padding:0 12px;gap:8px}.topbar h1{font-size:15px;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis}.topbar .btn{padding:5px 11px;font-size:12px;flex:none}
+.statusbar{gap:12px;padding:6px 12px;font-size:11px;scrollbar-width:none}
+.grid{gap:10px}.card{padding:14px}.row{gap:8px}
+.modal-bg{padding:10px}.modal{padding:16px;border-radius:16px;max-height:90dvh}
+.tabs{overflow-x:auto;scrollbar-width:none}.tabs button{flex:none;padding:9px 11px}
+.seg{max-width:100%;overflow-x:auto;scrollbar-width:none}.seg button{padding:6px 12px;flex:none}
+.fontswitch{width:min(220px,100%)}
+table.tbl{display:block;overflow-x:auto;scrollbar-width:thin}
+.toast{bottom:calc(84px + env(safe-area-inset-bottom));max-width:92vw;text-align:center}
+.inp{padding:9px 11px}textarea.inp{min-height:56px}}
+@media(max-width:480px){.content{padding:10px}.topbar{gap:6px}.topbar h1{font-size:14px}
+.topbar .chip{display:none}.btn{padding:6px 13px}.btn.sm{padding:4px 10px}
+.chip{padding:2px 8px;font-size:11px}.card{padding:12px;border-radius:12px}
+.statusbar{gap:10px}.navbtn{padding:5px 7px}}
 
 /* Minecraft pixel font (open-source Press Start 2P, OFL; CJK falls
    back to system fonts since the pixel face has no CJK glyphs) */
