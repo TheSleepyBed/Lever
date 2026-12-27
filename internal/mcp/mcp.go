@@ -47,6 +47,11 @@ type ServerConfig struct {
 	TimeoutMs int `json:"timeout_ms,omitempty"`
 	// MaxRestarts bounds crash restarts per call; 0 means 1.
 	MaxRestarts int `json:"max_restarts,omitempty"`
+	// Cwd is the managed package dir for zip-imported servers;
+	// relative command/args resolve there.
+	Cwd string `json:"cwd,omitempty"`
+	// PackageHash locks approval to the whole zip package.
+	PackageHash string `json:"package_hash,omitempty"`
 }
 
 const DefaultTimeout = 60 * time.Second
@@ -395,6 +400,9 @@ func (m *Manager) getProc(srv *Server) (*proc, error) {
 
 func startProc(cfg ServerConfig) (*proc, error) {
 	cmd := exec.Command(cfg.Command, cfg.Args...)
+	if cfg.Cwd != "" {
+		cmd.Dir = cfg.Cwd
+	}
 	// Cleared environment + allowlist only.
 	env := []string{}
 	for _, name := range cfg.EnvAllowlist {

@@ -147,7 +147,7 @@ func (s *skillStore) enabled(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, ok := s.data.Enabled[id]
-	return !ok || v // default enabled once approved; approval still gates use
+	return ok && v // manual switch: default OFF until a human enables
 }
 
 func (s *skillStore) setEnabled(id string, on bool) {
@@ -239,7 +239,7 @@ func (s *mcpStore) enabled(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, ok := s.data.Enabled[name]
-	return !ok || v
+	return ok && v
 }
 
 func (s *mcpStore) setEnabled(name string, on bool) {

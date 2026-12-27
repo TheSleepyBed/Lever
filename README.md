@@ -9,7 +9,7 @@
 集成版 `2.0.0-vue`（整站 Vue 3 + Vue Flow 前端，构建产物 `frontend/dist` 静态嵌入 Go 二进制，运行时单二进制；前端源码在 `frontend-src/`，`npm run build` 重建）。73 项功能对照见 `docs/功能对照清单.md`，测试证据见 `docs/测试报告.md`，界面截图在 `screenshots/`。
 
 
-- **对话历史竖栏**：对话中心左侧悬浮竖栏，收起为窄 icon 列、悬浮展开标题，新建对话在栏最下面；多会话本地存储。
+- **对话历史竖栏**：对话中心左侧悬浮竖栏，收起为窄 icon 列、悬浮展开标题，新建对话在栏最下面；贴左侧导航栏 10px，图标/文字蓝色；多会话本地存储。
 
 ## 快速开始
 
@@ -47,7 +47,7 @@ lever-windows.exe -config config.toml    # Windows
 - **审批中心**：批准/拒绝；参数只读展示（改参执行未实现，要改范围请拒绝后重发）。
 - **记忆管理**：Markdown 记忆 + 模型候选（确认才写入，冲突需强制确认）。
 - **知识库 / Wiki**：导入 txt/md/pdf（单文件上限 10MB，扫描版 PDF 无文本层会明确报错）分块建索引，BM25 检索（中文二元分词）带来源（文档/分块/分数）；`config.toml` 的 `[knowledge]` 两键都填可再接 OpenAI 兼容 embedding 端点做向量召回融合，key 只存环境变量名（`embedding_api_key_env`），不填即纯 BM25。Wiki 是分类+标签的条目页，与文档同一索引可搜；模型经 `knowledge` 节点（search/read/write_candidate）写入的只进候选队列，你确认后才成为 Wiki 条目，拒绝即丢弃。数据在 `data/knowledge/`，随备份快照。
-- **Skills-MCP**：注册后必须批准并锁定哈希才能启用；更新哈希变化自动待复审；环境快照可恢复。
+- **Skills-MCP**：导入支持粘贴/单文件（SKILL.md、MCP JSON）与 **.zip 包**（包内含 SKILL.md 或 mcp.json 即可，可带一层包裹文件夹；后端内存解包校验：大小/文件数上限、防 zip-slip 与符号链接，包内其余文件只登记清单与哈希、不解包不执行）；预览后待审批，批准锁定哈希、手动开开关才同步 dsh；更新哈希变化自动待复审；环境快照可恢复。
 - **极简浏览器**：有头窗口 + 编号元素，不推流；截图只在你点按钮时抓一张。登录/验证码由你在有头窗口处理。地址可只填域名（自动补 https://，localhost/私网补 http://）。独立 profile 强制绝对路径 `data/browser-profile` + 全新窗口，拒绝日常 Edge/Chrome profile，不接管日常浏览器；Windows 自动检测 Edge/Chrome（注册表 App Paths、Program Files (x86)/Program Files、%LOCALAPPDATA%、PATH），逐个尝试，失败报错带尝试过的路径与 stderr 尾部。Clash fake-IP DNS（198.18.0.0/15）默认放行（`browser.allow_fake_ip`，设置页可关），真私网仍拦截，局域网目标在「设置 → 极简浏览器」的 `allow_private_hosts` 精确放行（持久化、立即生效）。模型共 11 个浏览器工具：原 8 个（browser_navigate/browser_snapshot/browser_click/browser_type/browser_press/browser_scroll/browser_wait/browser_screenshot）+ `browser_source`（按 CSS 选择器或可见文本查 DOM，返回标签/文本/属性摘要与中心坐标，限量截断、内容标不可信）+ `browser_mouse`（move/click/double_click/drag 到绝对视口坐标，越界拒绝，高风险目标仍需审批）+ `browser_screenshot_grid`（截图叠加每 100px 坐标网格与标签，视觉模型看图报坐标再用 browser_mouse 点）。前端浏览器页有「网格截图（坐标）」按钮，悬停图片显示坐标。浏览器用独立持久 profile（默认 `data/browser-profile`，cookie/登录态重启保留，不碰日常浏览器 profile），有头模式使用真实 Edge/Chromium 默认 User-Agent（无 Headless 标识、不做指纹伪装）；状态接口返回 profile 路径与实际 UA。
 - **环境检测**：检测 dsh / Node（dsh 要求 ^24.22.3 || >=26.13.1）/ Edge-Chromium / 模型端点连通 / 目录权限 / dsh profile；能自动补全的一键补全（建目录、重生成 profile），需手动的给出确切指引；dsh 缺失可在此下载固定版（哈希校验）或选择直连模式。
 - **系统/备份**：DeepSeek Harness 状态卡（状态/PID/版本/重启次数/日志路径/自动拉起开关）、状态、快照、定时任务（cron）、TOTP 注册、踢远程会话、配方导出。

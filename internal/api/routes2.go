@@ -71,7 +71,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	if d.Skills != nil {
 		if list, err := d.Skills.List(); err == nil {
 			for _, sk := range list {
-				enabled := true
+				enabled := false
 				if d.Toggles != nil {
 					enabled = d.Toggles.SkillEnabled(sk.Manifest.ID)
 				}
@@ -93,7 +93,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	if d.MCP != nil {
 		if list, err := d.MCP.List(); err == nil {
 			for _, srv := range list {
-				enabled := true
+				enabled := false
 				if d.Toggles != nil {
 					enabled = d.Toggles.MCPEnabled(srv.Config.Name)
 				}

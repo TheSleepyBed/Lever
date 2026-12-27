@@ -25,6 +25,7 @@ type MCPMount struct {
 	Command      string
 	Args         []string
 	EnvAllowlist []string
+	Cwd          string
 }
 
 // GenerateDSHPatch renders cordis.patch.yml for a dsh profile
@@ -114,6 +115,9 @@ func GenerateDSHPatch(cfg *config.Config, mount CollabMount, extra ...MCPMount) 
 				quoted[i] = yamlScalar(a)
 			}
 			fmt.Fprintf(&b, "        envAllowlist: [%s]\n", strings.Join(quoted, ", "))
+		}
+		if m.Cwd != "" {
+			fmt.Fprintf(&b, "        cwd: %s\n", yamlScalar(m.Cwd))
 		}
 		fmt.Fprintf(&b, "        toolCallTimeoutMs: %d\n", cfg.Limits.ToolCallTimeoutMs)
 	}

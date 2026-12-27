@@ -208,6 +208,7 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 <template>
 <div class="chatwrap" @dragover.prevent="dragging=true" @dragleave="dragging=false" @drop.prevent="onDrop">
  <div v-if="dragging" class="dropmask">松开上传图片 / 视频 / 文件</div>
+ <Teleport to="body">
  <aside class="histrail" :class="{open:railOpen}" aria-label="历史对话"
   @mouseenter="railEnter" @mouseleave="railLeave" @focusin="railEnter" @focusout="railLeave">
   <button class="histhead" title="历史对话" @click="railOpen=!railOpen">
@@ -230,6 +231,7 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
    <span class="histlabel">新建对话</span>
   </button>
  </aside>
+ </Teleport>
  <div class="msgs" ref="scrollBox" @click="onMsgsClick">
   <div v-for="(m,i) in msgs" :key="i" class="msg" :class="m.who">
    <details v-if="m.reasoning" class="reasoning">
@@ -371,8 +373,10 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .newchat{border:0;background:transparent;color:var(--muted);font-size:12.5px;font-weight:650}
 .newchat:hover{color:var(--ink)}
 .hint{font-size:12px;color:var(--muted)}
-/* ---- 左侧悬浮历史对话竖栏：收起窄 icon 列，悬浮弹簧展开 ---- */
-.histrail{position:fixed;left:92px;top:84px;bottom:58px;z-index:25;width:54px;
+/* ---- 左侧悬浮历史对话竖栏：收起窄 icon 列，悬浮弹簧展开 ----
+   Teleport 到 body，避免父级入场动画 transform 劫持 fixed 定位；
+   left = 左导航栏宽 76px + 10px 间距，贴着导航栏。 */
+.histrail{--hist:#2563eb;position:fixed;left:calc(76px + 10px);top:84px;bottom:58px;z-index:25;width:54px;
  display:flex;flex-direction:column;gap:4px;padding:10px 7px;overflow:hidden;
  background:var(--glass);backdrop-filter:blur(22px) saturate(1.5);
  -webkit-backdrop-filter:blur(22px) saturate(1.5);
@@ -390,7 +394,7 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
  border-radius:50%;transition:transform .55s var(--spring),background .3s,color .3s}
 .histicon svg,.histnewicon svg{width:19px;height:19px;fill:none;stroke:currentColor;
  stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
-.histrail.open .histicon{transform:rotate(-24deg);color:var(--accent)}
+.histrail.open .histicon{transform:rotate(-24deg);color:var(--hist)}
 .histlabel{flex:1;white-space:nowrap;font-weight:700;font-size:13px;color:var(--ink);
  opacity:0;transform:translateX(-10px);transition:opacity .3s var(--ease) .05s,transform .5s var(--spring) .05s}
 .histrail.open .histlabel{opacity:1;transform:none}
@@ -408,20 +412,20 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .histitem:hover{background:color-mix(in srgb,var(--ink) 6%,transparent)}
 .histrail.open .histitem:hover{transform:translateX(3px)}
 .histitem:active{transform:scale(.97)}
-.histitem.on{background:color-mix(in srgb,var(--accent) 13%,transparent)}
+.histitem.on{background:color-mix(in srgb,var(--hist) 13%,transparent)}
 .histdot{flex:none;width:32px;height:32px;display:grid;place-items:center;border-radius:50%;
  background:var(--surface2);color:var(--muted);font-size:13px;font-weight:750;
  transition:transform .55s var(--spring),background .3s,color .3s,box-shadow .35s}
 .histitem:hover .histdot{transform:scale(1.12)}
-.histitem.on .histdot{background:var(--accent);color:#fff;transform:scale(1.06);
- box-shadow:0 4px 14px color-mix(in srgb,var(--accent) 45%,transparent)}
+.histitem.on .histdot{background:var(--hist);color:#fff;transform:scale(1.06);
+ box-shadow:0 4px 14px color-mix(in srgb,var(--hist) 45%,transparent)}
 .histmeta{flex:1;min-width:0;width:168px;display:flex;flex-direction:column;
  opacity:0;transform:translateX(-12px);pointer-events:none;
  transition:opacity .28s var(--ease) .04s,transform .52s var(--spring) .04s}
 .histrail.open .histmeta{opacity:1;transform:none;pointer-events:auto}
 .histmeta b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
  font-size:13px;font-weight:650;line-height:1.35}
-.histitem.on .histmeta b{color:var(--accent)}
+.histitem.on .histmeta b{color:var(--hist)}
 .histmeta small{white-space:nowrap;font-size:11px;color:var(--muted)}
 .histdel{flex:none;width:22px;height:22px;display:grid;place-items:center;border-radius:50%;
  color:var(--muted);font-size:15px;line-height:1;opacity:0;transform:scale(.6);
@@ -433,11 +437,12 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .histrail.open .histempty{opacity:1}
 .histnew{margin-top:auto;border-top:1px solid color-mix(in srgb,var(--ink) 9%,transparent);
  padding-top:11px}
-.histnewicon{background:var(--accent);color:#fff;
- box-shadow:0 5px 16px color-mix(in srgb,var(--accent) 42%,transparent)}
+.histnewicon{background:var(--hist);color:#fff;
+ box-shadow:0 5px 16px color-mix(in srgb,var(--hist) 42%,transparent)}
 .histnew:hover .histnewicon{transform:rotate(90deg) scale(1.1)}
 .histnew:active .histnewicon{transform:rotate(90deg) scale(.94)}
-.histnew .histlabel{color:var(--accent)}
+.histnew .histlabel{color:var(--hist)}
+:global([data-theme=dark]) .histrail{--hist:#60a5fa}
 @media(max-width:820px){.histrail{left:10px;top:70px;bottom:118px}}
 @media(max-width:640px){.msg{max-width:96%}.footsel{max-width:170px}.hint{display:none}
  .histrail.open{width:min(252px,78vw)}}

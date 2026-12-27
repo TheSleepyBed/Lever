@@ -317,26 +317,42 @@ async function capDelete(s){if(!confirm('删除 '+s.name+'？会同时从 dsh �
   body:JSON.stringify({kind:String(s.kind).toLowerCase()})})
  toast(r.ok?'已删除并从 dsh 移除':(r.data?.error?.message||'删除失败'));loadLive()}
 /* capability import: file/paste -> preview -> confirm */
-const capImport=reactive({open:false,kind:'skill',name:'',content:'',fileName:'',preview:null,err:'',busy:false})
+const capImport=reactive({open:false,kind:'skill',name:'',content:'',fileName:'',zipBase64:'',preview:null,err:'',busy:false})
 const capPlaceholder=computed(()=>capImport.kind==='mcp'
  ?JSON.stringify({mcpServers:{'my-mcp':{command:'npx',args:['-y','pkg']}}})
  :'---\nname: my-skill\ndescription: 做什么\npermissions: read_only\n---\n正文…')
-function capImportOpen(kind){Object.assign(capImport,{open:true,kind:kind||'skill',name:'',content:'',fileName:'',preview:null,err:''})}
-async function capFile(ev){const f=ev.target.files[0];if(!f)return
- capImport.fileName=f.name;capImport.content=await f.text();capImport.preview=null
- if(!capImport.name)capImport.name=f.name.replace(/\.(md|json|txt)$/i,'').replace(/^SKILL$/i,'')
+function capImportOpen(kind){Object.assign(capImport,{open:true,kind:kind||'skill',name:'',content:'',fileName:'',zipBase64:'',preview:null,err:''})}
+async function capFile(ev){const f=ev.target.files[0];ev.target.value='';if(!f)return
+ capImport.fileName=f.name;capImport.preview=null;capImport.zipBase64='';capImport.err='';capImport.busy=true
+ try{await capReadFile(f)}catch(e){capImport.err='读取文件失败：'+e.message}finally{capImport.busy=false}}
+async function capReadFile(f){
+ capImport.name=capImport.kind==='skill'?f.name.replace(/\.(md|json|txt|zip)$/i,'').replace(/^SKILL$/i,''):''
+ const head=new Uint8Array(await f.slice(0,4).arrayBuffer())
+ const isZip=/\.zip$/i.test(f.name)||(head[0]===0x50&&head[1]===0x4b&&head[2]===0x03&&head[3]===0x04)
+ if(isZip){
+  if(f.size>20*1024*1024){capImport.err='zip 包超过 20MB 上限';return}
+  const buf=new Uint8Array(await f.arrayBuffer());let bin=''
+  for(let i=0;i<buf.length;i+=32768)bin+=String.fromCharCode(...buf.subarray(i,i+32768))
+  capImport.zipBase64=btoa(bin);capImport.content=''
+  if(/mcp/i.test(f.name))capImport.kind='mcp'
+  toast('已读取 zip 包 '+f.name+'，点预览解析（后端解包校验，不执行包内文件）');return}
+ const raw=await f.arrayBuffer()
+ try{capImport.content=new TextDecoder('utf-8',{fatal:true}).decode(raw)}
+ catch{capImport.content=new TextDecoder('gbk').decode(raw)}
  if(/mcp/i.test(f.name)||capImport.content.includes('mcpServers'))capImport.kind='mcp'
  toast('已读取 '+f.name+'，点预览解析')}
+function capPayload(){return{kind:capImport.kind,name:capImport.name,
+ content:capImport.content,content_base64:capImport.zipBase64,
+ filename:capImport.fileName,source:capImport.fileName||'手动导入'}}
 async function capPreview(){
- if(!capImport.content.trim())return capImport.err='先选择文件或粘贴内容'
+ if(!capImport.content.trim()&&!capImport.zipBase64)return capImport.err='先选择文件（含 .zip 包）或粘贴内容'
  capImport.err='';capImport.busy=true
  try{
   if(S.demo){capImport.preview={kind:capImport.kind,id:capImport.name||'demo-skill',
    name:capImport.name||'demo-skill',version:'1.0.0',hash:'sha256:演示哈希（真机由后端计算）',
    risk:'L1',perm:'read_only',warnings:['演示预览：真机由后端解析 frontmatter/JSON 并算哈希'],
-   content_preview:capImport.content.slice(0,600)};return}
-  const r=await api('/api/capabilities/preview',{method:'POST',body:JSON.stringify(
-   {kind:capImport.kind,name:capImport.name,content:capImport.content,source:capImport.fileName||'手动导入'})})
+   content_preview:capImport.zipBase64?('zip 包 '+capImport.fileName+'（演示：真机由后端解包校验）'):capImport.content.slice(0,600)};return}
+  const r=await api('/api/capabilities/preview',{method:'POST',body:JSON.stringify(capPayload())})
   if(r.ok)capImport.preview=r.data.preview
   else capImport.err=r.data?.error?.message||'预览失败'
  }finally{capImport.busy=false}}
@@ -349,8 +365,7 @@ async function capDoImport(){
     version:pv.version||'',hash:pv.hash,enabled:false,manual_enabled:false,dsh_synced:false,
     approval:'待审批',perm:pv.perm||'',risk:pv.risk,description:pv.description||''})
    capImport.open=false;return toast('已导入为待审批（演示）')}
-  const r=await api('/api/capabilities/import',{method:'POST',body:JSON.stringify(
-   {kind:capImport.kind,name:capImport.name,content:capImport.content,source:capImport.fileName||'手动导入'})})
+  const r=await api('/api/capabilities/import',{method:'POST',body:JSON.stringify(capPayload())})
   if(r.ok){capImport.open=false;toast('已导入为待审批：批准锁定哈希后，手动打开开关才同步到 dsh');loadLive()}
   else capImport.err=r.data?.error?.message||'导入失败'
  }finally{capImport.busy=false}}
@@ -904,15 +919,15 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
 <div v-if="capImport.open" class="modal-bg" @click.self="capImport.open=false">
  <div class="modal"><h3 style="margin-top:0">导入 {{capImport.kind==='mcp'?'MCP':'Skill'}}</h3>
   <div class="row" style="margin-bottom:12px">
-   <button class="btn sm" :class="{primary:capImport.kind==='skill'}" @click="capImport.kind='skill';capImport.preview=null">Skill（SKILL.md）</button>
-   <button class="btn sm" :class="{primary:capImport.kind==='mcp'}" @click="capImport.kind='mcp';capImport.preview=null">MCP（JSON/命令）</button></div>
-  <div class="field"><label>文件</label>
-   <input class="inp" type="file" accept=".md,.json,.txt,text/markdown,application/json,text/plain" @change="capFile">
+   <button class="btn sm" :class="{primary:capImport.kind==='skill'}" @click="capImport.kind='skill';capImport.preview=null">Skill（SKILL.md / zip）</button>
+   <button class="btn sm" :class="{primary:capImport.kind==='mcp'}" @click="capImport.kind='mcp';capImport.preview=null">MCP（JSON/命令 / zip）</button></div>
+  <div class="field"><label>文件（默认 .zip 包，内含 SKILL.md 或 mcp.json 即可；也兼容 .md / .json / .txt）</label>
+   <input class="inp" type="file" accept=".zip,application/zip,.md,.json,.txt,text/markdown,application/json,text/plain" @change="capFile">
    <p v-if="capImport.fileName" class="muted small">已选 {{capImport.fileName}}</p></div>
   <div class="field"><label>名称（可选，文件里有则自动识别）</label>
-   <input class="inp" v-model="capImport.name" placeholder="如 code-explore / searxng-search"></div>
+   <input class="inp" v-model="capImport.name" @input="capImport.preview=null" placeholder="可选；MCP 以包内名称为准"></div>
   <div class="field"><label>{{capImport.kind==='mcp'?'粘贴 MCP JSON（{name,command,args} 或 mcpServers 格式）或命令行':'粘贴 SKILL.md（frontmatter + 正文）或 JSON'}}</label>
-   <textarea class="inp num" rows="8" v-model="capImport.content" @input="capImport.preview=null"
+   <textarea class="inp num" rows="8" v-model="capImport.content" @input="capImport.preview=null;capImport.zipBase64=''"
     :placeholder="capPlaceholder"></textarea></div>
   <p v-if="capImport.err" class="small" style="color:var(--err)">{{capImport.err}}</p>
   <div v-if="capImport.preview" class="card" style="margin-bottom:12px;background:var(--surface2)">
@@ -922,6 +937,8 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
    <p v-if="capImport.preview.description" class="small">{{capImport.preview.description}}</p>
    <p class="small">权限：{{capImport.preview.perm||'—'}}</p>
    <p v-if="capImport.preview.command" class="small num" style="word-break:break-all">命令：{{capImport.preview.command}} {{(capImport.preview.args||[]).join(' ')}}</p>
+   <p v-if="capImport.preview.env_allowlist?.length" class="small">env 白名单（只传变量名，值不保存）：{{capImport.preview.env_allowlist.join('、')}}</p>
+   <p v-if="capImport.preview.files?.length" class="small num" style="word-break:break-all">包内文件（{{capImport.preview.files.length}}）：{{capImport.preview.files.join('、')}}<br>清单入口：{{capImport.preview.entry}}<br>包哈希：{{capImport.preview.package_hash}}</p>
    <p v-for="w in (capImport.preview.warnings||[])" :key="w" class="small" style="color:var(--warn)">⚠ {{w}}</p>
    <div v-if="capImport.preview.content_preview" class="logbox">{{capImport.preview.content_preview}}</div>
    <p class="muted small">预览未注册、未执行。确认导入后进待审批，批准锁定哈希后手动打开开关才启用并同步到 dsh。</p></div>

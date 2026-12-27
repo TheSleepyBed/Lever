@@ -16,6 +16,8 @@ package api
 //          bare command line "npx -y pkg" with a name.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -32,6 +34,10 @@ type capabilityImportRequest struct {
 	Content string `json:"content"`
 	Text    string `json:"text"`
 	Source  string `json:"source"`
+	// ContentBase64 carries a .zip package (skill or MCP) unpacked
+	// and validated in memory; Filename is its display name.
+	ContentBase64 string `json:"content_base64"`
+	Filename      string `json:"filename"`
 }
 
 type parsedCapability struct {
@@ -40,6 +46,10 @@ type parsedCapability struct {
 	Content  string // skill body
 	Config   mcp.ServerConfig
 	Warnings []string
+	Files    []string // zip package inventory (nil for paste)
+	PkgHash  string   // sha256 of the raw zip ("" for paste)
+	Entry    string   // manifest path inside the zip
+	Entries  []zipEntryData
 }
 
 func (p *parsedCapability) hash() string {
@@ -52,6 +62,7 @@ func (p *parsedCapability) hash() string {
 func (p *parsedCapability) previewDTO() map[string]any {
 	out := map[string]any{
 		"kind": p.Kind, "hash": p.hash(), "warnings": p.Warnings,
+		"files": p.Files, "package_hash": p.PkgHash, "entry": p.Entry,
 		"status": "pending", "approval": "待审批",
 		"note": "预览未注册、未执行；确认导入后进待审批，批准锁定哈希后才能手动启用并同步到 dsh",
 	}
@@ -77,8 +88,8 @@ func (p *parsedCapability) previewDTO() map[string]any {
 		out["perm"] = strings.Join(p.Manifest.Permissions, " · ")
 		out["risk"] = sk.RiskLevel()
 		body := p.Content
-		if len(body) > 2000 {
-			body = body[:2000] + "\n…（预览截断）"
+		if r := []rune(body); len(r) > 2000 {
+			body = string(r[:2000]) + "\n…（预览截断）"
 		}
 		out["content_preview"] = body
 	}
@@ -86,6 +97,43 @@ func (p *parsedCapability) previewDTO() map[string]any {
 }
 
 func parseCapabilityImport(req capabilityImportRequest) (*parsedCapability, error) {
+	if strings.TrimSpace(req.ContentBase64) != "" {
+		kind := strings.ToLower(strings.TrimSpace(req.Kind))
+		pkg, err := extractCapabilityZip(kind, req.ContentBase64)
+		if err != nil {
+			return nil, err
+		}
+		if kind == "" {
+			kind = "skill"
+			lower := strings.ToLower(pkg.EntryName)
+			if strings.HasSuffix(lower, ".json") &&
+				!strings.HasSuffix(lower, "skill.json") &&
+				!strings.HasSuffix(lower, "manifest.json") {
+				kind = "mcp"
+			}
+		}
+		req.Kind = kind
+		req.Content = pkg.EntryText
+		req.ContentBase64 = "" // avoid re-entering the zip branch
+		if req.Source == "" {
+			req.Source = req.Filename
+		}
+		parsed, err := parseCapabilityImport(req)
+		if err != nil {
+			return nil, err
+		}
+		parsed.Files, parsed.PkgHash, parsed.Entry, parsed.Entries = pkg.Files, pkg.PackageHash, pkg.EntryName, pkg.Entries
+		parsed.Warnings = append(pkg.Warnings, parsed.Warnings...)
+		if parsed.Kind == "skill" && len(pkg.Files) > 1 {
+			// Fold the package inventory into the content so the
+			// approval hash locks the whole package, not just
+			// SKILL.md. Files extract to a managed dir on import.
+			parsed.Content += "\n\n<!-- lever zip package " + pkg.PackageHash +
+				" entry " + pkg.EntryName + " files: " +
+				strings.Join(pkg.Files, ", ") + " -->"
+		}
+		return parsed, nil
+	}
 	text := strings.TrimSpace(req.Content)
 	if text == "" {
 		text = strings.TrimSpace(req.Text)
@@ -133,13 +181,22 @@ func parseMCPImport(req capabilityImportRequest, text string) (*parsedCapability
 			}
 			sort.Strings(names)
 			name := req.Name
-			if name == "" {
-				name = names[0]
+			if _, ok := servers[name]; !ok {
+				// The package's own server name wins over a
+				// filename-derived guess (mcp.json / search-mcp.zip).
+				if len(names) == 1 {
+					if name != "" {
+						p.Warnings = append(p.Warnings,
+							"名称以包内 MCP 为准："+names[0]+"（忽略填写的 "+name+"）")
+					}
+					name = names[0]
+				} else if name == "" {
+					name = names[0]
+				} else {
+					return nil, fmt.Errorf("mcpServers 里没有 %q（有：%s）", name, strings.Join(names, ", "))
+				}
 			}
-			srv, ok := servers[name]
-			if !ok {
-				return nil, fmt.Errorf("mcpServers 里没有 %q（有：%s）", name, strings.Join(names, ", "))
-			}
+			srv := servers[name]
 			if len(names) > 1 {
 				p.Warnings = append(p.Warnings,
 					fmt.Sprintf("文件含 %d 个 MCP，本次只导入 %q；其余请逐个导入", len(names), name))
@@ -183,6 +240,16 @@ func parseMCPImport(req capabilityImportRequest, text string) (*parsedCapability
 		}
 		p.Config = mcp.ServerConfig{Name: name, Command: fields[0], Args: fields[1:]}
 		p.Warnings = append(p.Warnings, "按空格拆分命令行；含空格的参数请改用 JSON 格式")
+	}
+	for _, a := range p.Config.Args {
+		low := strings.ToLower(a)
+		if strings.Contains(low, "api-key") || strings.Contains(low, "apikey") ||
+			strings.Contains(low, "token") || strings.Contains(low, "secret") ||
+			strings.Contains(low, "password") {
+			p.Warnings = append(p.Warnings,
+				"args 里疑似含密钥参数（"+a+"），会明文保存并展示；建议改用 env 白名单传密钥")
+			break
+		}
 	}
 	if err := p.Config.Validate(); err != nil {
 		return nil, err
@@ -272,6 +339,14 @@ func parseSkillImport(req capabilityImportRequest, text string) (*parsedCapabili
 	} else {
 		man.ID = slugify(man.ID)
 	}
+	if man.ID == "" || man.ID[0] < 'a' || man.ID[0] > 'z' {
+		// Pure-Chinese (or digit-leading) names slug to nothing
+		// usable; derive a stable id from the name hash instead
+		// of failing the import.
+		sum := sha256.Sum256([]byte(man.Name))
+		man.ID = "skill-" + hex.EncodeToString(sum[:4])
+		p.Warnings = append(p.Warnings, "名称无法生成英文 id，已按内容哈希生成 id "+man.ID)
+	}
 	if man.Version == "" {
 		man.Version = "1.0.0"
 		p.Warnings = append(p.Warnings, "未声明 version，按 1.0.0 注册；内容变化会触发复审")
@@ -308,7 +383,7 @@ func splitCSV(v string) []string {
 
 func (s *Server) handlePreviewCapability(w http.ResponseWriter, r *http.Request) {
 	var req capabilityImportRequest
-	if !decodeBody(w, r, &req) {
+	if !decodeCapabilityBody(w, r, &req) {
 		return
 	}
 	parsed, err := parseCapabilityImport(req)
@@ -325,7 +400,7 @@ func (s *Server) handlePreviewCapability(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleImportCapability(w http.ResponseWriter, r *http.Request) {
 	d := s.dep()
 	var req capabilityImportRequest
-	if !decodeBody(w, r, &req) {
+	if !decodeCapabilityBody(w, r, &req) {
 		return
 	}
 	parsed, err := parseCapabilityImport(req)
@@ -334,6 +409,21 @@ func (s *Server) handleImportCapability(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.snapshotBeforeChange()
+	if parsed.Kind == "mcp" && len(parsed.Entries) > 0 {
+		dir, err := s.extractZipPackageToManagedDir(parsed, parsed.Config.Name)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "import_failed", "zip 解压到受管目录失败："+err.Error())
+			return
+		}
+		parsed.Config.Cwd = dir
+		parsed.Config.PackageHash = parsed.PkgHash
+	}
+	if parsed.Kind == "skill" && len(parsed.Entries) > 0 {
+		if _, err := s.extractZipPackageToManagedDir(parsed, parsed.Manifest.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, "import_failed", "zip 解压到受管目录失败："+err.Error())
+			return
+		}
+	}
 	if parsed.Kind == "mcp" {
 		if d.MCP == nil {
 			unavailable(w, "MCP 管理器")
