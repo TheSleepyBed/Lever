@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
+	"lever/internal/storage"
+	"lever/internal/task"
 )
 
 func TestParseSubAgentEnvelope(t *testing.T) {

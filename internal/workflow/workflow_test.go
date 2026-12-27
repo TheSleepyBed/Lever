@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -436,26 +437,29 @@ func loadRepoTemplates(t *testing.T) *TemplateStore {
 	return store
 }
 
-func TestTenTemplatesInstantiate(t *testing.T) {
+func TestBuiltinTemplatesInstantiate(t *testing.T) {
 	store := loadRepoTemplates(t)
 	want := []string{"research", "folder-organize", "code-review", "web-monitor",
 		"video-analysis", "data-extract", "multi-review", "scheduled-patrol",
-		"daily-memory-digest", "knowledge-search", "loop-dispatch-demo"}
+		"daily-memory-digest", "knowledge-search", "loop-dispatch-demo",
+		"folder-video-summary", "folder-video-tag"}
 	if len(store.List()) != len(want) {
 		t.Fatalf("templates=%d want %d", len(store.List()), len(want))
 	}
 	samples := map[string]map[string]any{
-		"research":            {"topic": "本地模型工具调用"},
-		"folder-organize":     {"folder": "downloads"},
-		"code-review":         {"path": "src"},
-		"web-monitor":         {"url": "https://example.com/page"},
-		"video-analysis":      {"path": "videos/a.mp4"},
-		"data-extract":        {"source": "data.txt", "fields": "name,price"},
-		"multi-review":        {"topic": "发布计划"},
-		"scheduled-patrol":    {"url": "https://example.com/health", "interval_minutes": 30},
-		"daily-memory-digest": {"time": "23:30"},
-		"knowledge-search":    {"question": "PowerShell 脚本为什么乱码"},
-		"loop-dispatch-demo":  {},
+		"research":             {"topic": "本地模型工具调用"},
+		"folder-organize":      {"folder": "downloads"},
+		"code-review":          {"path": "src"},
+		"web-monitor":          {"url": "https://example.com/page"},
+		"video-analysis":       {"path": "videos/a.mp4"},
+		"data-extract":         {"source": "data.txt", "fields": "name,price"},
+		"multi-review":         {"topic": "发布计划"},
+		"scheduled-patrol":     {"url": "https://example.com/health", "interval_minutes": 30},
+		"daily-memory-digest":  {"time": "23:30"},
+		"knowledge-search":     {"question": "PowerShell 脚本为什么乱码"},
+		"loop-dispatch-demo":   {},
+		"folder-video-summary": {"folder": "videos"},
+		"folder-video-tag":     {"folder": "videos"},
 	}
 	for _, id := range want {
 		tpl, ok := store.Get(id)
@@ -553,5 +557,45 @@ func TestArtifactIndex(t *testing.T) {
 	}
 	if err := ix.Register(&Artifact{Path: ""}); err == nil {
 		t.Fatal("empty path accepted")
+	}
+}
+
+// Folder-video template: the dispatch objective inside the loop
+// subgraph must carry the instantiated question while keeping
+// {{_item}}/{{iteration}} for per-round rendering, and the loop
+// must filter file_walk entries by video extensions.
+func TestFolderVideoSummaryTemplateShape(t *testing.T) {
+	store := loadRepoTemplates(t)
+	tpl, ok := store.Get("folder-video-summary")
+	if !ok {
+		t.Fatal("missing folder-video-summary template")
+	}
+	wf, err := tpl.Instantiate("run-videos", map[string]any{
+		"folder": "clips", "question": "这个视频的结论是什么？",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loop *Node
+	for i := range wf.Nodes {
+		if wf.Nodes[i].ID == "each_video" {
+			loop = &wf.Nodes[i]
+		}
+	}
+	if loop == nil || loop.Type != NodeLoop || loop.Preset != "each" {
+		t.Fatalf("each_video loop node missing: %+v", wf.Nodes)
+	}
+	if got := loop.Inputs["items"]; got != "{{list_videos.data.entries}}" {
+		t.Errorf("loop items binding = %v, want file_walk entries", got)
+	}
+	exts, _ := loop.Config["extensions"].([]any)
+	if len(exts) == 0 {
+		t.Fatalf("loop extensions missing: %+v", loop.Config)
+	}
+	raw, _ := json.Marshal(loop.Config["subgraph"])
+	if !strings.Contains(string(raw), "{{_item}}") ||
+		!strings.Contains(string(raw), "这个视频的结论是什么？") ||
+		strings.Contains(string(raw), "{{param.") {
+		t.Errorf("subgraph objective not instantiated per template: %s", raw)
 	}
 }

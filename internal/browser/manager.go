@@ -32,7 +32,7 @@ import (
 // Config configures a Manager.
 type Config struct {
 	// Executable: explicit Edge/Chromium path. Empty = auto-detect
-	// (PRIVATE_AGENT_BROWSER env, then PATH, then OS install dirs).
+	// (LEVER_BROWSER env (legacy PRIVATE_AGENT_BROWSER accepted), then PATH, then OS install dirs).
 	Executable string
 	// ProfileDir: isolated user-data-dir (created 0700). Required in
 	// production so agent browsing never touches the user's profile
@@ -190,8 +190,57 @@ func (m *Manager) EnsureStarted(ctx context.Context) error {
 
 func (m *Manager) ensureStartedLocked(ctx context.Context) error {
 	if m.cdp != nil {
-		m.touchLocked()
-		return nil
+		// Self-heal: user closed the window / browser exited /
+		// CDP dropped. Never hand back a dead session that then
+		// fails every call with browser_cdp_closed.
+		dead := m.cdp.isClosed()
+		if !dead && m.cmdDone != nil {
+			select {
+			case <-m.cmdDone:
+				dead = true
+			default:
+			}
+		}
+		if dead {
+			m.killLocked()
+		} else {
+			// Window closed but process alive: target gone.
+			probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			raw, err := m.cdp.call(probeCtx, "", "Target.getTargets", nil)
+			cancel()
+			if err != nil {
+				m.killLocked()
+			} else {
+				var list struct {
+					TargetInfos []struct {
+						TargetID string `json:"targetId"`
+					} `json:"targetInfos"`
+				}
+				found := len(list.TargetInfos) == 0
+				if json.Unmarshal(raw, &list) == nil && len(list.TargetInfos) > 0 {
+					found = false
+					for _, t := range list.TargetInfos {
+						if t.TargetID == m.targetID {
+							found = true
+						}
+					}
+				}
+				if !found {
+					m.sessionID = ""
+					m.targetID = ""
+					m.snapshot = nil
+					if err := m.openTargetLocked(ctx); err != nil {
+						m.killLocked()
+					} else {
+						m.touchLocked()
+						return nil
+					}
+				} else {
+					m.touchLocked()
+					return nil
+				}
+			}
+		}
 	}
 	startCtx, cancel := context.WithTimeout(ctx, m.cfg.StartupTimeout)
 	defer cancel()
@@ -403,19 +452,41 @@ func (m *Manager) verifyIsolatedProfileLocked(profile string) error {
 }
 
 func (m *Manager) openTargetLocked(ctx context.Context) error {
-	raw, err := m.cdp.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"})
-	if err != nil {
-		return err
+	// Reuse the launch window (--new-window about:blank) instead
+	// of createTarget stacking a second window every start.
+	targetID := ""
+	if raw, err := m.cdp.call(ctx, "", "Target.getTargets", nil); err == nil {
+		var list struct {
+			TargetInfos []struct {
+				TargetID string `json:"targetId"`
+				Type     string `json:"type"`
+			} `json:"targetInfos"`
+		}
+		if json.Unmarshal(raw, &list) == nil {
+			for _, t := range list.TargetInfos {
+				if t.Type == "page" {
+					targetID = t.TargetID
+					break
+				}
+			}
+		}
 	}
-	var created struct {
-		TargetID string `json:"targetId"`
+	if targetID == "" {
+		raw, err := m.cdp.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"})
+		if err != nil {
+			return err
+		}
+		var created struct {
+			TargetID string `json:"targetId"`
+		}
+		if json.Unmarshal(raw, &created) != nil || created.TargetID == "" {
+			return &Error{Code: "browser_cdp_error", Message: "Target.createTarget returned no targetId"}
+		}
+		targetID = created.TargetID
 	}
-	if err := json.Unmarshal(raw, &created); err != nil || created.TargetID == "" {
-		return &Error{Code: "browser_cdp_error", Message: "Target.createTarget returned no targetId"}
-	}
-	m.targetID = created.TargetID
-	raw, err = m.cdp.call(ctx, "", "Target.attachToTarget", map[string]any{
-		"targetId": created.TargetID, "flatten": true,
+	m.targetID = targetID
+	raw, err := m.cdp.call(ctx, "", "Target.attachToTarget", map[string]any{
+		"targetId": targetID, "flatten": true,
 	})
 	if err != nil {
 		return err

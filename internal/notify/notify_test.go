@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/notify"
+	"lever/internal/notify"
 )
 
 type fakeSender struct{ events []notify.Event }

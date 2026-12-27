@@ -10,10 +10,10 @@ import (
 	"os"
 	"path/filepath"
 
-	"private-agent/internal/config"
-	"private-agent/internal/daemon"
-	"private-agent/internal/obs"
-	"private-agent/mcp-servers/collaboration"
+	"lever/internal/config"
+	"lever/internal/daemon"
+	"lever/internal/obs"
+	"lever/mcp-servers/collaboration"
 )
 
 func main() {

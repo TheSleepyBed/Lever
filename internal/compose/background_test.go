@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/obs"
-	"private-agent/internal/state"
-	"private-agent/internal/watchdog"
+	"lever/internal/obs"
+	"lever/internal/state"
+	"lever/internal/watchdog"
 )
 
 // TestHealRecoveryCheckDoesNotMarkRunningUnknown: the watchdog

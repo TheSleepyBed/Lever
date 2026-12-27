@@ -2,10 +2,12 @@ package api
 
 import (
 	"net/http"
+	"os"
 	"strings"
 
-	"private-agent/internal/browser"
-	"private-agent/internal/provider"
+	"lever/internal/browser"
+	"lever/internal/daemon"
+	"lever/internal/provider"
 )
 
 // Model settings endpoints (Web UI 设置侧栏). All require auth via
@@ -242,4 +244,88 @@ func (s *Server) handlePutBrowserSettings(w http.ResponseWriter, r *http.Request
 		"allow_private_hosts", strings.Join(next.AllowPrivateHosts, ","),
 		"allow_fake_ip", next.AllowFakeIP)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "browser": s.browserSettingsDTO()})
+}
+
+// ---------- dsh config import ----------
+// Read existing dsh profile (base_url/model/apiKeyEnv) and import
+// into Lever model settings. GET previews + conflicts; POST
+// {source:"dsh"} applies dsh as source of truth, {source:"lever"}
+// keeps Lever values. Key value only from named env var, never
+// returned over HTTP.
+func (s *Server) dshImportPreview() map[string]any {
+	cfgHome := ""
+	if s.cfg != nil {
+		cfgHome = s.cfg.DSH.Home
+	}
+	imp := daemon.ReadDSHProfileConfig(cfgHome)
+	cur := s.modelSettingsDTO()
+	var conflicts []string
+	if imp.Found {
+		if imp.BaseURL != "" && imp.BaseURL != cur["base_url"] {
+			conflicts = append(conflicts, "base_url")
+		}
+		if imp.Model != "" && imp.Model != cur["model_name"] {
+			conflicts = append(conflicts, "model_name")
+		}
+	}
+	if conflicts == nil {
+		conflicts = []string{}
+	}
+	return map[string]any{"dsh": imp, "lever": cur, "conflicts": conflicts}
+}
+func (s *Server) handleDSHConfigImportPreview(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.dshImportPreview())
+}
+func (s *Server) handleDSHConfigImport(w http.ResponseWriter, r *http.Request) {
+	if s.llm == nil {
+		writeErr(w, http.StatusServiceUnavailable, "provider_unavailable", "模型客户端未就绪")
+		return
+	}
+	var req struct {
+		Source string `json:"source"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if req.Source == "lever" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": "lever", "preview": s.dshImportPreview()})
+		return
+	}
+	if req.Source != "dsh" {
+		writeErr(w, http.StatusBadRequest, "bad_source", "source 需为 dsh 或 lever")
+		return
+	}
+	cfgHome := ""
+	if s.cfg != nil {
+		cfgHome = s.cfg.DSH.Home
+	}
+	imp := daemon.ReadDSHProfileConfig(cfgHome)
+	if !imp.Found {
+		writeErr(w, http.StatusNotFound, "dsh_config_not_found", "未找到 dsh profile 配置（~/.dsh/profiles/*/cordis*.yml）")
+		return
+	}
+	next := s.llm.Settings()
+	if imp.BaseURL != "" {
+		next.BaseURL = imp.BaseURL
+	}
+	if imp.Model != "" {
+		next.Model = imp.Model
+	}
+	if imp.APIKeyEnv != "" {
+		if v := os.Getenv(imp.APIKeyEnv); v != "" {
+			next.APIKey = v
+		}
+	}
+	next.Normalize()
+	if err := next.Validate(); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_dsh_config", err.Error())
+		return
+	}
+	if err := provider.SaveSettings(s.dataDir, next); err != nil {
+		writeErr(w, http.StatusInternalServerError, "save_failed", err.Error())
+		return
+	}
+	s.llm.Update(next)
+	s.logInfo("dsh_config_imported", "source_path", imp.SourcePath, "base_url", next.BaseURL, "model", next.Model, "api_key_set", next.APIKey != "")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": "dsh", "preview": s.dshImportPreview()})
 }

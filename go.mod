@@ -1,4 +1,4 @@
-module private-agent
+module lever
 
 go 1.23
 

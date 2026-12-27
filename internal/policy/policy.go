@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"strings"
 
-	"private-agent/internal/state"
+	"lever/internal/state"
 )
 
 // Level is an approval level (scheme 10.2).

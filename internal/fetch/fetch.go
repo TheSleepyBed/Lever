@@ -32,7 +32,7 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/state"
+	"lever/internal/state"
 )
 
 // Error is the structured fetch error.
@@ -113,7 +113,7 @@ func New(cfg Config) *Client {
 		cfg.MaxRedirects = 5
 	}
 	if cfg.UserAgent == "" {
-		cfg.UserAgent = "Mozilla/5.0 (compatible; private-agent/1.0; +local fetch)"
+		cfg.UserAgent = "Mozilla/5.0 (compatible; lever/1.0; +local fetch)"
 	}
 	c := &Client{cfg: cfg, allow: map[string]bool{}}
 	for _, h := range cfg.AllowPrivateHosts {

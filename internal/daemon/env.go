@@ -30,9 +30,9 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/acp"
-	"private-agent/internal/browser"
-	"private-agent/internal/config"
+	"lever/internal/acp"
+	"lever/internal/browser"
+	"lever/internal/config"
 )
 
 // EnvItem is one detected environment component.
@@ -46,6 +46,11 @@ type EnvItem struct {
 	Fixable  bool   `json:"fixable"` // one-click completion available
 	FixLabel string `json:"fix_label,omitempty"`
 	Hint     string `json:"hint,omitempty"`
+	// Action is the completion entry the UI always renders for a
+	// non-ok item: fix (one-click) | download | settings | link.
+	Action       string `json:"action,omitempty"`
+	ActionLabel  string `json:"action_label,omitempty"`
+	ActionTarget string `json:"action_target,omitempty"`
 }
 
 // NodeRequirement is dsh 0.3.0-rc.5 engines: ^24.22.3 || >=26.13.1.
@@ -124,6 +129,7 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 		dsh.Detail = "未找到 dsh，子 agent / dispatch 不可用"
 		dsh.Fixable = true
 		dsh.FixLabel = "下载固定版 " + config.PinnedDSHVersion + " 到 data/tools/dsh"
+		dsh.Action, dsh.ActionLabel = "download", "下载 dsh 固定版"
 		dsh.Hint = acp.InstallHint()
 		if c.DSH.Declined() {
 			dsh.Status = "warn"
@@ -155,13 +161,16 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 	switch {
 	case nodePath == "":
 		node.Status, node.Detail = "missing", "未找到 Node.js，dsh 无法运行/下载"
+		node.Action, node.ActionLabel, node.ActionTarget = "link", "去 nodejs.org 安装", "https://nodejs.org/"
 		node.Hint = "安装 Node.js（dsh 要求 " + NodeRequirement + "）：https://nodejs.org/ ，装完重启本程序"
 	case npmPath == "":
 		node.Status, node.Detail = "warn", "有 Node 但没找到 npm，无法下载 dsh"
+		node.Action, node.ActionLabel, node.ActionTarget = "link", "重装 Node.js（自带 npm）", "https://nodejs.org/"
 		node.Path, node.Version = nodePath, nodeVer
 		node.Hint = "重装 Node.js 官方包（自带 npm）"
 	case !nodeVersionOK(nodeVer):
 		node.Status = "warn"
+		node.Action, node.ActionLabel, node.ActionTarget = "link", "升级 Node.js", "https://nodejs.org/"
 		node.Detail = fmt.Sprintf("Node %s 不在 dsh 要求范围 %s 内，可能不兼容", nodeVer, NodeRequirement)
 		node.Path, node.Version = nodePath, nodeVer
 		node.Hint = "升级 Node.js 到 24.22.3+ 或 26.13.1+"
@@ -177,6 +186,7 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 		br.Status, br.Detail, br.Path = "ok", "已找到", p
 	} else {
 		br.Status, br.Detail = "missing", "未找到 Edge/Chromium，浏览器节点不可用"
+		br.Action, br.ActionLabel, br.ActionTarget = "link", "安装 Microsoft Edge", "https://www.microsoft.com/edge"
 		br.Hint = "安装 Microsoft Edge 或 Chromium，或在 config.toml 设置 browser.executable"
 	}
 	items = append(items, br)
@@ -196,6 +206,7 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 	} else {
 		dirs.Status, dirs.Detail = "error", strings.Join(bad, "；")
 		dirs.Fixable, dirs.FixLabel = true, "尝试创建/修复目录"
+		dirs.Action, dirs.ActionLabel = "fix", dirs.FixLabel
 		dirs.Hint = "检查目录权限或把 data_dir/workspace_dir 改到可写位置"
 	}
 	items = append(items, dirs)
@@ -210,6 +221,7 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 	if prof.Status == "" {
 		prof.Status, prof.Detail = "missing", "profile 未生成"
 		prof.Fixable, prof.FixLabel = true, "重新生成 profile"
+		prof.Action, prof.ActionLabel = "fix", prof.FixLabel
 	}
 	items = append(items, prof)
 	return items
@@ -228,7 +240,7 @@ func (c *Core) EnvFix(ctx context.Context, id string) (string, error) {
 		}
 		return "目录已创建", nil
 	case "dsh_profile":
-		patch, err := WriteDSHProfile(c.Cfg, c.DataDir, c.mount)
+		patch, err := WriteDSHProfile(c.Cfg, c.DataDir, c.mount, c.extraMCP...)
 		if err != nil {
 			return "", err
 		}
@@ -390,7 +402,7 @@ func (c *Core) installDSH(ctx context.Context, registryBase string) (string, err
 	// Minimal package.json so npm installs into this prefix.
 	pkgPath := filepath.Join(toolsDir, "package.json")
 	if _, err := os.Stat(pkgPath); os.IsNotExist(err) {
-		_ = os.WriteFile(pkgPath, []byte("{\"name\":\"private-agent-tools\",\"private\":true}\n"), 0o644)
+		_ = os.WriteFile(pkgPath, []byte("{\"name\":\"lever-tools\",\"private\":true}\n"), 0o644)
 	}
 
 	st.set("npm install（依赖较多，可能几分钟）", "", false, "")

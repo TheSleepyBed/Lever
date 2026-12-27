@@ -25,11 +25,11 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/policy"
-	"private-agent/internal/state"
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
-	"private-agent/internal/workflow"
+	"lever/internal/policy"
+	"lever/internal/state"
+	"lever/internal/storage"
+	"lever/internal/task"
+	"lever/internal/workflow"
 )
 
 // dispatchTaskService is the slice of task.Service the node needs
@@ -157,14 +157,21 @@ func (h *handlers) dispatch(ctx context.Context, node workflow.Node, inputs map[
 	if summary == "" {
 		summary = status
 	}
+	output := env.Summary
+	if env.Data != nil {
+		if raw, ok := env.Data["raw"].(string); ok && raw != "" {
+			output = raw
+		}
+	}
 	data := map[string]any{
-		"output":      env.Summary, // full text; summary field is capped below
-		"task_id":     t.ID,
-		"role":        role,
-		"objective":   objective,
-		"started_at":  started.Format(time.RFC3339Nano),
-		"finished_at": finished.Format(time.RFC3339Nano),
-		"duration_ms": finished.Sub(started).Milliseconds(),
+		"output":        output, // full text; summary field is capped below
+		"envelope_data": env.Data,
+		"task_id":       t.ID,
+		"role":          role,
+		"objective":     objective,
+		"started_at":    started.Format(time.RFC3339Nano),
+		"finished_at":   finished.Format(time.RFC3339Nano),
+		"duration_ms":   finished.Sub(started).Milliseconds(),
 	}
 	if done != nil {
 		data["task_status"] = done.Status

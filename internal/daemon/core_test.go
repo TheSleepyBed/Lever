@@ -2,13 +2,14 @@ package daemon
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"private-agent/internal/config"
-	"private-agent/internal/task"
+	"lever/internal/config"
+	"lever/internal/task"
 )
 
 // Without dsh installed, a dispatched task must fail with a
@@ -56,5 +57,43 @@ func TestCoreMissingDSHStructuredFailure(t *testing.T) {
 	st := core.Status()
 	if st["dsh_found"] != false || st["api_key_set"] != false {
 		t.Errorf("status = %v", st)
+	}
+}
+
+// Regression (ACP cwd bug): config defaults are the relative
+// "data"/"workspace". OpenCore must absolutize both before they
+// reach the ACP client / executor, or session/new fails with
+// "Invalid params: cwd must be an absolute path".
+func TestOpenCoreAbsolutizesRelativeDirs(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	base := t.TempDir()
+	prevWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(base); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(prevWd) })
+
+	cfg := config.Default()
+	cfg.DSH.Path = "/nonexistent/dsh-binary-xyz"
+	core, err := OpenCore(cfg, "data", "workspace", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	if core.Workspace != filepath.Join(base, "workspace") {
+		t.Errorf("core.Workspace = %q, want absolute %q", core.Workspace, filepath.Join(base, "workspace"))
+	}
+	if core.DataDir != filepath.Join(base, "data") {
+		t.Errorf("core.DataDir = %q, want absolute %q", core.DataDir, filepath.Join(base, "data"))
+	}
+	if core.Executor.WorkspaceDir != core.Workspace {
+		t.Errorf("executor workspace = %q, want %q", core.Executor.WorkspaceDir, core.Workspace)
+	}
+	if !filepath.IsAbs(core.DSHPatch) {
+		t.Errorf("dsh patch path not absolute: %q", core.DSHPatch)
 	}
 }

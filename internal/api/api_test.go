@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"private-agent/internal/config"
-	"private-agent/internal/obs"
+	"lever/internal/config"
+	"lever/internal/obs"
 )
 
 type stubLogger struct{}

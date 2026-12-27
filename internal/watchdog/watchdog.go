@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/resource"
+	"lever/internal/resource"
 )
 
 // Component names (stable identifiers for checks, heal actions, UI).
@@ -482,7 +482,7 @@ var ErrProtected = errors.New("watchdog: protected process, kill refused")
 // against a process name. The dsh host and model runtimes are here;
 // the browser and MCP/ACP children deliberately are not.
 var DefaultProtectedNames = []string{
-	"private-agent", "agent.exe", "dsh", "deepseek",
+	"lever", "lever-linux", "lever-windows", "private-agent", "agent.exe", "dsh", "deepseek",
 	"llama", "ollama", "vllm", "strata", "model",
 }
 

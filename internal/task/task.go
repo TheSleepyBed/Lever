@@ -65,11 +65,12 @@ func (s Status) Terminal() bool {
 // Envelope is the structured result every task returns (build
 // contract). Status is ok | failed | needs_approval.
 type Envelope struct {
-	Status    string   `json:"status"`
-	Summary   string   `json:"summary"`
-	Artifacts []string `json:"artifacts"`
-	NextHint  string   `json:"next_hint,omitempty"`
-	TaskID    string   `json:"task_id,omitempty"`
+	Status    string         `json:"status"`
+	Summary   string         `json:"summary"`
+	Artifacts []string       `json:"artifacts"`
+	NextHint  string         `json:"next_hint,omitempty"`
+	TaskID    string         `json:"task_id,omitempty"`
+	Data      map[string]any `json:"data,omitempty"`
 }
 
 const (

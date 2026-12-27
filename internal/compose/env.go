@@ -9,7 +9,7 @@ import (
 	"context"
 	"time"
 
-	"private-agent/internal/daemon"
+	"lever/internal/daemon"
 )
 
 func (a *App) envReport(ctx context.Context) map[string]any {
@@ -29,14 +29,17 @@ func (a *App) envReport(ctx context.Context) map[string]any {
 		switch {
 		case cur.BaseURL == "" || cur.Model == "":
 			model.Status, model.Detail = "missing", "模型 base_url/name 未配置"
+			model.Action, model.ActionLabel, model.ActionTarget = "settings", "去设置填模型 API", "settings"
 			model.Hint = "去设置页填模型 API（保存立即生效）"
 		case probe["reachable"] == true && probe["model_available"] == true:
 			model.Status, model.Detail = "ok", "端点可达，模型在列表中"
 		case probe["reachable"] == true:
 			model.Status, model.Detail = "warn", "端点可达，但配置的模型不在 /models 列表中"
+			model.Action, model.ActionLabel, model.ActionTarget = "settings", "去设置核对 model_name", "settings"
 			model.Hint = "核对设置页 model_name 与端点实际 id"
 		default:
 			model.Status = "error"
+			model.Action, model.ActionLabel, model.ActionTarget = "settings", "去设置测试连接", "settings"
 			model.Detail = "端点不可达"
 			if e, ok := probe["error"].(string); ok && e != "" {
 				model.Detail += "：" + e

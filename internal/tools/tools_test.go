@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/obs"
+	"lever/internal/obs"
 )
 
 // setupWorkspace builds:

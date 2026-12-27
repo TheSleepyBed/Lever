@@ -1,11 +1,11 @@
-# SearXNG settings for private-agent (P2-02).
+# SearXNG settings for Lever (P2-02).
 # Based on the upstream default settings.yml; only the keys that
 # matter for an agent-only JSON API are pinned here. SearXNG merges
 # this over its defaults (use_default_settings).
 use_default_settings: true
 
 general:
-  instance_name: "private-agent-search"
+  instance_name: "lever-search"
   debug: false
   # No public instance listing / metrics exposure.
   enable_metrics: false

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/auth"
+	"lever/internal/auth"
 )
 
 // RFC 6238 test vector: secret "12345678901234567890" (base32 below),

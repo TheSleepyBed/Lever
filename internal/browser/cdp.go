@@ -36,6 +36,12 @@ type cdpClient struct {
 	onEvent func(method string, params json.RawMessage)
 }
 
+func (c *cdpClient) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
 func newCDPClient(ws *wsConn) *cdpClient {
 	c := &cdpClient{ws: ws, pending: map[int]chan cdpResponse{}}
 	go c.readLoop()

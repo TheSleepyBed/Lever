@@ -2,6 +2,7 @@ package compose
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"private-agent/internal/knowledge"
-	"private-agent/internal/workflow"
+	"lever/internal/knowledge"
+	"lever/internal/workflow"
 )
 
 func difyNode(id string, typ workflow.NodeType, preset string,
@@ -401,5 +402,32 @@ func TestStartEndAndDocExtract(t *testing.T) {
 		if err != nil || env.Status != "failed" {
 			t.Errorf("doc_extract path %q must be refused: %+v err=%v", p, env, err)
 		}
+	}
+}
+
+func TestAggregatorConcatItems(t *testing.T) {
+	h := &handlers{}
+	node := workflow.Node{ID: "merge", Type: workflow.NodeAggregator, Config: map[string]any{"mode": "concat_items"}}
+	env, err := h.aggregator(context.Background(), node, map[string]any{"items": []any{
+		map[string]any{"file": "a.mp4", "tags": []any{"x"}, "description": "甲"},
+		[]any{map[string]any{"file": "b.mp4", "tags": []any{"y"}, "description": "乙"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.Data["count"] != 2 {
+		t.Fatalf("count=%v", env.Data["count"])
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal([]byte(env.Data["output"].(string)), &arr); err != nil || len(arr) != 2 || arr[1]["file"] != "b.mp4" {
+		t.Fatalf("output=%v err=%v", env.Data["output"], err)
+	}
+	// collectRoundItems: envelope_data.items + raw JSON fallback
+	res := &workflow.RunResult{Results: map[string]*workflow.Envelope{
+		"d1": {Data: map[string]any{"envelope_data": map[string]any{"items": []any{map[string]any{"file": "a.mp4"}}}}},
+		"d2": {Data: map[string]any{"raw": `{"items":[{"file":"b.mp4"}]}`}},
+	}}
+	if got := collectRoundItems(res); len(got) != 2 {
+		t.Fatalf("collect=%v", got)
 	}
 }

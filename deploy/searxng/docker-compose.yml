@@ -1,4 +1,4 @@
-# SearXNG for private-agent search (P2-02).
+# SearXNG for Lever search (P2-02).
 #
 # Topology: SearXNG itself is never exposed. Caddy is the only entry
 # point, requires a Bearer token, only proxies /search, and binds to
@@ -21,7 +21,7 @@ services:
     #   docker inspect --format='{{index .RepoDigests 0}}' searxng/searxng
     # then replace :latest with @sha256:...
     image: searxng/searxng:latest
-    container_name: private-agent-searxng
+    container_name: lever-searxng
     restart: unless-stopped
     environment:
       # Must match settings.yml server.secret_key usage; the image
@@ -45,7 +45,7 @@ services:
   valkey:
     # Backs SearXNG's limiter (rate limiting / bot detection).
     image: valkey/valkey:8-alpine
-    container_name: private-agent-searxng-valkey
+    container_name: lever-searxng-valkey
     restart: unless-stopped
     command: ["valkey-server", "--save", "", "--appendonly", "no"]
     networks:
@@ -58,7 +58,7 @@ services:
 
   caddy:
     image: caddy:2-alpine
-    container_name: private-agent-searxng-proxy
+    container_name: lever-searxng-proxy
     restart: unless-stopped
     environment:
       - SEARCH_API_TOKEN=${SEARCH_API_TOKEN:?set SEARCH_API_TOKEN in .env}

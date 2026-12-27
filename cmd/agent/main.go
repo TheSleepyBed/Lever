@@ -1,12 +1,13 @@
-// Command agent is the private-agent daemon: it assembles config,
+// Command agent is the Lever daemon (Small agents. Big tasks.
+// One coordinated system.): it assembles config,
 // state, scheduler, provider, tools and the HTTP API/UI into a single
 // binary.
 //
 // Usage:
 //
-//	agent [-config config.toml] [-data dir] [-workspace dir]
-//	agent -set-password [-data dir]   # set password from console, exit
-//	agent collab-mcp [-config ...]    # collaboration MCP server (stdio),
+//	lever-linux [-config config.toml] [-data dir] [-workspace dir]
+//	lever-linux -set-password [-data dir]   # set password from console, exit
+//	lever-linux collab-mcp [-config ...]    # collaboration MCP server (stdio),
 //	                                  # spawned by dsh via cordis.patch.yml
 package main
 
@@ -25,19 +26,19 @@ import (
 	"syscall"
 	"time"
 
-	"private-agent/internal/api"
-	"private-agent/internal/compose"
-	"private-agent/internal/config"
-	"private-agent/internal/daemon"
-	"private-agent/internal/obs"
-	"private-agent/internal/provider"
-	"private-agent/internal/state"
-	"private-agent/mcp-servers/collaboration"
+	"lever/internal/api"
+	"lever/internal/compose"
+	"lever/internal/config"
+	"lever/internal/daemon"
+	"lever/internal/obs"
+	"lever/internal/provider"
+	"lever/internal/state"
+	"lever/mcp-servers/collaboration"
 )
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "agent:", err)
+		fmt.Fprintln(os.Stderr, "lever:", err)
 		os.Exit(1)
 	}
 }
@@ -73,6 +74,12 @@ func run() error {
 		return err
 	}
 	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+		return err
+	}
+	if dataDir, err = absDir(dataDir); err != nil {
+		return err
+	}
+	if workspaceDir, err = absDir(workspaceDir); err != nil {
 		return err
 	}
 
@@ -137,11 +144,12 @@ func run() error {
 	// model lease, task state machine, dsh ACP executor. The
 	// dispatch loop runs alongside the legacy workflow scheduler;
 	// the cross-process lease keeps model access serial.
-	absConfig, _ := filepath.Abs(*configPath)
-	absData, _ := filepath.Abs(dataDir)
-	absWorkspace, _ := filepath.Abs(workspaceDir)
+	absConfig, err := absDir(*configPath)
+	if err != nil {
+		return err
+	}
 	core, err := daemon.OpenCoreWithMount(cfg, dataDir, workspaceDir, log, bus,
-		[]string{"collab-mcp", "-config", absConfig, "-data", absData, "-workspace", absWorkspace})
+		[]string{"collab-mcp", "-config", absConfig, "-data", dataDir, "-workspace", workspaceDir})
 	if err != nil {
 		return fmt.Errorf("open core: %w", err)
 	}
@@ -194,9 +202,9 @@ func run() error {
 		errCh <- httpSrv.ListenAndServe()
 	}()
 
-	fmt.Fprintf(os.Stderr, "private-agent 已启动：http://%s\n", listen)
+	fmt.Fprintf(os.Stderr, "Lever 已启动：http://%s\n", listen)
 	if !api.HasPassword(dataDir) {
-		fmt.Fprintf(os.Stderr, "尚未设置密码：打开上面的地址，用 %s 中的一次性码完成首次设置；或运行 agent -set-password。\n",
+		fmt.Fprintf(os.Stderr, "尚未设置密码：打开上面的地址，用 %s 中的一次性码完成首次设置；或运行 lever-linux / lever-windows.exe -set-password。\n",
 			filepath.Join(dataDir, "setup-code.txt"))
 	}
 
@@ -220,6 +228,22 @@ func run() error {
 		log.Info("shutdown_done")
 		return nil
 	}
+}
+
+// absDir resolves p to a cleaned absolute path. data/workspace
+// must be absolute before they reach daemon/compose/ACP: the
+// config defaults are relative ("data"/"workspace") and dsh
+// rejects a relative session cwd ("Invalid params: cwd must be
+// an absolute path"). Resolving here, once, keeps every
+// downstream consumer (state.db, dsh profile/home, browser
+// profile, collab-mcp argv) on the same absolute roots even if
+// the process later changes directory.
+func absDir(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve %q: %w", p, err)
+	}
+	return filepath.Clean(abs), nil
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -279,16 +303,26 @@ func runCollabMCP(args []string) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
 	}
+	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+		return err
+	}
+	if dataDir, err = absDir(dataDir); err != nil {
+		return err
+	}
+	if workspaceDir, err = absDir(workspaceDir); err != nil {
+		return err
+	}
 	log, err := obs.NewLogger(filepath.Join(dataDir, "collaboration.log"), 5<<20, 3)
 	if err != nil {
 		return fmt.Errorf("open log: %w", err)
 	}
 	bus := obs.NewBus()
-	absConfig, _ := filepath.Abs(*configPath)
-	absData, _ := filepath.Abs(dataDir)
-	absWorkspace, _ := filepath.Abs(workspaceDir)
+	absConfig, err := absDir(*configPath)
+	if err != nil {
+		return err
+	}
 	core, err := daemon.OpenCoreWithMount(cfg, dataDir, workspaceDir, log, bus,
-		[]string{"collab-mcp", "-config", absConfig, "-data", absData, "-workspace", absWorkspace})
+		[]string{"collab-mcp", "-config", absConfig, "-data", dataDir, "-workspace", workspaceDir})
 	if err != nil {
 		return fmt.Errorf("open core: %w", err)
 	}

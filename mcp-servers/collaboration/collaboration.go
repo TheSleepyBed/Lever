@@ -21,8 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
+	"lever/internal/storage"
+	"lever/internal/task"
 )
 
 // Service is the subset of task.Service the MCP layer needs
@@ -37,7 +37,8 @@ type Service interface {
 type Server struct {
 	Svc Service
 	// Depth guards nesting: sub-agents must not dispatch. The
-	// daemon sets PRIVATE_AGENT_COLLAB_DEPTH=1 in environments it
+	// daemon sets LEVER_COLLAB_DEPTH=1 (legacy
+	// PRIVATE_AGENT_COLLAB_DEPTH) in environments it
 	// hands to sub-agent tooling where possible; AGENTS.md states
 	// the rule for the model as well.
 	Depth int
@@ -45,8 +46,11 @@ type Server struct {
 
 func New(svc Service) *Server {
 	depth := 0
-	if os.Getenv("PRIVATE_AGENT_COLLAB_DEPTH") != "" &&
-		os.Getenv("PRIVATE_AGENT_COLLAB_DEPTH") != "0" {
+	depthEnv := os.Getenv("LEVER_COLLAB_DEPTH")
+	if depthEnv == "" {
+		depthEnv = os.Getenv("PRIVATE_AGENT_COLLAB_DEPTH") // pre-Lever name
+	}
+	if depthEnv != "" && depthEnv != "0" {
 		depth = 1
 	}
 	return &Server{Svc: svc, Depth: depth}

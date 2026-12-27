@@ -706,7 +706,14 @@ func (e *Executor) executeNode(ctx context.Context, wf *Workflow, n Node,
 		}
 	}
 
-	env, herr := handler(nodeCtx, n, inputs)
+	env, herr := func() (env *Envelope, herr error) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				env, herr = nil, fmt.Errorf("node handler panic recovered: %v", rec)
+			}
+		}()
+		return handler(nodeCtx, n, inputs)
+	}()
 	if herr != nil {
 		if ctx.Err() != nil {
 			// Cancelled mid-effect: outcome uncertain for

@@ -1,0 +1,129 @@
+{
+ "description": "主 agent 分配任务：遍历文件夹视频，每批最多 4 个派一个一次性子 agent（串行、隔离上下文）看完打标签+简短描述，子 agent 结构化结果放 data.items，主 agent 用确定性代码合并成一个 JSON 文件（不用 LLM 合并）。JSON 格式 {file,tags[],description} 可按需改模板 objective。需要 dsh 与 video-understanding 技能或 ffmpeg。",
+ "id": "folder-video-tag",
+ "keywords": [
+  "视频打标签",
+  "视频标签",
+  "批量视频",
+  "folder videos",
+  "tag videos"
+ ],
+ "name": "文件夹视频打标签（每子 agent 4 个）",
+ "nodes": [
+  {
+   "goal": "遍历文件夹，列出全部文件",
+   "id": "list_videos",
+   "inputs": {
+    "path": "{{param.folder}}"
+   },
+   "preset": "file_walk",
+   "side_effect": "read_only",
+   "timeout_ms": 60000,
+   "type": "file"
+  },
+  {
+   "config": {
+    "batch_size": 4,
+    "extensions": [
+     ".mp4",
+     ".mkv",
+     ".mov",
+     ".avi",
+     ".webm",
+     ".m4v",
+     ".wmv",
+     ".flv",
+     ".mpg",
+     ".mpeg",
+     ".ts",
+     ".3gp"
+    ],
+    "subgraph": {
+     "edges": [],
+     "nodes": [
+      {
+       "config": {
+        "objective": "你是主 agent 派来的一次性子 agent，只负责这一批视频（最多 4 个），不要处理其他文件：{{_item}}（第 {{iteration}} 批，路径相对工作区根目录，你的会话 cwd 就是工作区）。逐个用 video-understanding 技能看（抽帧+转写，选一个预设跑完，清理缓存）；没有技能时用 ffprobe/ffmpeg 只读抽帧代替；打不开就该条 description 写明失败原因，不要凭文件名编造。只读：不修改/移动/删除文件，不联网，不再派发子任务。最终答复按系统信封格式，结构化结果放进 data.items 数组：{\"status\":\"ok\",\"summary\":\"本批完成\",\"artifacts\":[],\"data\":{\"items\":[{\"file\":\"相对路径\",\"tags\":[\"标签1\",\"标签2\"],\"description\":\"一句话简短描述\"}]}}，每个视频一条，tags 3-6 个中文短标签，description 不超过 60 字，不要 markdown 代码块。",
+        "role": "analyst"
+       },
+       "goal": "看完这一批视频（≤4）打标签返回 JSON",
+       "id": "watch_batch",
+       "objective": "你是主 agent 派来的一次性子 agent，只负责这一批视频（最多 4 个），不要处理其他文件：{{_item}}（第 {{iteration}} 批，路径相对工作区根目录，你的会话 cwd 就是工作区）。逐个用 video-understanding 技能看（抽帧+转写，选一个预设跑完，清理缓存）；没有技能时用 ffprobe/ffmpeg 只读抽帧代替；打不开就该条 description 写明失败原因，不要凭文件名编造。只读：不修改/移动/删除文件，不联网，不再派发子任务。最终答复按系统信封格式，结构化结果放进 data.items 数组：{\"status\":\"ok\",\"summary\":\"本批完成\",\"artifacts\":[],\"data\":{\"items\":[{\"file\":\"相对路径\",\"tags\":[\"标签1\",\"标签2\"],\"description\":\"一句话简短描述\"}]}}，每个视频一条，tags 3-6 个中文短标签，description 不超过 60 字，不要 markdown 代码块。",
+       "preset": "dispatch",
+       "role": "analyst",
+       "side_effect": "read_only",
+       "timeout_ms": 0,
+       "type": "dispatch"
+      }
+     ]
+    }
+   },
+   "depends_on": [
+    "list_videos"
+   ],
+   "goal": "每批≤4个视频派一个一次性子 agent 打标签（串行）",
+   "id": "each_batch",
+   "inputs": {
+    "items": "{{list_videos.data.entries}}"
+   },
+   "preset": "each",
+   "side_effect": "read_only",
+   "timeout_ms": 0,
+   "type": "loop"
+  },
+  {
+   "config": {
+    "mode": "concat_items"
+   },
+   "depends_on": [
+    "each_batch"
+   ],
+   "goal": "确定性代码合并各批 data.items 成一个 JSON 数组（不用 LLM）",
+   "id": "merge_json",
+   "inputs": {
+    "items": "{{each_batch.data.items}}"
+   },
+   "preset": "aggregate",
+   "timeout_ms": 30000,
+   "type": "aggregator"
+  },
+  {
+   "depends_on": [
+    "merge_json"
+   ],
+   "goal": "确认合并后的 JSON 后保存",
+   "id": "approve_save",
+   "preset": "approve",
+   "type": "approval"
+  },
+  {
+   "depends_on": [
+    "approve_save"
+   ],
+   "goal": "保存视频标签 JSON",
+   "id": "save_report",
+   "inputs": {
+    "content": "{{merge_json.output}}",
+    "path": "{{param.output_path}}"
+   },
+   "preset": "file_write",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "file"
+  }
+ ],
+ "params": [
+  {
+   "label": "视频文件夹（工作区内相对路径）",
+   "name": "folder",
+   "required": true,
+   "type": "path"
+  },
+  {
+   "default": "reports/video-tags.json",
+   "label": "输出 JSON 路径",
+   "name": "output_path",
+   "type": "path"
+  }
+ ]
+}

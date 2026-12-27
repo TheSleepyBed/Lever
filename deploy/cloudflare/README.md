@@ -56,7 +56,7 @@ needs to know where the API lives:
   frontend build output once split) with Wrangler or the dashboard:
 
   ```sh
-  wrangler pages deploy ./dist --project-name private-agent
+  wrangler pages deploy ./dist --project-name lever
   ```
 
 - `wrangler.toml.example` and `_headers.example` in this directory
@@ -70,18 +70,18 @@ needs to know where the API lives:
 ## 2. Tunnel (cloudflared) to the local API
 
 1. Create a tunnel (dashboard: Zero Trust → Networks → Tunnels, or
-   `cloudflared tunnel create private-agent`).
+   `cloudflared tunnel create lever`).
 2. Copy `cloudflared-config.yml.example` to
    `~/.cloudflared/config.yml`, fill in the tunnel ID, credentials
    file path and hostname. The ingress rule points at
    `http://127.0.0.1:8787` and ends with the mandatory
    `http_status:404` catch-all.
-3. Route DNS: `cloudflared tunnel route dns private-agent api.example.com`
-4. Run it: `cloudflared tunnel run private-agent`
+3. Route DNS: `cloudflared tunnel route dns lever api.example.com`
+4. Run it: `cloudflared tunnel run lever`
    (install as a service for unattended use:
    `cloudflared service install`).
 5. Health: the daemon's system page should show tunnel state; until
-   that wiring lands, check `cloudflared tunnel info private-agent`
+   that wiring lands, check `cloudflared tunnel info lever`
    and `curl https://api.example.com/healthz` from the phone network.
    Rollback is simply stopping cloudflared — the daemon keeps
    running locally.

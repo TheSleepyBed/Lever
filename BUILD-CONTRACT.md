@@ -1,7 +1,7 @@
 # Build contract (2026-12-27 overnight build)
 Repo: ~/workspace/private-agent (Go 1.23, deps locked: modernc sqlite, x/crypto, x/sys only; add no new deps without need)
 Baseline docs: ~/workspace/agent-tool-research/{最终版工程任务清单.md,私有Agent工具-最终版完整实现方案.md,协作MCP与图形工作流-蓝图.md,dsh-P1尖峰实测.md}
-Model endpoint: your local OpenAI-compatible endpoint. Requests strictly serial, minimal count, user asleep - no load testing. Prefer mock/fake in tests; real calls only few, short.
+Model endpoint: https://ai.2766666.xyz/v1 no key, model qwen4-35B-A3B-Uncensored (actual id qwen4-35b-a3b-custom-qwen4-35b-a3b-uncensored). Requests strictly serial, minimal count, user asleep - no load testing. Prefer mock/fake in tests; real calls only few, short.
 dsh: @deepseek-ai/dsh@0.3.0-rc.5 approved installed in VM (find where spike put it, see report). Official config only, no fork.
 Security: secrets never in package/logs/UI plaintext; approval fail-closed; PowerShell pure ASCII; unknown config keys fail-closed.
 Envelope: {"status":"ok|failed|needs_approval","summary":"...","artifacts":[],"next_hint":""}

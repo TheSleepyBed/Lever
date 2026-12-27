@@ -8,13 +8,13 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/acp"
-	"private-agent/internal/config"
-	"private-agent/internal/lease"
-	"private-agent/internal/obs"
-	"private-agent/internal/scheduler"
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
+	"lever/internal/acp"
+	"lever/internal/config"
+	"lever/internal/lease"
+	"lever/internal/obs"
+	"lever/internal/scheduler"
+	"lever/internal/storage"
+	"lever/internal/task"
 )
 
 // Core is the assembled P0 backend shared by the daemon and the
@@ -31,6 +31,7 @@ type Core struct {
 	DSH       *DSHSupervisor
 	DSHPatch  string
 	mount     CollabMount
+	extraMCP  []MCPMount
 	install   *InstallState
 	dshLog    *os.File
 	DataDir   string
@@ -53,6 +54,19 @@ func OpenCore(cfg *config.Config, dataDir, workspaceDir string, log obs.Logger, 
 // (e.g. ["collab-mcp", "-config", abs, "-data", abs]).
 func OpenCoreWithMount(cfg *config.Config, dataDir, workspaceDir string, log obs.Logger, bus *obs.Bus, mountArgs []string) (*Core, error) {
 	log = obs.OrNop(log)
+	// Absolutize once at the boundary: data/workspace flow into
+	// the ACP session cwd (dsh rejects relative cwd with
+	// "Invalid params"), the dsh profile/home, browser profile
+	// and collab-mcp argv. The config defaults are relative
+	// ("data"/"workspace"), so nothing downstream may assume
+	// the caller already made them absolute.
+	var err error
+	if dataDir, err = absDir(dataDir); err != nil {
+		return nil, fmt.Errorf("daemon: data_dir: %w", err)
+	}
+	if workspaceDir, err = absDir(workspaceDir); err != nil {
+		return nil, fmt.Errorf("daemon: workspace_dir: %w", err)
+	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -65,7 +79,7 @@ func OpenCoreWithMount(cfg *config.Config, dataDir, workspaceDir string, log obs
 	if err != nil {
 		return nil, fmt.Errorf("daemon: open storage: %w", err)
 	}
-	roles, err := task.LoadRoles(findRolesFile(cfg))
+	roles, err := task.LoadRoles(findRolesFile(dataDir))
 	if err != nil {
 		store.Close()
 		return nil, err
@@ -140,10 +154,24 @@ func OpenCoreWithMount(cfg *config.Config, dataDir, workspaceDir string, log obs
 	return core, nil
 }
 
-func findRolesFile(cfg *config.Config) string {
+// absDir makes p absolute+clean ("" is an error: a daemon with
+// no data/workspace dir cannot run, and "" as ACP cwd is exactly
+// the relative-cwd bug in another shape).
+func absDir(p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("empty directory path")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(abs), nil
+}
+
+func findRolesFile(dataDir string) string {
 	for _, cand := range []string{
 		"configs/roles.yaml",
-		filepath.Join(cfg.DataDir, "roles.yaml"),
+		filepath.Join(dataDir, "roles.yaml"),
 	} {
 		if _, err := os.Stat(cand); err == nil {
 			return cand
@@ -206,4 +234,22 @@ func (c *Core) Status() map[string]any {
 		"model_base_url":  c.Cfg.Model.BaseURL,
 		"api_key_set":     os.Getenv(c.Cfg.DSH.APIKeyEnv) != "",
 	}
+}
+
+// SyncMCPMounts records the approved+enabled user MCP set and
+// regenerates cordis.patch.yml so the next dsh start (or a
+// relaunch) mounts exactly those servers. Returns patch path.
+func (c *Core) SyncMCPMounts(mounts []MCPMount) (string, error) {
+	c.extraMCP = append([]MCPMount(nil), mounts...)
+	patch, err := WriteDSHProfile(c.Cfg, c.DataDir, c.mount, c.extraMCP...)
+	if err != nil {
+		return "", err
+	}
+	c.DSHPatch = patch
+	return patch, nil
+}
+
+// ExtraMCPMounts returns the currently synced user MCP names.
+func (c *Core) ExtraMCPMounts() []MCPMount {
+	return append([]MCPMount(nil), c.extraMCP...)
 }

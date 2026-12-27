@@ -1,0 +1,136 @@
+{
+ "description": "主 agent 循环派发：遍历文件夹（含子文件夹）里的视频，每个视频派一个一次性子 agent（新会话、独立上下文、串行租约）用 video-understanding 技能看完并总结，最后汇总成一份报告，审批后保存。文件夹须在工作区内（填相对路径）；一次最多 100 个视频。需要 dsh 子 agent 执行体，且子 agent 会话里要有 video-understanding 技能或 ffmpeg。",
+ "id": "folder-video-summary",
+ "keywords": [
+  "文件夹视频",
+  "所有视频",
+  "逐个视频",
+  "视频总结",
+  "看完视频",
+  "批量视频",
+  "folder videos",
+  "summarize videos"
+ ],
+ "name": "文件夹视频逐个总结",
+ "nodes": [
+  {
+   "goal": "遍历文件夹，列出全部文件",
+   "id": "list_videos",
+   "inputs": {
+    "path": "{{param.folder}}"
+   },
+   "preset": "file_walk",
+   "side_effect": "read_only",
+   "timeout_ms": 60000,
+   "type": "file"
+  },
+  {
+   "config": {
+    "extensions": [
+     ".mp4",
+     ".mkv",
+     ".mov",
+     ".avi",
+     ".webm",
+     ".m4v",
+     ".wmv",
+     ".flv",
+     ".mpg",
+     ".mpeg",
+     ".ts",
+     ".3gp"
+    ],
+    "subgraph": {
+     "edges": [],
+     "nodes": [
+      {
+       "config": {
+        "objective": "只看这一个视频，不要处理其他文件：{{_item}}（本轮第 {{iteration}} 个，路径相对工作区根目录，你的会话 cwd 就是工作区）。用 video-understanding 技能看它（抽帧+转写，选一个预设跑完，清理缓存）；会话里没有这个技能时，用 ffprobe/ffmpeg 做只读抽帧与音轨转写代替；两者都不可用、或文件打不开，就在信封里明确失败并说明缺什么，不要凭文件名编造内容。只读操作：不修改、不移动、不删除任何文件，不联网，不再派发子任务。回答用户的问题：{{param.question}}。summary 控制在 800 字以内，按这个结构写：文件名与时长 / 一句话总结 / 内容要点（带时间点）/ 关键画面与原话 / 不确定或没看清的地方。",
+        "role": "analyst"
+       },
+       "goal": "看完这一个视频并总结：{{_item}}",
+       "id": "watch_one",
+       "objective": "只看这一个视频，不要处理其他文件：{{_item}}（本轮第 {{iteration}} 个，路径相对工作区根目录，你的会话 cwd 就是工作区）。用 video-understanding 技能看它（抽帧+转写，选一个预设跑完，清理缓存）；会话里没有这个技能时，用 ffprobe/ffmpeg 做只读抽帧与音轨转写代替；两者都不可用、或文件打不开，就在信封里明确失败并说明缺什么，不要凭文件名编造内容。只读操作：不修改、不移动、不删除任何文件，不联网，不再派发子任务。回答用户的问题：{{param.question}}。summary 控制在 800 字以内，按这个结构写：文件名与时长 / 一句话总结 / 内容要点（带时间点）/ 关键画面与原话 / 不确定或没看清的地方。",
+       "preset": "dispatch",
+       "role": "analyst",
+       "side_effect": "read_only",
+       "timeout_ms": 0,
+       "type": "dispatch"
+      }
+     ]
+    }
+   },
+   "depends_on": [
+    "list_videos"
+   ],
+   "goal": "每个视频派一个一次性子 agent 看完并总结（串行，互不知情）",
+   "id": "each_video",
+   "inputs": {
+    "items": "{{list_videos.data.entries}}"
+   },
+   "preset": "each",
+   "side_effect": "read_only",
+   "timeout_ms": 0,
+   "type": "loop"
+  },
+  {
+   "depends_on": [
+    "each_video"
+   ],
+   "goal": "汇总每个视频的子 agent 总结，写成一份报告（保留每个视频的小节与时间点，失败的视频单列并说明原因，不要补编）",
+   "id": "summarize_all",
+   "inputs": {
+    "per_video": "{{each_video.data.summaries}}",
+    "question": "{{param.question}}"
+   },
+   "preset": "accurate",
+   "role": "writer",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "summarize_all"
+   ],
+   "goal": "确认汇总报告后保存",
+   "id": "approve_save",
+   "preset": "approve",
+   "type": "approval"
+  },
+  {
+   "depends_on": [
+    "approve_save"
+   ],
+   "goal": "保存视频汇总报告",
+   "id": "save_report",
+   "inputs": {
+    "content": "{{summarize_all.output}}",
+    "path": "{{param.output_path}}"
+   },
+   "preset": "file_write",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "file"
+  }
+ ],
+ "params": [
+  {
+   "label": "视频文件夹（工作区内相对路径）",
+   "name": "folder",
+   "required": true,
+   "type": "path"
+  },
+  {
+   "default": "总结这个视频的内容：讲了什么、关键画面与原话、结论是什么",
+   "label": "每个视频要回答的问题",
+   "name": "question",
+   "type": "string"
+  },
+  {
+   "default": "reports/folder-video-summary.md",
+   "label": "汇总报告路径",
+   "name": "output_path",
+   "type": "path"
+  }
+ ]
+}

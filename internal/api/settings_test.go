@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/config"
-	"private-agent/internal/obs"
-	"private-agent/internal/provider"
+	"lever/internal/config"
+	"lever/internal/obs"
+	"lever/internal/provider"
 )
 
 // mockModel is a fake OpenAI-compatible server.

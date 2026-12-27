@@ -8,7 +8,7 @@ export function setLang(l){lang.value=l==='en'?'en':'zh';localStorage.setItem('p
  document.documentElement.lang=lang.value==='en'?'en':'zh-CN'}
 setLang(lang.value)
 export const EN={
- '对话中心':'Chat','工作流画布':'Workflow Canvas','任务中心':'Tasks','审批中心':'Approvals',
+ '对话中心':'Chat','能力面板':'Capabilities','打开能力面板':'Open capability panel','最小化能力面板':'Minimize capability panel','工作流画布':'Workflow Canvas','任务中心':'Tasks','审批中心':'Approvals',
  '记忆管理':'Memory','知识库/Wiki':'Knowledge / Wiki','诊断':'Diagnostics','设置':'Settings',
  '极简浏览器':'Mini Browser','系统/备份':'System / Backup','浅色模式':'Light','深色模式':'Dark',
  '退出登录':'Log out','演示数据模式':'Demo data','登录':'Log in','首次初始化':'First-time setup',

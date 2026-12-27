@@ -40,8 +40,8 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/obs"
-	"private-agent/internal/state"
+	"lever/internal/obs"
+	"lever/internal/state"
 )
 
 // Executor runs one node. upstream holds the envelopes of all already

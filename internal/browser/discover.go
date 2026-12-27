@@ -39,7 +39,8 @@ func FindBrowser(explicit string) (string, []string, error) {
 // FindBrowserCandidates returns every existing browser executable in
 // preference order (launch tries them in turn, so one broken install
 // does not kill the feature), plus every place searched for
-// diagnostics. An explicit path / PRIVATE_AGENT_BROWSER is honoured
+// diagnostics. An explicit path / LEVER_BROWSER (legacy
+// PRIVATE_AGENT_BROWSER) is honoured
 // exclusively: if the user pinned a browser, silently launching a
 // different one would be worse than a clear error.
 func FindBrowserCandidates(explicit string) (candidates, searched []string, err error) {
@@ -58,11 +59,15 @@ func FindBrowserCandidates(explicit string) (candidates, searched []string, err 
 		return nil, searched, &Error{Code: "browser_not_found",
 			Message: fmt.Sprintf("configured browser executable %q does not exist（检查 config.toml 的 browser.executable，或清空它让程序自动检测 Edge/Chrome）", explicit)}
 	}
-	if env := os.Getenv("PRIVATE_AGENT_BROWSER"); env != "" {
+	env := os.Getenv("LEVER_BROWSER")
+	if env == "" {
+		env = os.Getenv("PRIVATE_AGENT_BROWSER") // pre-Lever name
+	}
+	if env != "" {
 		if exists(env) {
 			return []string{env}, searched, nil
 		}
-		searched = append(searched, "(PRIVATE_AGENT_BROWSER set but missing, falling through to auto-detect)")
+		searched = append(searched, "(LEVER_BROWSER set but missing, falling through to auto-detect)")
 	}
 	seen := map[string]bool{}
 	add := func(p string) {
@@ -260,7 +265,7 @@ func isDailyProfilePath(dir string, roots []string) bool {
 // "our profile" from a foreign one.
 func resolveProfileDir(dir string) (string, error) {
 	if dir == "" {
-		tmp, err := os.MkdirTemp("", "private-agent-browser-")
+		tmp, err := os.MkdirTemp("", "lever-browser-")
 		if err != nil {
 			return "", &Error{Code: "browser_profile_failed", Message: "cannot create isolated browser profile dir: " + err.Error()}
 		}
@@ -279,9 +284,9 @@ func resolveProfileDir(dir string) (string, error) {
 		return "", &Error{Code: "browser_profile_failed",
 			Message: fmt.Sprintf("cannot create isolated browser profile dir %q: %v（检查目录权限/磁盘空间）", abs, err)}
 	}
-	sentinel := filepath.Join(abs, ".private-agent-profile")
+	sentinel := filepath.Join(abs, ".lever-profile")
 	if _, err := os.Stat(sentinel); os.IsNotExist(err) {
-		_ = os.WriteFile(sentinel, []byte("private-agent isolated browser profile; not your daily Edge/Chrome profile\n"), 0o600)
+		_ = os.WriteFile(sentinel, []byte("Lever isolated browser profile; not your daily Edge/Chrome profile\n"), 0o600)
 	}
 	return abs, nil
 }

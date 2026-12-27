@@ -15,7 +15,7 @@ import (
 	"runtime"
 	"testing"
 
-	"private-agent/internal/config"
+	"lever/internal/config"
 )
 
 // fakeDSHTarball builds a minimal npm tarball whose bin prints

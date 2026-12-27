@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
-	"private-agent/internal/policy"
-	"private-agent/internal/state"
-	"private-agent/internal/workflow"
+	"lever/internal/policy"
+	"lever/internal/state"
+	"lever/internal/workflow"
 )
 
 // Loop container nodes: a whole subgraph packaged as one node.
@@ -24,6 +25,8 @@ import (
 //   - loop/count: config.count rounds (cap 100).
 //   - loop/each: one round per config.items / inputs.items entry
 //     (or objective lines); each round sees _item and _iteration.
+//     inputs.items may be file_walk entries; config.extensions
+//     filters them to matching files (path strings).
 //   - condition_loop/until|while: repeat until (or while) the
 //     condition over the last round's output holds; max_iterations
 //     (default 10, cap 100) prevents infinite loops.
@@ -267,6 +270,62 @@ func iterationSummary(res *workflow.RunResult) (string, string) {
 	return string(res.Status), strings.Join(parts, "\n")
 }
 
+// collectRoundItems extracts structured data.items from a round:
+// dispatch puts sub-agent envelope data under envelope_data, other
+// nodes may emit data.items directly; raw/output JSON is parsed as
+// fallback ({"items":[...]} or bare array). Deterministic merge
+// downstream needs the real items, not truncated summary text.
+func collectRoundItems(res *workflow.RunResult) []any {
+	ids := make([]string, 0, len(res.Results))
+	for id, env := range res.Results {
+		if env != nil {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	var out []any
+	for _, id := range ids {
+		env := res.Results[id]
+		if items := itemsFromData(env.Data); len(items) > 0 {
+			out = append(out, items...)
+			continue
+		}
+		for _, k := range []string{"raw", "output"} {
+			if txt, ok := env.Data[k].(string); ok {
+				if items := parseItemsJSON(txt); len(items) > 0 {
+					out = append(out, items...)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+func itemsFromData(d map[string]any) []any {
+	if d == nil {
+		return nil
+	}
+	if items, ok := d["items"].([]any); ok && len(items) > 0 {
+		return items
+	}
+	if ed, ok := d["envelope_data"].(map[string]any); ok {
+		return itemsFromData(ed)
+	}
+	return nil
+}
+func parseItemsJSON(txt string) []any {
+	txt = strings.TrimSpace(txt)
+	var arr []any
+	if json.Unmarshal([]byte(txt), &arr) == nil && len(arr) > 0 {
+		return arr
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(txt), &obj) == nil {
+		return itemsFromData(obj)
+	}
+	return nil
+}
+
 // evalLoopCondition: forms "contains:X", "not_contains:X",
 // "status_ok", "status_failed". Bare text means contains.
 func evalLoopCondition(cond, status, text string) bool {
@@ -309,6 +368,7 @@ func (h *handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 		return failedWF("executor_unavailable", "执行器未就绪", ""), nil
 	}
 	var summaries []string
+	var collectedItems []any
 	stopped := "rounds_done"
 	ran := 0
 	for i := 0; i < rounds; i++ {
@@ -356,13 +416,14 @@ func (h *handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 			return failedWF("loop_failed", fmt.Sprintf("第 %d 轮子图失败：%s", i+1, err), ""), nil
 		}
 		ran++
+		collectedItems = append(collectedItems, collectRoundItems(res)...)
 		status, text := iterationSummary(res)
-		summaries = append(summaries, fmt.Sprintf("第%d轮[%s] %s", i+1, status, truncateStr(text, 1000)))
+		summaries = append(summaries, fmt.Sprintf("第%d轮[%s] %s", i+1, status, truncateStr(text, 8000)))
 		if res.Status == workflow.RunWaitingApproval {
 			env := workflow.ApprovalEnvelope(
 				fmt.Sprintf("循环第 %d 轮子图等待审批（节点 %s）", i+1, res.WaitingNode),
 				"在审批中心处理后重跑容器")
-			env.Data = map[string]any{"iterations": ran, "summaries": summaries}
+			env.Data = map[string]any{"iterations": ran, "summaries": summaries, "items": collectedItems}
 			return env, nil
 		}
 		if condMode != "" {
@@ -389,7 +450,7 @@ func (h *handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 		summary += "：" + truncateStr(summaries[len(summaries)-1], 200)
 	}
 	data := map[string]any{
-		"iterations": ran, "stopped_reason": stopped, "summaries": summaries,
+		"iterations": ran, "stopped_reason": stopped, "summaries": summaries, "items": collectedItems,
 		"prompt_stack": promptStackIn(inputs),
 	}
 	if stopped == "subgraph_failed" {
@@ -403,13 +464,104 @@ func (h *handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 	return workflow.OKEnvelope(summary, data, nil), nil
 }
 
+// loopItems normalizes a loop/each item source. Besides plain
+// []any lists it accepts file_walk's []map[string]any entries
+// ({{walk.data.entries}} keeps its type through whole-string
+// bindings) and []string. When config.extensions is set
+// (e.g. [".mp4", ".mkv"]), only matching files survive:
+// directories and other extensions are dropped and map entries
+// collapse to their path string, so {{_item}} is the file path.
+// Without extensions, items pass through untouched.
+func loopItems(raw any, extensions []string) []any {
+	var list []any
+	switch t := raw.(type) {
+	case []any:
+		list = t
+	case []map[string]any:
+		for _, m := range t {
+			list = append(list, m)
+		}
+	case []string:
+		for _, v := range t {
+			list = append(list, v)
+		}
+	default:
+		return nil
+	}
+	if len(extensions) == 0 {
+		return list
+	}
+	want := map[string]bool{}
+	for _, e := range extensions {
+		e = strings.ToLower(strings.TrimSpace(e))
+		if e == "" {
+			continue
+		}
+		if !strings.HasPrefix(e, ".") {
+			e = "." + e
+		}
+		want[e] = true
+	}
+	var out []any
+	for _, item := range list {
+		path := ""
+		switch t := item.(type) {
+		case string:
+			path = t
+		case map[string]any:
+			if isDir, _ := t["is_dir"].(bool); isDir {
+				continue
+			}
+			path, _ = t["path"].(string)
+		}
+		if path == "" || !want[strings.ToLower(filepath.Ext(path))] {
+			continue
+		}
+		out = append(out, path)
+	}
+	return out
+}
+
+// loopExtensions reads config.extensions (list of ".mp4"-style
+// suffixes, dot optional) for loop/each filtering.
+func loopExtensions(node workflow.Node, inputs map[string]any) []string {
+	for _, raw := range []any{node.Config["extensions"], inputs["extensions"]} {
+		var out []string
+		switch t := raw.(type) {
+		case []any:
+			for _, v := range t {
+				if s, ok := v.(string); ok {
+					out = append(out, s)
+				}
+			}
+		case []string:
+			out = t
+		case string:
+			for _, part := range strings.FieldsFunc(t, func(r rune) bool {
+				return r == ',' || r == ' ' || r == ';'
+			}) {
+				out = append(out, part)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
 func (h *handlers) loop(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
 	if node.Preset == "each" {
+		extensions := loopExtensions(node, inputs)
 		var items []any
-		if arr, ok := node.Config["items"].([]any); ok {
-			items = arr
-		} else if arr, ok := inputs["items"].([]any); ok {
-			items = arr
+		// Presence decides the source, not non-emptiness: an
+		// items list that filters to zero must report empty,
+		// never fall through to objective lines (the goal text
+		// would become a bogus item).
+		if _, present := node.Config["items"]; present {
+			items = loopItems(node.Config["items"], extensions)
+		} else if _, present := inputs["items"]; present {
+			items = loopItems(inputs["items"], extensions)
 		} else {
 			obj := firstNonEmpty(strIn(node.Config, "items"), strIn(inputs, "objective"), node.Goal)
 			for _, line := range strings.Split(obj, "\n") {
@@ -417,12 +569,34 @@ func (h *handlers) loop(ctx context.Context, node workflow.Node, inputs map[stri
 					items = append(items, line)
 				}
 			}
+			if len(extensions) > 0 {
+				items = loopItems(items, extensions)
+			}
 		}
 		if len(items) == 0 {
+			if len(extensions) > 0 {
+				return failedWF("empty_items",
+					"遍历循环没有匹配扩展名（"+strings.Join(extensions, " ")+"）的文件",
+					"确认文件夹路径与文件扩展名"), nil
+			}
 			return failedWF("empty_items", "遍历循环没有列表（config.items 或每行一项）", ""), nil
 		}
 		if len(items) > maxLoopIterations {
 			return failedWF("too_many_items", fmt.Sprintf("列表 %d 项超过上限 %d", len(items), maxLoopIterations), ""), nil
+		}
+		// batch_size>1 groups items into chunks of at most
+		// batch_size per round (e.g. one disposable sub-agent
+		// per 4 videos); _item renders as a JSON array.
+		if bs := intIn(node.Config, "batch_size"); bs > 1 {
+			var chunks []any
+			for i := 0; i < len(items); i += bs {
+				end := i + bs
+				if end > len(items) {
+					end = len(items)
+				}
+				chunks = append(chunks, items[i:end])
+			}
+			items = chunks
 		}
 		return h.runLoop(ctx, node, inputs, len(items), items, "", "")
 	}

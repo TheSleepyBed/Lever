@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"private-agent/internal/workflow"
+	"lever/internal/workflow"
 )
 
 func loopTestApp(counter *int, seen *[]any) *App {
@@ -73,6 +73,25 @@ func TestLoopCountAndEach(t *testing.T) {
 		Config: map[string]any{"count": float64(1)}}, nil)
 	if env.Status != "failed" || !strings.Contains(env.Summary, "子图") {
 		t.Fatalf("missing subgraph must fail: %+v", env)
+	}
+}
+
+func TestLoopEachBatchSize(t *testing.T) {
+	count := 0
+	var seen []any
+	h := &handlers{app: loopTestApp(&count, &seen)}
+	cfg := subgraphCfg()
+	cfg["items"] = []any{"a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"}
+	cfg["batch_size"] = float64(4)
+	env, err := h.loop(context.Background(), workflow.Node{
+		ID: "loopb", Type: workflow.NodeLoop, Preset: "each", Config: cfg}, nil)
+	if err != nil || env.Status != "ok" || count != 2 {
+		t.Fatalf("batch loop: env=%+v count=%d err=%v", env, count, err)
+	}
+	first, _ := seen[0].([]any)
+	second, _ := seen[1].([]any)
+	if len(first) != 4 || len(second) != 1 || second[0] != "e.mp4" {
+		t.Fatalf("batch chunks wrong: %v", seen)
 	}
 }
 
@@ -203,5 +222,52 @@ func TestLoopSubgraphFailurePropagates(t *testing.T) {
 	if summaries, _ := env.Data["summaries"].([]string); len(summaries) != 1 ||
 		!strings.Contains(summaries[0], "boom") {
 		t.Fatalf("summaries must keep failure detail: %+v", env.Data)
+	}
+}
+
+// Folder-video template plumbing: file_walk entries
+// ([]map[string]any via {{walk.data.entries}}) feed loop/each
+// with config.extensions; only matching files run, one round
+// each, _item = workspace-relative path. Zero matches is a
+// visible empty_items failure, not a goal-text round.
+func TestLoopEachFileWalkEntriesExtensionFilter(t *testing.T) {
+	count := 0
+	var seen []any
+	h := &handlers{app: loopTestApp(&count, &seen)}
+	cfg := subgraphCfg()
+	cfg["extensions"] = []any{".mp4", "mkv", ".MOV"}
+	entries := []map[string]any{
+		{"path": "videos/a.mp4", "is_dir": false, "size": int64(10)},
+		{"path": "videos/b.txt", "is_dir": false, "size": int64(3)},
+		{"path": "videos/sub", "is_dir": true},
+		{"path": "videos/sub/c.MKV", "is_dir": false, "size": int64(9)},
+		{"path": "videos/d.mov", "is_dir": false, "size": int64(8)},
+		{"path": "videos/e.mp4.bak", "is_dir": false, "size": int64(1)},
+	}
+	env, err := h.loop(context.Background(), workflow.Node{
+		ID: "each_video", Type: workflow.NodeLoop, Preset: "each",
+		Goal: "逐个视频派子 agent", Config: cfg,
+	}, map[string]any{"items": entries})
+	if err != nil || env.Status != "ok" || count != 3 {
+		t.Fatalf("filtered each: env=%+v count=%d err=%v", env, count, err)
+	}
+	want := []any{"videos/a.mp4", "videos/sub/c.MKV", "videos/d.mov"}
+	if len(seen) != len(want) {
+		t.Fatalf("seen = %v, want %v", seen, want)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Fatalf("seen[%d] = %v, want %v (all: %v)", i, seen[i], want[i], seen)
+		}
+	}
+
+	count = 0
+	env, err = h.loop(context.Background(), workflow.Node{
+		ID: "each_none", Type: workflow.NodeLoop, Preset: "each",
+		Goal: "逐个视频派子 agent", Config: cfg,
+	}, map[string]any{"items": []map[string]any{{"path": "x/readme.md", "is_dir": false}}})
+	if err != nil || env.Status != "failed" || count != 0 ||
+		!strings.Contains(env.Summary, "扩展名") {
+		t.Fatalf("zero matches must fail visibly without rounds: env=%+v count=%d err=%v", env, count, err)
 	}
 }

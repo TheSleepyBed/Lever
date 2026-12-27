@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/state"
+	"lever/internal/state"
 )
 
 // File node operations (P1-12): write / move / copy / walk / trash,

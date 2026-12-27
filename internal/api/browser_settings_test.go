@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"private-agent/internal/browser"
-	"private-agent/internal/config"
-	"private-agent/internal/obs"
+	"lever/internal/browser"
+	"lever/internal/config"
+	"lever/internal/obs"
 )
 
 func TestBrowserSettingsAndRecipeImportEndpoints(t *testing.T) {

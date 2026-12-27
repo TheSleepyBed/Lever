@@ -25,7 +25,7 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/state"
+	"lever/internal/state"
 )
 
 // Modes.
@@ -341,7 +341,7 @@ func (c *Client) doOnce(ctx context.Context, query string, opts Options) (*Respo
 		return nil, &Error{Code: "search_config", Message: "cannot build search request"}
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "private-agent/1.0 (local search client)")
+	req.Header.Set("User-Agent", "lever/1.0 (local search client)")
 	if c.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	} else if c.cfg.Username != "" {

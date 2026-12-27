@@ -1,10 +1,10 @@
-# SearXNG native settings (no Docker, no Valkey) for private-agent.
+# SearXNG native settings (no Docker, no Valkey) for lever.
 # Copy to /etc/searxng/settings.yml and replace secret_key with a real
 # random value (openssl rand -hex 32). Never commit the real value.
 use_default_settings: true
 
 general:
-  instance_name: "private-agent-search"
+  instance_name: "lever-search"
   debug: false
   enable_metrics: false
 

@@ -26,12 +26,12 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/frontend"
-	"private-agent/internal/config"
-	"private-agent/internal/obs"
-	"private-agent/internal/provider"
-	"private-agent/internal/scheduler"
-	"private-agent/internal/state"
+	"lever/frontend"
+	"lever/internal/config"
+	"lever/internal/obs"
+	"lever/internal/provider"
+	"lever/internal/scheduler"
+	"lever/internal/state"
 )
 
 // distFS is the embedded Vue 3 + Vue Flow UI build (frontend/dist).
@@ -143,6 +143,12 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			writeErr(w, http.StatusForbidden, "origin_not_allowed", "Origin 不在白名单内")
 			return
 		}
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logWarn("panic_recovered", "path", r.URL.Path, "panic", fmt.Sprint(rec))
+				writeErr(w, http.StatusInternalServerError, "internal_error", "内部错误已恢复，请重试")
+			}
+		}()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -795,7 +801,7 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if fw, err := zw.Create("README.txt"); err == nil {
-		_, _ = io.WriteString(fw, "private-agent 诊断包\n不含密码哈希、一次性码、节点输入/输出与记忆内容。\nagent.log.tail 可能含任务标题等运行信息，分享前请检查。\n")
+		_, _ = io.WriteString(fw, "Lever 诊断包\n不含密码哈希、一次性码、节点输入/输出与记忆内容。\nagent.log.tail 可能含任务标题等运行信息，分享前请检查。\n")
 	}
 	s.logInfo("diagnostics_downloaded")
 }

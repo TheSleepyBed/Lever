@@ -1,6 +1,6 @@
 # SearXNG 部署包（P2-02）
 
-给私有 Agent 工具提供搜索后端：SearXNG（JSON API）+ Caddy（Bearer 鉴权网关）。
+给Lever提供搜索后端：SearXNG（JSON API）+ Caddy（Bearer 鉴权网关）。
 Agent 侧客户端在 `internal/search`，支持 `off / local / vps` 三种模式、8 秒超时、重试 1 次、熔断 5 分钟、Top8 去重截断。
 
 两种装法，二选一：
@@ -96,7 +96,7 @@ sudo chmod 640 /etc/searxng/settings.yml
 ```bash
 sudo tee /etc/systemd/system/searxng.service > /dev/null <<'EOF'
 [Unit]
-Description=SearXNG (private-agent search backend)
+Description=SearXNG (Lever search backend)
 After=network-online.target
 Wants=network-online.target
 

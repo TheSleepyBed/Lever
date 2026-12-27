@@ -12,12 +12,12 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/approval"
-	"private-agent/internal/policy"
-	"private-agent/internal/state"
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
-	"private-agent/internal/workflow"
+	"lever/internal/approval"
+	"lever/internal/policy"
+	"lever/internal/state"
+	"lever/internal/storage"
+	"lever/internal/task"
+	"lever/internal/workflow"
 )
 
 func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
@@ -31,7 +31,10 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/tasks/{id}", auth(s.handleCancelTask))
 	mux.HandleFunc("POST /api/tasks/{id}/cancel", auth(s.handleCancelTask))
 	mux.HandleFunc("POST /api/tasks/{id}/retry", auth(s.handleRetryTask))
-	mux.HandleFunc("POST /api/chat", auth(s.handleChat))
+	mux.HandleFunc("POST /api/chat", auth(s.handleChatDispatch))
+	mux.HandleFunc("GET /api/chat/meta", auth(s.handleChatMeta))
+	mux.HandleFunc("POST /api/chat/upload", auth(s.handleChatUpload))
+	mux.HandleFunc("GET /api/chat/files/{id}", auth(s.handleChatFile))
 	// Workflows + templates + text-to-workflow.
 	mux.HandleFunc("POST /api/workflows/{id}/cancel", auth(s.handleCancelWorkflow))
 	mux.HandleFunc("DELETE /api/workflows/{id}", auth(s.handleCancelWorkflow))
@@ -48,6 +51,8 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/capabilities/skills", auth(s.handleRegisterSkill))
 	mux.HandleFunc("POST /api/capabilities/mcp", auth(s.handleRegisterMCP))
 	mux.HandleFunc("POST /api/capabilities/install", auth(s.handleInstallCapability))
+	mux.HandleFunc("POST /api/capabilities/preview", auth(s.handlePreviewCapability))
+	mux.HandleFunc("POST /api/capabilities/import", auth(s.handleImportCapability))
 	mux.HandleFunc("POST /api/capabilities/{id}/approve", auth(s.handleCapabilityDecision("approve")))
 	mux.HandleFunc("POST /api/capabilities/{id}/reject", auth(s.handleCapabilityDecision("reject")))
 	mux.HandleFunc("POST /api/capabilities/{id}/toggle", auth(s.handleCapabilityDecision("toggle")))
@@ -94,6 +99,8 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/dsh/install", auth(s.handleDSHInstall))
 	mux.HandleFunc("POST /api/dsh/decline", auth(s.handleDSHDecline))
 	mux.HandleFunc("POST /api/dsh/path", auth(s.handleDSHPath))
+	mux.HandleFunc("GET /api/dsh/config-import", auth(s.handleDSHConfigImportPreview))
+	mux.HandleFunc("POST /api/dsh/config-import", auth(s.handleDSHConfigImport))
 	mux.HandleFunc("GET /api/events", auth(s.handleEvents))
 	mux.HandleFunc("GET /api/backup", auth(s.handleListBackups))
 	mux.HandleFunc("POST /api/backup", auth(s.handleCreateBackup))
@@ -263,17 +270,6 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskRequest
 	if !decodeBody(w, r, &req) {
 		return
-	}
-	s.createTask(w, req)
-}
-
-func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	var req createTaskRequest
-	if !decodeBody(w, r, &req) {
-		return
-	}
-	if req.Role == "" {
-		req.Role = "planner"
 	}
 	s.createTask(w, req)
 }
@@ -585,12 +581,61 @@ func (s *Server) handleRunTemplate(w http.ResponseWriter, r *http.Request) {
 
 // ---------- approvals (merged: scheduler + engine + task rows) ----------
 
+// approvalDTO is the full card: what/where/how risky, the exact
+// files and commands, the hash being approved, and when it
+// expires. Empty slices (not null) so the UI can render lists
+// unconditionally; "未声明" is shown client-side when empty.
 func approvalDTO(id, title, detail, risk, wfID, nodeID, taskID, kind string) map[string]any {
-	return map[string]any{
-		"id": id, "title": title, "detail": detail, "scope": "风险等级 " + risk,
-		"risk": risk, "budget": "挂起不占模型租约、不堵队列", "workflow_id": wfID, "node_id": nodeID,
-		"task": taskID, "task_id": taskID, "kind": kind, "status": "pending",
+	if risk == "" {
+		risk = "L2"
 	}
+	return map[string]any{
+		"id": id, "title": title, "detail": detail,
+		"scope": "风险等级 " + risk, "risk": risk,
+		"budget":      "挂起不占模型租约、不堵队列",
+		"workflow_id": wfID, "node_id": nodeID,
+		"task": taskID, "task_id": taskID, "kind": kind, "status": "pending",
+		"files": []string{}, "commands": []string{}, "hash": "",
+		"role": "", "reversible": true,
+		"created_at": "", "expires_at": "", "decided_at": "",
+		"decided_by": "", "reason": "",
+	}
+}
+
+// enrichApprovalDTO copies the concrete blast radius from an
+// engine request onto a card DTO.
+func enrichApprovalDTO(dto map[string]any, req *approval.Request) {
+	if req == nil {
+		return
+	}
+	if req.Scope != "" {
+		dto["scope"] = req.Scope
+	}
+	if len(req.Files) > 0 {
+		dto["files"] = req.Files
+	}
+	if len(req.Commands) > 0 {
+		dto["commands"] = req.Commands
+	}
+	dto["hash"] = req.Hash
+	dto["role"] = req.Role
+	dto["reversible"] = req.Reversible
+	if req.Budget != "" {
+		dto["budget"] = req.Budget
+	}
+	if !req.CreatedAt.IsZero() {
+		dto["created_at"] = req.CreatedAt.Format(time.RFC3339)
+	}
+	if !req.ExpiresAt.IsZero() {
+		dto["expires_at"] = req.ExpiresAt.Format(time.RFC3339)
+		dto["expired"] = time.Now().After(req.ExpiresAt)
+	}
+	if !req.DecidedAt.IsZero() {
+		dto["decided_at"] = req.DecidedAt.Format(time.RFC3339)
+	}
+	dto["decided_by"] = req.DecidedBy
+	dto["reason"] = req.Reason
+	dto["status"] = string(req.Status)
 }
 
 func (s *Server) mergedApprovals() []map[string]any {
@@ -639,21 +684,36 @@ func (s *Server) mergedApprovals() []map[string]any {
 		dto["workflow_title"] = p["workflow_title"]
 		dto["node_type"] = p["node_type"]
 		dto["since"] = p["since"]
+		if dto["created_at"] == "" {
+			dto["created_at"] = p["since"]
+		}
+		// The engine request for the same node carries files/
+		// commands/hash/expiry the scheduler summary lacks.
+		if d.Approvals != nil {
+			if req, found, _ := d.Approvals.Get("ap_" + wfID + "_" + nodeID); found {
+				enrichApprovalDTO(dto, req)
+				dto["status"] = "pending"
+			}
+		}
 		add(dto)
 	}
 	if d.Approvals != nil {
 		if pending, err := d.Approvals.Pending(); err == nil {
 			for _, req := range pending {
-				add(approvalDTO(req.ID, req.Title, req.Detail, req.Risk,
-					req.WorkflowID, req.NodeID, "", "engine"))
+				dto := approvalDTO(req.ID, req.Title, req.Detail, req.Risk,
+					req.WorkflowID, req.NodeID, "", "engine")
+				enrichApprovalDTO(dto, req)
+				add(dto)
 			}
 		}
 	}
 	if d.Storage != nil {
 		if rows, err := d.Storage.ListApprovals("pending", 100); err == nil {
 			for _, a := range rows {
-				add(approvalDTO(a.ID, a.Subject, a.Detail,
-					fmt.Sprintf("L%d", a.Level), a.WorkflowID, "", a.TaskID, "task"))
+				dto := approvalDTO(a.ID, a.Subject, a.Detail,
+					fmt.Sprintf("L%d", a.Level), a.WorkflowID, "", a.TaskID, "task")
+				dto["created_at"] = a.CreatedAt.Format(time.RFC3339)
+				add(dto)
 			}
 		}
 	}
@@ -661,17 +721,67 @@ func (s *Server) mergedApprovals() []map[string]any {
 }
 
 func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"approvals": s.mergedApprovals()})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"approvals": s.mergedApprovals(), "history": s.approvalHistory(),
+	})
+}
+
+// approvalHistory merges decided engine requests and storage task
+// approvals, newest first (approval center history section).
+func (s *Server) approvalHistory() []map[string]any {
+	d := s.dep()
+	out := []map[string]any{}
+	if d.Approvals != nil {
+		if hist, err := d.Approvals.History(50); err == nil {
+			for _, req := range hist {
+				dto := approvalDTO(req.ID, req.Title, req.Detail, req.Risk,
+					req.WorkflowID, req.NodeID, "", "engine")
+				enrichApprovalDTO(dto, req)
+				out = append(out, dto)
+			}
+		}
+	}
+	if d.Storage != nil {
+		for _, st := range []string{"approved", "rejected", "expired"} {
+			rows, err := d.Storage.ListApprovals(st, 50)
+			if err != nil {
+				continue
+			}
+			for _, a := range rows {
+				dto := approvalDTO(a.ID, a.Subject, a.Detail,
+					fmt.Sprintf("L%d", a.Level), a.WorkflowID, "", a.TaskID, "task")
+				dto["status"] = a.Status
+				dto["decided_by"] = a.DecidedBy
+				dto["created_at"] = a.CreatedAt.Format(time.RFC3339)
+				if a.DecidedAt != nil {
+					dto["decided_at"] = a.DecidedAt.Format(time.RFC3339)
+				}
+				out = append(out, dto)
+			}
+		}
+	}
+	// Newest decided first (RFC3339 sorts lexicographically).
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if fmt.Sprint(out[j]["decided_at"]) > fmt.Sprint(out[i]["decided_at"]) {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	if len(out) > 50 {
+		out = out[:50]
+	}
+	return out
 }
 
 // decideApproval resolves an approval by any of its ids: engine id,
 // storage (task) id, scheduler ap_<wf>_<node>, or wf+node pair.
-func (s *Server) decideApproval(id, wfID, nodeID string, ok bool) error {
+func (s *Server) decideApproval(id, wfID, nodeID string, ok bool, reason string) error {
 	d := s.dep()
 	// Engine request.
 	if d.Approvals != nil && id != "" {
 		if req, found, _ := d.Approvals.Get(id); found && req.Status == approval.StatusPending {
-			if _, err := d.Approvals.Decide(id, ok, "ui", ""); err != nil {
+			if _, err := d.Approvals.Decide(id, ok, "ui", reason); err != nil {
 				return err
 			}
 			if req.WorkflowID != "" && req.NodeID != "" && s.sched != nil {
@@ -710,7 +820,7 @@ func (s *Server) decideApproval(id, wfID, nodeID string, ok bool) error {
 	}
 	if wfID != "" && nodeID != "" && s.sched != nil {
 		if d.Approvals != nil {
-			_, _ = d.Approvals.Decide("ap_"+wfID+"_"+nodeID, ok, "ui", "")
+			_, _ = d.Approvals.Decide("ap_"+wfID+"_"+nodeID, ok, "ui", reason)
 		}
 		return s.sched.Approve(wfID, nodeID, ok)
 	}
@@ -719,7 +829,19 @@ func (s *Server) decideApproval(id, wfID, nodeID string, ok bool) error {
 
 func (s *Server) handleDecideApproval(ok bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := s.decideApproval(r.PathValue("id"), "", "", ok); err != nil {
+		var body struct {
+			Reason string `json:"reason"`
+		}
+		if r.ContentLength > 0 {
+			_ = decodeBody(w, r, &body)
+		}
+		body.Reason = strings.TrimSpace(body.Reason)
+		if !ok && body.Reason == "" {
+			writeErr(w, http.StatusBadRequest, "reason_required",
+				"拒绝必须填写原因（会记入审批历史，并反馈给 agent 调整方案）")
+			return
+		}
+		if err := s.decideApproval(r.PathValue("id"), "", "", ok, body.Reason); err != nil {
 			writeErr(w, http.StatusBadRequest, "approve_failed", err.Error())
 			return
 		}
@@ -744,6 +866,9 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 	getField(nm, "id", &approvalID)
 	getField(nm, "ok", &okPtr)
 	getField(nm, "approved", &approvedPtr)
+	var reason string
+	getField(nm, "reason", &reason)
+	reason = strings.TrimSpace(reason)
 	ok := true
 	if okPtr != nil {
 		ok = *okPtr
@@ -754,7 +879,11 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "缺少 approval_id 或 workflow_id+node_id")
 		return
 	}
-	if err := s.decideApproval(approvalID, workflowID, nodeID, ok); err != nil {
+	if !ok && reason == "" {
+		writeErr(w, http.StatusBadRequest, "reason_required", "拒绝必须填写 reason")
+		return
+	}
+	if err := s.decideApproval(approvalID, workflowID, nodeID, ok, reason); err != nil {
 		writeErr(w, http.StatusBadRequest, "approve_failed", err.Error())
 		return
 	}

@@ -13,18 +13,18 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/approval"
-	"private-agent/internal/browser"
-	"private-agent/internal/fetch"
-	"private-agent/internal/memory"
-	"private-agent/internal/obs"
-	"private-agent/internal/policy"
-	"private-agent/internal/provider"
-	"private-agent/internal/search"
-	"private-agent/internal/state"
-	"private-agent/internal/task"
-	"private-agent/internal/tools"
-	"private-agent/internal/workflow"
+	"lever/internal/approval"
+	"lever/internal/browser"
+	"lever/internal/fetch"
+	"lever/internal/memory"
+	"lever/internal/obs"
+	"lever/internal/policy"
+	"lever/internal/provider"
+	"lever/internal/search"
+	"lever/internal/state"
+	"lever/internal/task"
+	"lever/internal/tools"
+	"lever/internal/workflow"
 )
 
 type handlers struct {
@@ -598,14 +598,83 @@ func (h *handlers) approval(ctx context.Context, node workflow.Node, inputs map[
 	wfID := strIn(inputs, "_workflow_id")
 	title := firstNonEmpty(node.Goal, strIn(inputs, "title"), "需要人工审批")
 	if a.approvals != nil {
+		files, commands, hash, scope := approvalBlastRadius(node.Config, inputs)
+		if scope == "" {
+			scope = "风险等级 L2 · 批准后继续后续节点"
+		}
 		_, _ = a.approvals.Create(approval.Request{
 			ID: approvalID(wfID, node.ID), WorkflowID: wfID, NodeID: node.ID,
 			Title: title, Detail: strIn(inputs, "detail", "scope"),
-			Risk: "L2", Reversible: true,
+			Risk: "L2", Reversible: true, Scope: scope,
+			Files: files, Commands: commands, Hash: hash,
+			Role: string(node.Role),
 		})
 	}
 	a.notifyApproval(title, wfID)
 	return workflow.ApprovalEnvelope("等待人工审批："+title, "在审批中心批准或拒绝"), nil
+}
+
+// approvalBlastRadius extracts the concrete files/commands/hash
+// a card must show from node config + resolved inputs, so approval
+// is never a blind yes. Unknown shapes yield empty lists, which
+// the UI renders as 未声明 rather than inventing scope.
+func approvalBlastRadius(config, inputs map[string]any) (files, commands []string, hash, scope string) {
+	collect := func(dst []string, m map[string]any, keys ...string) []string {
+		for _, k := range keys {
+			switch v := m[k].(type) {
+			case string:
+				if strings.TrimSpace(v) != "" {
+					dst = append(dst, v)
+				}
+			case []string:
+				dst = append(dst, v...)
+			case []any:
+				for _, e := range v {
+					if str, ok := e.(string); ok && strings.TrimSpace(str) != "" {
+						dst = append(dst, str)
+					}
+				}
+			}
+		}
+		return dst
+	}
+	for _, m := range []map[string]any{config, inputs} {
+		if m == nil {
+			continue
+		}
+		files = collect(files, m, "files", "file", "path", "paths", "target", "targets")
+		commands = collect(commands, m, "commands", "command", "cmd", "program")
+		if hash == "" {
+			hash = strIn(m, "hash", "sha256", "approved_hash")
+		}
+		if scope == "" {
+			scope = strIn(m, "scope")
+		}
+	}
+	// program + args reads as one command line.
+	if len(commands) > 0 {
+		for _, m := range []map[string]any{config, inputs} {
+			if m == nil {
+				continue
+			}
+			if args := collect(nil, m, "args"); len(args) > 0 {
+				commands[len(commands)-1] += " " + strings.Join(args, " ")
+				break
+			}
+		}
+	}
+	dedupe := func(in []string) []string {
+		seen := map[string]bool{}
+		out := in[:0]
+		for _, v := range in {
+			if !seen[v] {
+				seen[v] = true
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	return dedupe(files), dedupe(commands), hash, scope
 }
 
 func approvalID(wfID, nodeID string) string {
@@ -776,10 +845,22 @@ func (e *nodeExecutor) Execute(ctx context.Context, wf *state.Workflow, n state.
 	}
 	if dec.NeedApproval && int(dec.Level) > a.cfg.Approval.AutoMaxLevel && !approved {
 		if a.approvals != nil {
+			files, commands, hash, scope := approvalBlastRadius(n.Config, n.Inputs)
+			if scope == "" {
+				scope = "风险等级 " + dec.Level.String() + " · " + string(n.Type) + " 节点"
+				if n.Preset != "" {
+					scope += "（" + n.Preset + "）"
+				}
+			}
+			if len(commands) == 0 && (n.Type == state.NodeTool || n.Type == state.NodeCode) && n.Preset != "" {
+				commands = []string{n.Preset}
+			}
 			_, _ = a.approvals.Create(approval.Request{
 				ID: approvalID(wf.ID, n.ID), WorkflowID: wf.ID, NodeID: n.ID,
 				Title:  firstNonEmpty(n.Goal, string(n.Type)+" 节点 "+n.ID),
 				Detail: dec.Reason, Risk: dec.Level.String(), Reversible: dec.Level < policy.L3,
+				Scope: scope, Files: files, Commands: commands, Hash: hash,
+				Role: n.Role,
 			})
 		}
 		a.notifyApproval(dec.Reason, wf.ID)

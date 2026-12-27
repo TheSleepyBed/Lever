@@ -12,10 +12,10 @@ import (
 	"sort"
 	"sync"
 
-	"private-agent/internal/api"
-	"private-agent/internal/approval"
-	"private-agent/internal/mcp"
-	"private-agent/internal/skill"
+	"lever/internal/api"
+	"lever/internal/approval"
+	"lever/internal/mcp"
+	"lever/internal/skill"
 )
 
 func writeJSONFile(path string, v any) error {

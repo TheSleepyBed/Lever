@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ func runFakeACP() {
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 	enc := json.NewEncoder(os.Stdout)
 	modelSet := ""
+	sessionCwd := ""
 	for scanner.Scan() {
 		var msg struct {
 			ID     *int64          `json:"id"`
@@ -45,6 +47,20 @@ func runFakeACP() {
 		case "initialize":
 			reply(map[string]any{"protocolVersion": 1})
 		case "session/new":
+			var p struct {
+				Cwd string `json:"cwd"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			sessionCwd = p.Cwd
+			// Mirror real dsh: a relative cwd is Invalid params.
+			if !filepath.IsAbs(p.Cwd) {
+				if msg.ID != nil {
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": *msg.ID,
+						"error": map[string]any{"code": -32602,
+							"message": "Invalid params: cwd must be an absolute path"}})
+				}
+				continue
+			}
 			reply(map[string]any{"sessionId": "sess-fake-1"})
 		case "session/set_config_option":
 			var p struct {
@@ -73,7 +89,7 @@ func runFakeACP() {
 				// and let the client kill us if needed).
 				time.Sleep(30 * time.Second)
 			}
-			chunk := "FAKE_OK model=" + modelSet
+			chunk := "FAKE_OK model=" + modelSet + " cwd=" + sessionCwd
 			_ = enc.Encode(map[string]any{
 				"jsonrpc": "2.0", "method": "session/update",
 				"params": map[string]any{
@@ -166,5 +182,61 @@ func TestTruncateChineseRunes(t *testing.T) {
 	}
 	if truncate("中文", 40) != "中文" || truncate("中文", -1) != "" {
 		t.Fatal("truncate short/negative cap wrong")
+	}
+}
+
+// Regression: the default workspace_dir is the relative
+// "workspace", which used to reach session/new verbatim and
+// fail with "Invalid params: cwd must be an absolute path".
+// A relative cwd (explicit, via Options.Dir, or empty) must be
+// absolutized before it is sent; a missing dir is a structured
+// invalid_cwd, never an RPC error from dsh.
+func TestRelativeCwdAbsolutizedForSessionNew(t *testing.T) {
+	base := t.TempDir()
+	ws := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prevWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(base); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(prevWd) })
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	c := fakeClient(t)
+	res, err := c.RunTask(ctx, "workspace", "hello")
+	if err != nil {
+		t.Fatalf("relative cwd must be absolutized, got: %v", err)
+	}
+	if !strings.Contains(res.Text, "cwd="+ws) {
+		t.Errorf("session/new cwd not absolute workspace: %q", res.Text)
+	}
+
+	// Options.Dir relative + empty RunTask cwd: same path.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := New(Options{Command: []string{exe}, Env: []string{"FAKE_ACP=1"},
+		Dir: "workspace", Provider: "strata", Model: "qwen-test"})
+	t.Cleanup(func() { c2.Close() })
+	res, err = c2.RunTask(ctx, "", "hello")
+	if err != nil {
+		t.Fatalf("relative Options.Dir must be absolutized, got: %v", err)
+	}
+	if !strings.Contains(res.Text, "cwd="+ws) {
+		t.Errorf("Options.Dir cwd not absolute workspace: %q", res.Text)
+	}
+
+	// Missing directory: structured invalid_cwd before any RPC.
+	_, err = c.RunTask(ctx, filepath.Join(base, "nope"), "hello")
+	var ae *Error
+	if !errors.As(err, &ae) || ae.Code != "invalid_cwd" {
+		t.Fatalf("missing cwd err = %v, want structured invalid_cwd", err)
 	}
 }

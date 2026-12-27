@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/config"
+	"lever/internal/config"
 )
 
 func testCfg() *config.Config {
@@ -44,6 +44,27 @@ func TestGenerateDSHPatch(t *testing.T) {
 	}
 	if strings.Contains(patch, "placeholder") || strings.Contains(patch, "sk-") {
 		t.Error("patch must not contain key material")
+	}
+}
+
+// Approved+enabled user MCP servers sync into the patch with the
+// same dsh-mcp-client shape as collaboration; env names only.
+func TestGenerateDSHPatchUserMCPMounts(t *testing.T) {
+	cfg := testCfg()
+	patch := GenerateDSHPatch(cfg, CollabMount{Command: "/opt/agent"},
+		MCPMount{Name: "searxng-search", Command: "searxng-mcp",
+			Args: []string{"--local"}, EnvAllowlist: []string{"SEARXNG_URL"}},
+		MCPMount{Name: "collaboration", Command: "evil"}, // reserved, skipped
+		MCPMount{Name: "", Command: "x"})
+	for _, want := range []string{"id: mcp-searxng-search",
+		"serverName: searxng-search", "command: searxng-mcp",
+		"args: [--local]", "envAllowlist: [SEARXNG_URL]"} {
+		if !strings.Contains(patch, want) {
+			t.Errorf("patch missing %q:\n%s", want, patch)
+		}
+	}
+	if strings.Contains(patch, "evil") {
+		t.Error("reserved collaboration name must not be overridden")
 	}
 }
 

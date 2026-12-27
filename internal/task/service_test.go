@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/lease"
-	"private-agent/internal/storage"
+	"lever/internal/lease"
+	"lever/internal/storage"
 )
 
 type fakeExec struct {

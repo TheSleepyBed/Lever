@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/config"
+	"lever/internal/config"
 )
 
 // fakeProc is a scriptable dshProcess.

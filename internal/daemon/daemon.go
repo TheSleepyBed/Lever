@@ -21,8 +21,8 @@ import (
 	"syscall"
 	"time"
 
-	"private-agent/internal/obs"
-	"private-agent/internal/state"
+	"lever/internal/obs"
+	"lever/internal/state"
 )
 
 // AcquireInstanceLock takes the single-instance lock for dataDir

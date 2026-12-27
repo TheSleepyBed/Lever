@@ -15,15 +15,31 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/backup"
-	"private-agent/internal/browser"
-	"private-agent/internal/mcp"
-	"private-agent/internal/memory"
-	"private-agent/internal/policy"
-	"private-agent/internal/skill"
+	"lever/internal/backup"
+	"lever/internal/browser"
+	"lever/internal/mcp"
+	"lever/internal/memory"
+	"lever/internal/policy"
+	"lever/internal/skill"
 )
 
 // ---------- capabilities ----------
+
+func toStringSlice(v any) []string {
+	switch t := v.(type) {
+	case []string:
+		return t
+	case []any:
+		out := []string{}
+		for _, e := range t {
+			if str, ok := e.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return nil
+}
 
 func approvalLabel(status string) string {
 	switch status {
@@ -40,6 +56,16 @@ func approvalLabel(status string) string {
 
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	d := s.dep()
+	// Reconcile into dsh on read too: the page always shows the
+	// true synced set, even after a restart or manual file edit.
+	sync := s.syncCapabilities()
+	syncedMCP, syncedSkill := map[string]bool{}, map[string]bool{}
+	for _, n := range toStringSlice(sync["mcp"]) {
+		syncedMCP[n] = true
+	}
+	for _, n := range toStringSlice(sync["skills"]) {
+		syncedSkill[n] = true
+	}
 	skills := []any{}
 	mcps := []any{}
 	if d.Skills != nil {
@@ -54,7 +80,8 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 					"source": sk.Manifest.Source, "version": sk.Manifest.Version,
 					"description": sk.Manifest.Description,
 					"hash":        "sha256:" + sk.Hash, "approved_hash": sk.ApprovedHash,
-					"enabled": enabled && sk.Loadable(), "approval": approvalLabel(string(sk.Status)),
+					"enabled": enabled && sk.Loadable(), "manual_enabled": enabled,
+					"dsh_synced": syncedSkill[sk.Manifest.ID], "approval": approvalLabel(string(sk.Status)),
 					"status": string(sk.Status), "risk": sk.RiskLevel(),
 					"perm":         strings.Join(sk.Manifest.Permissions, " · "),
 					"permissions":  sk.Manifest.Permissions,
@@ -74,7 +101,8 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 					"id": srv.Config.Name, "name": srv.Config.Name, "kind": "MCP",
 					"source": srv.Config.Command, "version": "",
 					"hash": "sha256:" + srv.Hash, "approved_hash": srv.ApprovedHash,
-					"enabled":  enabled && srv.Status == mcp.StatusApproved,
+					"enabled": enabled && srv.Status == mcp.StatusApproved, "manual_enabled": enabled,
+					"dsh_synced": syncedMCP[srv.Config.Name], "env_allowlist": srv.Config.EnvAllowlist, "risk": "L3",
 					"approval": approvalLabel(string(srv.Status)),
 					"status":   string(srv.Status),
 					"perm":     "stdio 子进程 · 工具返回不可信",
@@ -85,7 +113,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"skills": skills, "mcp": mcps,
+		"skills": skills, "mcp": mcps, "dsh_sync": sync,
 		"node_capabilities": policy.Capabilities(),
 		"note":              "未批准/哈希变化的 Skill/MCP 不可加载（fail-closed）；批准锁定哈希，更新需复审",
 	})
@@ -122,7 +150,7 @@ func (s *Server) handleRegisterSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	// Pre-change snapshot before extension changes take effect.
 	s.snapshotBeforeChange()
-	writeJSON(w, http.StatusCreated, map[string]any{"skill": sk, "status": string(sk.Status)})
+	writeJSON(w, http.StatusCreated, map[string]any{"skill": sk, "status": string(sk.Status), "dsh_sync": s.syncCapabilities()})
 }
 
 func (s *Server) handleRegisterMCP(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +178,7 @@ func (s *Server) handleRegisterMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.snapshotBeforeChange()
-	writeJSON(w, http.StatusCreated, map[string]any{"mcp": srv, "status": string(srv.Status)})
+	writeJSON(w, http.StatusCreated, map[string]any{"mcp": srv, "status": string(srv.Status), "dsh_sync": s.syncCapabilities()})
 }
 
 // handleInstallCapability is the missing-capability "一键安装" path:
@@ -315,7 +343,7 @@ func (s *Server) handleCapabilityDecision(action string) http.HandlerFunc {
 			writeErr(w, http.StatusBadRequest, "capability_failed", err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "kind": kind})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "kind": kind, "dsh_sync": s.syncCapabilities()})
 	}
 }
 
@@ -808,7 +836,14 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []backup.Manifest{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"backups": list, "snapshots": list})
+	var last any
+	if len(list) > 0 { // newest first
+		last = list[0]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backups": list, "snapshots": list,
+		"count": len(list), "last_snapshot": last,
+	})
 }
 
 func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
@@ -1005,7 +1040,7 @@ func (s *Server) handleTwoFAEnroll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "loopback_only", "2FA 注册只能在本机进行")
 		return
 	}
-	secret, uri, err := d.TwoFA.BeginEnroll("Private Agent", "owner")
+	secret, uri, err := d.TwoFA.BeginEnroll("Lever", "owner")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "enroll_failed", err.Error())
 		return

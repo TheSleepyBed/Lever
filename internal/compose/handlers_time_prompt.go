@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/watchdog"
-	"private-agent/internal/workflow"
+	"lever/internal/watchdog"
+	"lever/internal/workflow"
 )
 
 // Timer / schedule / prompt nodes.

@@ -1,4 +1,4 @@
-# Private Agent collaboration rules
+# Lever collaboration rules
 
 You are the main agent. One local model serves everything, strictly
 serially: while a sub-agent runs, you sleep inside the dispatch call.

@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/config"
+	"lever/internal/config"
 )
 
 // ResolveExplicit resolves a user-supplied dsh path: a file, a

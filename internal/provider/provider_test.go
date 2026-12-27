@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/obs"
+	"lever/internal/obs"
 )
 
 // mockServer is an OpenAI-compatible stand-in: /v1/chat/completions and

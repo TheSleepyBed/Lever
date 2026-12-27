@@ -26,7 +26,10 @@ const (
 	StatusCancelled Status = "cancelled" // workflow cancelled while waiting
 )
 
-// Request is one approval card's data.
+// Request is one approval card's data. Files/Commands/Hash/Scope
+// carry the concrete blast radius so the card never asks for a
+// blind yes: exactly which files, which commands, and (for
+// generated code) which hash is being approved.
 type Request struct {
 	ID         string    `json:"id"`
 	WorkflowID string    `json:"workflow_id"`
@@ -34,6 +37,12 @@ type Request struct {
 	Title      string    `json:"title"`
 	Detail     string    `json:"detail,omitempty"` // what will happen, in human words
 	Risk       string    `json:"risk,omitempty"`   // L0..L4
+	Scope      string    `json:"scope,omitempty"`  // read/write/network boundary, human words
+	Files      []string  `json:"files,omitempty"`  // files that will be read/written
+	Commands   []string  `json:"commands,omitempty"`
+	Hash       string    `json:"hash,omitempty"` // sha256:... of code/config being approved
+	Role       string    `json:"role,omitempty"`
+	Budget     string    `json:"budget,omitempty"`
 	Reversible bool      `json:"reversible"`
 	Status     Status    `json:"status"`
 	CreatedAt  time.Time `json:"created_at"`
@@ -156,6 +165,15 @@ func (e *Engine) Decide(id string, approved bool, by, reason string) (*Request, 
 	if req.Status != StatusPending {
 		return nil, fmt.Errorf("approval: request %q already %s", id, req.Status)
 	}
+	if !req.ExpiresAt.IsZero() && time.Now().After(req.ExpiresAt) {
+		req.Status = StatusExpired
+		req.DecidedAt = time.Now()
+		req.Reason = "approval timed out (fail-closed)"
+		_ = e.store.Put(req)
+		e.wake(id)
+		e.notify(req)
+		return nil, fmt.Errorf("approval: request %q expired at %s", id, req.ExpiresAt.Format(time.RFC3339))
+	}
 	if approved {
 		req.Status = StatusApproved
 	} else {
@@ -277,6 +295,26 @@ func (e *Engine) WaitNode(ctx context.Context, workflowID, nodeID, title, detail
 
 // Pending lists requests awaiting a human (approval center).
 func (e *Engine) Pending() ([]*Request, error) { return e.store.List(StatusPending) }
+
+// History lists decided/expired/cancelled requests, newest first,
+// for the approval center's history section (who decided, why).
+func (e *Engine) History(limit int) ([]*Request, error) {
+	all, err := e.store.List("")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Request, 0, len(all))
+	for _, r := range all {
+		if r.Status != StatusPending {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DecidedAt.After(out[j].DecidedAt) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
 
 // Get returns one request.
 func (e *Engine) Get(id string) (*Request, bool, error) { return e.store.Get(id) }

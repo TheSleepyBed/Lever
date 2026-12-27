@@ -127,3 +127,31 @@ func TestApprovalValidation(t *testing.T) {
 		t.Fatal("wait on unknown request accepted")
 	}
 }
+
+func TestApprovalHistoryAndExpiredDecide(t *testing.T) {
+	e := NewEngine(nil)
+	r1, _ := e.Create(Request{WorkflowID: "w", NodeID: "a", Title: "x",
+		Files: []string{"a.go"}, Commands: []string{"go test"}, Hash: "sha256:1"})
+	if _, err := e.Decide(r1.ID, false, "ui", "范围太大"); err != nil {
+		t.Fatal(err)
+	}
+	r2, _ := e.Create(Request{WorkflowID: "w", NodeID: "b", Title: "y",
+		ExpiresAt: time.Now().Add(-time.Minute)})
+	if _, err := e.Decide(r2.ID, true, "ui", ""); err == nil {
+		t.Fatal("deciding an expired request must fail closed")
+	}
+	hist, err := e.History(10)
+	if err != nil || len(hist) != 2 {
+		t.Fatalf("history=%v err=%v", hist, err)
+	}
+	var rejected *Request
+	for _, h := range hist {
+		if h.Status == StatusRejected {
+			rejected = h
+		}
+	}
+	if rejected == nil || rejected.Reason != "范围太大" ||
+		len(rejected.Files) != 1 || rejected.Hash != "sha256:1" {
+		t.Fatalf("history lost card detail: %+v", rejected)
+	}
+}

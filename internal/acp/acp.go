@@ -20,17 +20,18 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"private-agent/internal/config"
-	"private-agent/internal/obs"
+	"lever/internal/config"
+	"lever/internal/obs"
 )
 
 // Error is a structured ACP failure. Code is machine-readable:
 // dsh_not_found, dsh_exit, rpc_error, timeout, cancelled,
-// not_started, bad_response.
+// not_started, bad_response, invalid_cwd.
 type Error struct {
 	Code    string
 	Message string
@@ -107,6 +108,17 @@ func New(opts Options) *Client {
 	if opts.Profile == "" {
 		opts.Profile = "acp"
 	}
+	// ACP session/new rejects a relative cwd ("Invalid params:
+	// cwd must be an absolute path" — the default workspace_dir
+	// is the relative "workspace"). Absolutize Dir/Home here so
+	// no caller can hand dsh a relative path; NewSession
+	// re-checks per call as the last line of defence.
+	if abs, err := absPath(opts.Dir); err == nil {
+		opts.Dir = abs
+	}
+	if abs, err := absPath(opts.Home); err == nil {
+		opts.Home = abs
+	}
 	return &Client{opts: opts, log: obs.OrNop(opts.Logger),
 		pending: map[int64]chan rpcMessage{}, sessions: map[string]*strings.Builder{},
 		usage: map[string]Usage{}}
@@ -161,7 +173,15 @@ func (c *Client) Start(ctx context.Context) error {
 	argv = wrapArgv(argv[0], argv[1:])
 	cmd := exec.Command(argv[0], argv[1:]...)
 	if c.opts.Dir != "" {
-		cmd.Dir = c.opts.Dir
+		// dsh inherits this as its working directory and ACP
+		// session cwd defaults to it: never hand it a relative
+		// path (session/new rejects those as Invalid params).
+		dir, err := absPath(c.opts.Dir)
+		if err != nil {
+			return errCode("invalid_cwd", "dsh working directory %q: %v", c.opts.Dir, err)
+		}
+		c.opts.Dir = dir
+		cmd.Dir = dir
 	}
 	env := os.Environ()
 	if c.opts.Home != "" {
@@ -246,14 +266,53 @@ func (c *Client) Done() <-chan struct{} {
 	return c.done
 }
 
-// NewSession creates a session and explicitly sets provider+model
-// (ACP does not inherit agent-default-model — spike pitfall).
-func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
-	if cwd == "" {
+// absPath returns the cleaned absolute form of p ("" stays "").
+// Relative paths resolve against this process's working directory,
+// which is where the daemon created workspace_dir/data_dir.
+func absPath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(abs), nil
+}
+
+// sessionCwd resolves the cwd for session/new: explicit argument,
+// else Options.Dir, else the process working directory — always
+// absolute and an existing directory, because dsh validates cwd
+// and rejects relative paths with "Invalid params".
+func (c *Client) sessionCwd(cwd string) (string, error) {
+	if strings.TrimSpace(cwd) == "" {
 		cwd = c.opts.Dir
 	}
-	if cwd == "" {
-		cwd, _ = os.Getwd()
+	if strings.TrimSpace(cwd) == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", errCode("invalid_cwd", "no cwd given and working directory unavailable: %v", err)
+		}
+		cwd = wd
+	}
+	abs, err := absPath(cwd)
+	if err != nil {
+		return "", errCode("invalid_cwd", "cwd %q cannot be made absolute: %v", cwd, err)
+	}
+	if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+		return "", errCode("invalid_cwd", "cwd %q is not an existing directory", abs)
+	}
+	return abs, nil
+}
+
+// NewSession creates a session and explicitly sets provider+model
+// (ACP does not inherit agent-default-model — spike pitfall).
+// cwd may be relative (e.g. the default "workspace"); it is made
+// absolute before session/new, which requires an absolute path.
+func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
+	cwd, err := c.sessionCwd(cwd)
+	if err != nil {
+		return "", err
 	}
 	raw, err := c.Call(ctx, "session/new", map[string]any{
 		"cwd": cwd, "mcpServers": []any{},

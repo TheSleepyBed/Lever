@@ -14,31 +14,31 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/api"
-	"private-agent/internal/approval"
-	"private-agent/internal/auth"
-	"private-agent/internal/backup"
-	"private-agent/internal/browser"
-	"private-agent/internal/config"
-	"private-agent/internal/daemon"
-	"private-agent/internal/fetch"
-	"private-agent/internal/knowledge"
-	"private-agent/internal/mcp"
-	"private-agent/internal/memory"
-	"private-agent/internal/notify"
-	"private-agent/internal/obs"
-	"private-agent/internal/provider"
-	"private-agent/internal/resource"
-	"private-agent/internal/scheduler"
-	"private-agent/internal/search"
-	"private-agent/internal/skill"
-	"private-agent/internal/state"
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
-	"private-agent/internal/tools"
-	"private-agent/internal/watchdog"
-	"private-agent/internal/workflow"
-	"private-agent/templates"
+	"lever/internal/api"
+	"lever/internal/approval"
+	"lever/internal/auth"
+	"lever/internal/backup"
+	"lever/internal/browser"
+	"lever/internal/config"
+	"lever/internal/daemon"
+	"lever/internal/fetch"
+	"lever/internal/knowledge"
+	"lever/internal/mcp"
+	"lever/internal/memory"
+	"lever/internal/notify"
+	"lever/internal/obs"
+	"lever/internal/provider"
+	"lever/internal/resource"
+	"lever/internal/scheduler"
+	"lever/internal/search"
+	"lever/internal/skill"
+	"lever/internal/state"
+	"lever/internal/storage"
+	"lever/internal/task"
+	"lever/internal/tools"
+	"lever/internal/watchdog"
+	"lever/internal/workflow"
+	"lever/templates"
 )
 
 // Version is reported by /api/system.
@@ -84,6 +84,7 @@ type App struct {
 	started time.Time
 
 	mu            sync.Mutex
+	syncSig       string // last capability set synced to dsh
 	closeOnce     sync.Once
 	lastWatchdog  watchdog.Report
 	resourcePause bool
@@ -297,6 +298,12 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 
 	a.cron = openCronStore(dataDir, a)
 	a.buildWatchdog()
+	// ChatSearch only when a search backend exists, so 对话中心 can
+	// honestly disable the 智能搜索 capsule when mode=off.
+	var chatSearch func(ctx context.Context, query string) (string, error)
+	if a.search != nil {
+		chatSearch = a.chatSearch
+	}
 
 	a.apiSrv = api.New(cfg, store, a.sched, llm, log, metrics, bus, dataDir).WithDeps(&api.Deps{
 		Tasks: coreTasks(core), Storage: coreStorage(core), Templates: a.templates,
@@ -311,8 +318,9 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 			}
 			return core.Status()
 		},
-		SearchStatus: a.searchStatus,
-		EnvReport:    a.envReport,
+		SearchStatus: a.searchStatus, ChatSearch: chatSearch,
+		SyncCapabilities: a.syncCapabilitiesToDSH,
+		EnvReport:        a.envReport,
 		EnvFix: func(ctx context.Context, id string) (string, error) {
 			if core == nil {
 				return "", fmt.Errorf("core 未就绪")
@@ -349,6 +357,9 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		},
 		Version: Version, Workspace: workspace,
 	})
+	// Sync approved+enabled capabilities into the dsh profile
+	// before dsh starts, so its first launch already mounts them.
+	a.syncCapabilitiesToDSH()
 	return a, nil
 }
 
@@ -421,6 +432,26 @@ func loadTemplates(dataDir string, log obs.Logger) *workflow.TemplateStore {
 		}
 	}
 	return store
+}
+
+// chatSearch backs 对话中心智能搜索; nil search client = off, the
+// chat handler then tells the user plainly instead of faking results.
+func (a *App) chatSearch(ctx context.Context, query string) (string, error) {
+	if a.search == nil {
+		return "", fmt.Errorf("搜索未启用：config [search] mode=local|vps 后可用")
+	}
+	resp, err := a.search.Search(ctx, query, search.Options{Language: "zh-CN"})
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for i, r := range resp.Results {
+		fmt.Fprintf(&b, "%d. %s\n   %s\n   %s\n", i+1, r.Title, r.URL, r.Snippet)
+	}
+	if b.Len() == 0 {
+		return "（无搜索结果）", nil
+	}
+	return b.String(), nil
 }
 
 func (a *App) searchStatus() map[string]any {

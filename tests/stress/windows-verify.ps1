@@ -15,7 +15,7 @@
 # is installed; probe processes are cleaned up even on failure.
 #
 # Usage:  powershell -NoProfile -ExecutionPolicy Bypass -File .\windows-verify.ps1
-# Optional: -AgentExe .\agent-windows.exe  (also measure the agent)
+# Optional: -AgentExe .\lever-windows.exe  (also measure the agent)
 
 param(
     [string]$AgentExe = "",

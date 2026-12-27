@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/obs"
-	"private-agent/internal/state"
+	"lever/internal/obs"
+	"lever/internal/state"
 )
 
 // fakeStore is an in-memory storeIface that also enforces the state

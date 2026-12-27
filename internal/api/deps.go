@@ -8,20 +8,20 @@ package api
 import (
 	"context"
 
-	"private-agent/internal/approval"
-	"private-agent/internal/auth"
-	"private-agent/internal/backup"
-	"private-agent/internal/browser"
-	"private-agent/internal/knowledge"
-	"private-agent/internal/mcp"
-	"private-agent/internal/memory"
-	"private-agent/internal/notify"
-	"private-agent/internal/resource"
-	"private-agent/internal/skill"
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
-	"private-agent/internal/watchdog"
-	"private-agent/internal/workflow"
+	"lever/internal/approval"
+	"lever/internal/auth"
+	"lever/internal/backup"
+	"lever/internal/browser"
+	"lever/internal/knowledge"
+	"lever/internal/mcp"
+	"lever/internal/memory"
+	"lever/internal/notify"
+	"lever/internal/resource"
+	"lever/internal/skill"
+	"lever/internal/storage"
+	"lever/internal/task"
+	"lever/internal/watchdog"
+	"lever/internal/workflow"
 )
 
 // CapabilityToggles persists enabled flags + skill content alongside
@@ -90,6 +90,13 @@ type Deps struct {
 	DSHDecline       func() error
 	DSHSetPath       func(ctx context.Context, path string) (string, string, error)
 	SearchStatus     func() map[string]any
+	// ChatSearch runs one smart-search query for 对话中心 and returns
+	// a plain-text digest (title/url/snippet). Nil = search off.
+	ChatSearch func(ctx context.Context, query string) (string, error)
+	// SyncCapabilities reconciles approved+enabled Skill/MCP into
+	// dsh (cordis patch MCP mounts + profile skills dir) and
+	// reports {ok,note,mcp:[names],skills:[ids]}. Idempotent.
+	SyncCapabilities func() map[string]any
 	Version          string
 	Workspace        string
 }

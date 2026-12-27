@@ -40,8 +40,8 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/knowledge"
-	"private-agent/internal/workflow"
+	"lever/internal/knowledge"
+	"lever/internal/workflow"
 )
 
 // ---- shared helpers ----
@@ -761,6 +761,31 @@ func difyLookupVar(vars map[string]any, dotted string) (any, bool) {
 // JSON text. Branch-skipped dependencies never reach inputs — the
 // executor prunes their bindings — so this simply merges what ran.
 func (h *handlers) aggregator(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
+	// Deterministic concat mode: config.mode="concat_items" flattens
+	// inputs.items (already-collected structured items, e.g. loop
+	// data.items from dispatch batches) into one JSON array.
+	// No LLM involved — merging JSON must not burn model time.
+	if difyCfgStr(node, inputs, "mode") == "concat_items" {
+		var items []any
+		switch v := inputs["items"].(type) {
+		case []any:
+			for _, it := range v {
+				if nested, ok := it.([]any); ok {
+					items = append(items, nested...)
+				} else {
+					items = append(items, it)
+				}
+			}
+		case string:
+			items = parseItemsJSON(v)
+		}
+		if items == nil {
+			items = []any{}
+		}
+		raw, _ := json.MarshalIndent(items, "", "  ")
+		data := map[string]any{"items": items, "output": string(raw), "text": string(raw), "count": len(items)}
+		return workflow.OKEnvelope(difySummary(fmt.Sprintf("确定性合并完成：%d 条", len(items))), data, nil), nil
+	}
 	merged := map[string]any{}
 	pub := difyPublicInputs(inputs)
 	keys := make([]string, 0, len(pub))

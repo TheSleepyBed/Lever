@@ -16,15 +16,15 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/api"
-	"private-agent/internal/backup"
-	"private-agent/internal/notify"
-	"private-agent/internal/obs"
-	"private-agent/internal/resource"
-	"private-agent/internal/state"
-	"private-agent/internal/task"
-	"private-agent/internal/watchdog"
-	"private-agent/internal/workflow"
+	"lever/internal/api"
+	"lever/internal/backup"
+	"lever/internal/notify"
+	"lever/internal/obs"
+	"lever/internal/resource"
+	"lever/internal/state"
+	"lever/internal/task"
+	"lever/internal/watchdog"
+	"lever/internal/workflow"
 )
 
 // Run starts scheduler, task dispatch, and background loops; blocks

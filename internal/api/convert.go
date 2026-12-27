@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/policy"
-	"private-agent/internal/state"
-	"private-agent/internal/workflow"
+	"lever/internal/policy"
+	"lever/internal/state"
+	"lever/internal/workflow"
 )
 
 var defaultPresets = map[string]string{

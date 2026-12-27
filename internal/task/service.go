@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"private-agent/internal/lease"
-	"private-agent/internal/obs"
-	"private-agent/internal/queue"
-	"private-agent/internal/storage"
+	"lever/internal/lease"
+	"lever/internal/obs"
+	"lever/internal/queue"
+	"lever/internal/storage"
 )
 
 // Executor runs one task under the model lease. Implementations

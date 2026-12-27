@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/lease"
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
+	"lever/internal/lease"
+	"lever/internal/storage"
+	"lever/internal/task"
 )
 
 type echoExec struct {

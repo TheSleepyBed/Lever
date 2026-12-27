@@ -1,0 +1,71 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestChatConversationThinkingLevels(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"好","reasoning_content":"想"}}]}`))
+	}))
+	defer srv.Close()
+	c := NewWithSettings(Settings{BaseURL: srv.URL + "/v1", Model: "m", Temperature: -1}, nil, nil)
+	for _, level := range []string{"low", "medium", "high", "max", "off"} {
+		res, err := c.ChatConversation(context.Background(), "sys",
+			[]ConvMessage{{Role: "user", Content: "hi"}}, ConvOptions{Thinking: level})
+		if err != nil || res.Text != "好" || res.Reasoning != "想" {
+			t.Fatalf("%s: res=%+v err=%v", level, res, err)
+		}
+	}
+	wantBudget := []float64{1024, 4096, 16384, 65536}
+	for i, want := range wantBudget {
+		kwargs := bodies[i]["chat_template_kwargs"].(map[string]any)
+		if kwargs["thinking_budget"] != want || kwargs["enable_thinking"] != true {
+			t.Fatalf("level %d kwargs=%v", i, kwargs)
+		}
+	}
+	if bodies[3]["reasoning_effort"] != "max" {
+		t.Fatalf("max reasoning_effort=%v", bodies[3]["reasoning_effort"])
+	}
+	off := bodies[4]["chat_template_kwargs"].(map[string]any)
+	if off["enable_thinking"] != false {
+		t.Fatalf("off kwargs=%v", off)
+	}
+	if _, err := c.ChatConversation(context.Background(), "",
+		[]ConvMessage{{Role: "user", Content: "hi"}}, ConvOptions{Thinking: "ultra"}); err == nil {
+		t.Fatal("unknown level must error")
+	}
+}
+
+func TestChatConversationRetriesPlainOn400(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, strict := body["chat_template_kwargs"]; strict {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"unknown field"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+	c := NewWithSettings(Settings{BaseURL: srv.URL + "/v1", Model: "m", Temperature: -1}, nil, nil)
+	res, err := c.ChatConversation(context.Background(), "",
+		[]ConvMessage{{Role: "user", Content: "hi", Images: []string{"data:image/png;base64,AA=="}}},
+		ConvOptions{Thinking: "high"})
+	if err != nil || res.Text != "ok" || calls != 2 {
+		t.Fatalf("res=%+v err=%v calls=%d", res, err, calls)
+	}
+}

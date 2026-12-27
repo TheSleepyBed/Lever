@@ -13,7 +13,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"private-agent/internal/obs"
+	"lever/internal/obs"
 )
 
 // Sentinel errors returned by Store.

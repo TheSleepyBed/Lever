@@ -234,7 +234,7 @@ func TestDailyProfileDetectionAndResolve(t *testing.T) {
 	if err != nil || !filepath.IsAbs(abs) {
 		t.Fatalf("resolveProfileDir = %q, %v", abs, err)
 	}
-	if _, err := os.Stat(filepath.Join(abs, ".private-agent-profile")); err != nil {
+	if _, err := os.Stat(filepath.Join(abs, ".lever-profile")); err != nil {
 		t.Errorf("sentinel missing: %v", err)
 	}
 	// A configured daily profile is refused with a clear code.

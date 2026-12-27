@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"private-agent/internal/state"
+	"lever/internal/state"
 )
 
 // Numbered-element snapshot (P2-06): interactive elements get small

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"sync"
 
-	"private-agent/internal/acp"
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
+	"lever/internal/acp"
+	"lever/internal/storage"
+	"lever/internal/task"
 )
 
 // ACPExecutor runs dispatched tasks as disposable dsh ACP
@@ -77,6 +77,8 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 				hint = "安装 @deepseek-ai/dsh@0.3.0-rc.5 或在配置中设置 dsh.path"
 			case "dsh_exit":
 				hint = "查看诊断日志中的 dsh stderr"
+			case "invalid_cwd":
+				hint = "检查 config.toml 的 workspace_dir 是否存在且可写（相对路径会按启动目录解析为绝对路径）"
 			}
 		}
 		return task.Failed("子 Agent 执行失败："+truncate(err.Error(), 400), hint), nil
@@ -166,6 +168,7 @@ func ParseSubAgentEnvelope(text string) task.Envelope {
 	// completed report (non-trivial length); short fragments fail.
 	summary := truncate(trimmed, 500)
 	env := task.OK(summary)
+	env.Data = map[string]any{"raw": truncate(trimmed, 20000)}
 	env.NextHint = "子 Agent 未返回结构化信封，summary 为原文摘录"
 	return env
 }

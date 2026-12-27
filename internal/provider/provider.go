@@ -28,7 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"private-agent/internal/obs"
+	"lever/internal/obs"
 )
 
 // Client talks to one OpenAI-compatible endpoint. It is safe for

@@ -3,7 +3,7 @@ package resource_test
 import (
 	"testing"
 
-	"private-agent/internal/resource"
+	"lever/internal/resource"
 )
 
 const gb = 1 << 30

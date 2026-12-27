@@ -1,6 +1,7 @@
 <script setup>
 import {ref,reactive,computed,onMounted} from 'vue'
 import Canvas from './components/Canvas.vue'
+import Chat from './components/Chat.vue'
 import {api,asList,DEMO,TASK_ST} from './lib.js'
 import {lang,setLang,t} from './i18n.js'
 const params=new URLSearchParams(location.search)
@@ -32,34 +33,34 @@ const S=reactive({demo:false,view:params.get('view')||'canvas',authed:false,setu
  memory:structuredClone(DEMO.memory),skills:structuredClone(DEMO.skills),
  settings:structuredClone(DEMO.settings),metrics:structuredClone(DEMO.metrics),
  system:structuredClone(DEMO.system),logs:[...DEMO.logs],selected:'n4',
- chat:[{who:'agent',text:'我是主 agent。对话在这里，工作流在画布那边，互不混入。你说目标，我拆任务、派子 agent 串行跑，结论回这里。'},
-  {who:'user',text:'帮我把 refreshToken 轮换改好，先探索再改码，改之前让我批一下。'},
-  {who:'agent',text:'已拆成 8 节点工作流（画布可见）：规划→查资料/浏览器核实→代码探索→你审批→改码→测试→报告。'}],
  browserEls:structuredClone(DEMO.browserEls),browserLog:['打开文档页（演示）','快照完成：8 个可交互元素已编号'],
  browserUrl:'',browserErr:'',browserStatus:null,
  browserSettings:{allow_private_hosts_text:'',allow_fake_ip:true,profile_dir:''},
- backups:[],candidates:[],cron:[],templates:[],workflows:[],twofa:null,
+ backups:structuredClone(DEMO.backups||[]),lastBackup:structuredClone((DEMO.backups||[])[0]||null),candidates:[],cron:structuredClone(DEMO.cron||[]),templates:[],workflows:[],twofa:null,
+ approvalHistory:structuredClone(DEMO.approvalHistory||[]),dshSync:null,
  kbDocs:structuredClone(DEMO.knowledge.docs),kbWiki:structuredClone(DEMO.knowledge.wiki),
- kbCandidates:structuredClone(DEMO.knowledge.candidates),env:null,dsh:null,envBusy:false,dshPathInput:'',
+ kbCandidates:structuredClone(DEMO.knowledge.candidates),env:structuredClone(DEMO.env||null),dsh:structuredClone(DEMO.dsh||null),envBusy:false,dshPathInput:'',
  workflowName:DEMO.workflowName})
+const sidePanelOpen=ref(params.get('side')!=='collapsed'&&localStorage.getItem('pa-side-collapsed')!=='1')
+function setSidePanelOpen(v){sidePanelOpen.value=v;localStorage.setItem('pa-side-collapsed',v?'0':'1')}
 const toastMsg=ref('');let toastT
 function toast(m){toastMsg.value=m;clearTimeout(toastT);toastT=setTimeout(()=>toastMsg.value='',3400)}
 const modal=ref(null)
 const lease=computed(()=>S.system.lease||S.tasks.find(t=>t.status==='running')?.id||'空闲')
-const queueN=computed(()=>S.tasks.filter(t=>['queued','planning'].includes(t.status)).length)
+const queueN=computed(()=>S.tasks.filter(t=>['queued','planning','waiting_approval'].includes(t.status)).length)
+const dshAutoStartOn=computed(()=>S.dsh?.auto_start!==false)
 const curNode=computed(()=>S.tasks.find(t=>t.status==='running')?.title||'无')
 async function loadLive(){
  S.missing=[];S.logs=[];S.browserEls=[];S.browserLog=[];S.backups=[];S.candidates=[]
- S.cron=[];S.templates=[];S.workflows=[];S.metrics={};S.system={};S.models=[]
+ S.cron=[];S.templates=[];S.workflows=[];S.metrics={};S.system={};S.models=[];S.approvalHistory=[];S.lastBackup=null;S.dshSync=null
  S.kbDocs=[];S.kbWiki=[];S.kbCandidates=[]
- S.chat=[{who:'agent',text:'我是主 agent。说目标，我建任务串行派发子 agent，结论回这里；工作流在画布。'}]
  const jobs=[
   ['/api/tasks',d=>{const l=asList(d,'tasks');if(l)S.tasks=l}],
-  ['/api/approvals',d=>{const l=asList(d,'approvals');if(l)S.approvals=l}],
+  ['/api/approvals',d=>{const l=asList(d,'approvals');if(l)S.approvals=l;if(Array.isArray(d?.history))S.approvalHistory=d.history}],
   ['/api/settings/model',d=>{if(d&&(d.model||d.base_url)){S.settings={...S.settings,...(d.model||d)}
     S.models=[{name:S.settings.model_name||'未配置',where:S.settings.base_url||'',
      available:!!S.settings.model_name,refs:S.nodes.filter(n=>n.type==='llm').length}]}}],
-  ['/api/capabilities',d=>{S.skills=[...(asList(d,'skills')||[]),...(asList(d,'mcp')||[])]}],
+  ['/api/capabilities',d=>{S.skills=[...(asList(d,'skills')||[]),...(asList(d,'mcp')||[])];if(d?.dsh_sync)S.dshSync=d.dsh_sync}],
   ['/api/settings/browser',d=>{if(d?.browser)S.browserSettings={...S.browserSettings,...d.browser}}],
   ['/api/browser/status',d=>{if(d)S.browserStatus=d}],
   ['/api/memory',d=>{const l=asList(d,'memory')||asList(d,'items');if(l)S.memory=l
@@ -68,7 +69,7 @@ async function loadLive(){
   ['/api/env',d=>{if(d){S.env=d;S.dsh=d.dsh;
    if(d.needs_dsh_prompt&&!sessionStorage.getItem('pa-dsh-prompted'))modal.value={kind:'dsh-wizard'}}}],
   ['/api/metrics',d=>{if(d)S.metrics={...S.metrics,...d}}],
-  ['/api/backup',d=>{const l=asList(d,'backups')||asList(d,'snapshots');if(l)S.backups=l}],
+  ['/api/backup',d=>{const l=asList(d,'backups')||asList(d,'snapshots');if(l)S.backups=l;S.lastBackup=d?.last_snapshot||(l&&l[0])||null}],
   ['/api/cron',d=>{const l=asList(d,'jobs')||asList(d,'cron');if(l)S.cron=l}],
   ['/api/templates',d=>{const l=asList(d,'templates');if(l)S.templates=l}],
   ['/api/knowledge',d=>applyKnowledge(d)],
@@ -135,42 +136,35 @@ async function runTemplate(t){
   {method:'POST',body:JSON.stringify({params})})
  toast(r.ok?'模板已运行：'+(r.data?.id||''):(r.data?.error?.message||'运行失败'))
  modal.value=null;loadLive()}
-/* chat */
-const chatInput=ref('')
-async function pollTask(id){for(let i=0;i<120;i++){await new Promise(r=>setTimeout(r,3000))
- let r;try{r=await api('/api/tasks/'+encodeURIComponent(id))}catch(e){return}
- if(!r.ok)return;const st=r.data?.task?.status
- if(st==='waiting_approval'){S.chat.push({who:'agent',text:'任务等你审批，去审批中心看一眼。'});return}
- if(['completed','failed','cancelled','unknown'].includes(st)){
-  S.chat.push({who:'agent',text:r.data?.result?.summary||r.data?.task?.action||st});loadLive();return}}}
-async function sendChat(){const text=chatInput.value.trim();if(!text)return
- chatInput.value='';S.chat.push({who:'user',text})
- if(S.demo){setTimeout(()=>S.chat.push({who:'agent',text:'演示：已建任务串行派发，结论会回这里。'}),600);return}
- const r=await api('/api/tasks',{method:'POST',body:JSON.stringify(
-  {title:text.slice(0,60),objective:text,source:'chat'})})
- if(r.ok&&r.data?.id){S.chat.push({who:'agent',text:'已建任务 '+r.data.id+'，串行排队中…'});pollTask(r.data.id)}
- else S.chat.push({who:'agent',text:r.data?.error?.message||'建任务失败'})}
-async function chatTemplate(goal){
- if(S.demo)return toast('演示：一句话生成工作流 = 选模板+填槽+预览确认')
- const r=await api('/api/workflows/text2workflow',{method:'POST',body:JSON.stringify({text:goal})})
- if(!r.ok)return toast(r.data?.error?.message||'生成失败')
- const d=r.data
- if(d.missing?.length)return toast('还缺参数：'+d.missing.join('、'))
- if(!confirm('模板 '+(d.template_id||'')+'（置信 '+(d.confidence??'')+'）\n'+(d.preview||'')+'\n\n确认运行？'))return
- const rr=await api('/api/workflows/text2workflow',{method:'POST',
-  body:JSON.stringify({text:goal,confirm:true})})
- toast(rr.ok?'已运行：'+(rr.data?.id||''):(rr.data?.error?.message||'运行失败'));loadLive()}
+/* chat: components/Chat.vue（讨论/任务双模式、附件、思考档位） */
 /* tasks / approvals */
 async function cancelTask(t){t.status='cancelled'
  if(!S.demo)await api(`/api/tasks/${encodeURIComponent(t.id)}/cancel`,{method:'POST',body:'{}'})}
 async function retryTask(t){if(S.demo)return toast('演示重试')
  const r=await api(`/api/tasks/${encodeURIComponent(t.id)}/retry`,{method:'POST',body:'{}'})
  toast(r.ok?'已缩小范围重试：'+(r.data?.id||''):'重试失败');loadLive()}
+const rejectReasons=reactive({})
 async function decide(a,ok){
- if(S.demo){S.approvals=S.approvals.filter(x=>x.id!==a.id);return toast(ok?'已批准（演示）':'已拒绝（演示）')}
- let r=await api(`/api/approvals/${encodeURIComponent(a.id)}/${ok?'approve':'reject'}`,{method:'POST',body:'{}'})
- if(!r.ok)r=await api('/api/approve',{method:'POST',body:JSON.stringify({approval_id:a.id,ok})})
- toast(r.ok?(ok?'已批准':'已拒绝'):(r.data?.error?.message||'操作失败'));loadLive()}
+ const reason=(rejectReasons[a.id]||'').trim()
+ if(!ok&&!reason)return toast('拒绝必须填写原因（记入历史并反馈给 agent）')
+ if(S.demo){S.approvals=S.approvals.filter(x=>x.id!==a.id)
+  S.approvalHistory.unshift({...a,status:ok?'approved':'rejected',reason,decided_by:'你（演示）',decided_at:new Date().toISOString()})
+  return toast(ok?'已批准（演示）':'已拒绝（演示）')}
+ let r=await api(`/api/approvals/${encodeURIComponent(a.id)}/${ok?'approve':'reject'}`,
+  {method:'POST',body:JSON.stringify({reason})})
+ if(!r.ok&&r.data?.error?.code!=='reason_required')
+  r=await api('/api/approve',{method:'POST',body:JSON.stringify({approval_id:a.id,ok,reason})})
+ toast(r.ok?(ok?'已批准':'已拒绝，原因已记录'):(r.data?.error?.message||'操作失败'))
+ if(r.ok)delete rejectReasons[a.id]
+ loadLive()}
+const fmtTime=v=>{if(!v)return '—';const d=new Date(v);return isNaN(d)?String(v):d.toLocaleString()}
+const fmtSize=n=>{if(n==null)return '—';if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KiB';return (n/1048576).toFixed(1)+' MiB'}
+const riskChip=r=>({'L0':'ok','L1':'ok','L2':'warn','L3':'err','L4':'err'})[r]||'warn'
+const expiryText=a=>{if(!a.expires_at)return '不过期（手动决定）'
+ const ms=new Date(a.expires_at)-Date.now()
+ if(ms<=0)return '已过期 '+fmtTime(a.expires_at)+'（fail-closed，不可批准）'
+ const h=Math.floor(ms/3600000),m=Math.floor(ms%3600000/60000)
+ return fmtTime(a.expires_at)+'（剩 '+(h?h+' 小时 ':'')+m+' 分钟）'}
 /* memory */
 const memQ=ref(''),memForm=reactive({key:'',value:''})
 async function addMemory(){if(!memForm.key.trim())return
@@ -270,28 +264,96 @@ async function kbCandDecide(c,ok){
  if(r.ok)refreshKnowledge()}
 /* settings */
 const setForm=reactive({api_key:'',clear_api_key:false})
+const setBusy=ref(false),setResult=ref('')
 const setPayload=()=>({base_url:S.settings.base_url,model_name:S.settings.model_name,
  api_key:setForm.api_key,clear_api_key:setForm.clear_api_key,
  temperature:+S.settings.temperature,max_input_tokens:+S.settings.max_input_tokens,
  max_output_tokens:+S.settings.max_output_tokens,request_timeout_ms:+S.settings.request_timeout_ms})
-async function saveSettings(){if(S.demo)return toast('演示：保存后立即生效，不用重启')
- const r=await api('/api/settings/model',{method:'PUT',body:JSON.stringify(setPayload())})
- toast(r.ok?'已保存，立即生效':(r.data?.error?.message||'保存失败'))
- if(r.ok){setForm.api_key='';loadLive()}}
-async function testSettings(){if(S.demo)return toast('演示：测试连接只查 /models，不生成')
- const r=await api('/api/settings/model/test',{method:'POST',body:JSON.stringify(setPayload())})
- const t=r.data?.test
- toast(t?(t.ok?`连接正常 · ${t.latency_ms}ms · 模型${t.model_available?'可用':'不在列表'}`:(t.error||t.hint||'连接失败'))
-  :(r.data?.error?.message||'测试失败'))}
+function applyModelDTO(d){const m=d?.model||d;if(m&&(m.base_url!==undefined||m.model_name!==undefined))
+ S.settings={...S.settings,...m}}
+async function saveSettings(){
+ if(S.demo){if(setForm.clear_api_key)S.settings.api_key_set=false
+  else if(setForm.api_key)S.settings.api_key_set=true
+  setForm.api_key='';setForm.clear_api_key=false
+  setResult='已保存（演示），立即生效';return toast(setResult)}
+ setBusy.value=true
+ try{const r=await api('/api/settings/model',{method:'PUT',body:JSON.stringify(setPayload())})
+  if(r.ok){applyModelDTO(r.data);setForm.api_key='';setForm.clear_api_key=false
+   setResult='已保存，立即生效（api_key '+(S.settings.api_key_set?'已设置':'未设置')+'）'}
+  else setResult=r.data?.error?.message||'保存失败'
+  toast(setResult)}finally{setBusy.value=false}}
+async function testSettings(){
+ if(S.demo){setResult='演示：测试连接只查 /models，不生成';return toast(setResult)}
+ setBusy.value=true;setResult='测试中（只查 /models，不生成）…'
+ try{const r=await api('/api/settings/model/test',{method:'POST',body:JSON.stringify(setPayload())})
+  applyModelDTO(r.data)
+  if(r.ok){setForm.api_key='';setForm.clear_api_key=false}
+  const t=r.data?.test
+  setResult=t?(t.ok?`连接正常 · ${t.latency_ms}ms · 模型${t.model_available?'可用':'不在列表'}`
+   :(t.error||t.hint||'连接失败')):(r.data?.error?.message||'测试失败')
+  toast(setResult)}finally{setBusy.value=false}}
 /* skills */
-async function toggleSkill(s){if(s.enabled&&s.approval!=='已批准'){s.enabled=false;return toast('未批准不能启用，先批准锁定哈希')}
- if(S.demo)return
+const capState=s=>s.approval!=='已批准'?(s.approval==='已拒绝'?'已拒绝，不可用':'待审批，不可启用')
+ :(s.manual_enabled??s.enabled)?(s.dsh_synced?'已启用 · dsh 已同步':'已启用 · 同步到 dsh 中'):'已批准 · 未启用（手动开关关闭）'
+async function toggleSkill(s){const on=s.manual_enabled??s.enabled
+ if(on&&s.approval!=='已批准'){s.manual_enabled=false;s.enabled=false
+  return toast('未批准不能启用：先批准锁定哈希，再手动打开开关')}
+ if(S.demo){s.enabled=on;s.dsh_synced=on&&s.approval==='已批准'
+  return toast(on?'已启用并同步到 dsh（演示）':'已关闭并从 dsh 移除（演示）')}
  const r=await api(`/api/capabilities/${encodeURIComponent(s.id)}/toggle`,
-  {method:'POST',body:JSON.stringify({enabled:s.enabled})})
- if(!r.ok){s.enabled=!s.enabled;toast('切换失败')}}
-async function skillDecide(s,ok){if(S.demo){s.approval=ok?'已批准':'已拒绝';return}
- const r=await api(`/api/capabilities/${encodeURIComponent(s.id)}/${ok?'approve':'reject'}`,{method:'POST',body:'{}'})
- toast(r.ok?'已处理':'失败');loadLive()}
+  {method:'POST',body:JSON.stringify({enabled:on,kind:String(s.kind).toLowerCase()})})
+ if(!r.ok){s.manual_enabled=!on;toast(r.data?.error?.message||'切换失败')}
+ else toast(on?'已启用，正在同步到 dsh':'已关闭，已从 dsh 移除')
+ loadLive()}
+async function skillDecide(s,ok){
+ if(S.demo){s.approval=ok?'已批准':'已拒绝';if(!ok){s.manual_enabled=false;s.enabled=false;s.dsh_synced=false}
+  return toast(ok?'已批准锁定哈希，手动打开开关才启用（演示）':'已拒绝（演示）')}
+ const r=await api(`/api/capabilities/${encodeURIComponent(s.id)}/${ok?'approve':'reject'}`,
+  {method:'POST',body:JSON.stringify({kind:String(s.kind).toLowerCase()})})
+ toast(r.ok?(ok?'已批准锁定哈希，手动打开开关才启用并同步 dsh':'已拒绝'):(r.data?.error?.message||'失败'));loadLive()}
+async function capDelete(s){if(!confirm('删除 '+s.name+'？会同时从 dsh 移除。'))return
+ if(S.demo){S.skills=S.skills.filter(x=>x.id!==s.id);return toast('已删除（演示）')}
+ const r=await api('/api/capabilities/'+encodeURIComponent(s.id),{method:'DELETE',
+  body:JSON.stringify({kind:String(s.kind).toLowerCase()})})
+ toast(r.ok?'已删除并从 dsh 移除':(r.data?.error?.message||'删除失败'));loadLive()}
+/* capability import: file/paste -> preview -> confirm */
+const capImport=reactive({open:false,kind:'skill',name:'',content:'',fileName:'',preview:null,err:'',busy:false})
+const capPlaceholder=computed(()=>capImport.kind==='mcp'
+ ?JSON.stringify({mcpServers:{'my-mcp':{command:'npx',args:['-y','pkg']}}})
+ :'---\nname: my-skill\ndescription: 做什么\npermissions: read_only\n---\n正文…')
+function capImportOpen(kind){Object.assign(capImport,{open:true,kind:kind||'skill',name:'',content:'',fileName:'',preview:null,err:''})}
+async function capFile(ev){const f=ev.target.files[0];if(!f)return
+ capImport.fileName=f.name;capImport.content=await f.text();capImport.preview=null
+ if(!capImport.name)capImport.name=f.name.replace(/\.(md|json|txt)$/i,'').replace(/^SKILL$/i,'')
+ if(/mcp/i.test(f.name)||capImport.content.includes('mcpServers'))capImport.kind='mcp'
+ toast('已读取 '+f.name+'，点预览解析')}
+async function capPreview(){
+ if(!capImport.content.trim())return capImport.err='先选择文件或粘贴内容'
+ capImport.err='';capImport.busy=true
+ try{
+  if(S.demo){capImport.preview={kind:capImport.kind,id:capImport.name||'demo-skill',
+   name:capImport.name||'demo-skill',version:'1.0.0',hash:'sha256:演示哈希（真机由后端计算）',
+   risk:'L1',perm:'read_only',warnings:['演示预览：真机由后端解析 frontmatter/JSON 并算哈希'],
+   content_preview:capImport.content.slice(0,600)};return}
+  const r=await api('/api/capabilities/preview',{method:'POST',body:JSON.stringify(
+   {kind:capImport.kind,name:capImport.name,content:capImport.content,source:capImport.fileName||'手动导入'})})
+  if(r.ok)capImport.preview=r.data.preview
+  else capImport.err=r.data?.error?.message||'预览失败'
+ }finally{capImport.busy=false}}
+async function capDoImport(){
+ if(!capImport.preview)return toast('先预览，确认无误再导入')
+ capImport.busy=true
+ try{
+  if(S.demo){const pv=capImport.preview
+   S.skills.unshift({id:pv.id,name:pv.name,kind:pv.kind==='mcp'?'MCP':'Skill',source:'导入（演示）',
+    version:pv.version||'',hash:pv.hash,enabled:false,manual_enabled:false,dsh_synced:false,
+    approval:'待审批',perm:pv.perm||'',risk:pv.risk,description:pv.description||''})
+   capImport.open=false;return toast('已导入为待审批（演示）')}
+  const r=await api('/api/capabilities/import',{method:'POST',body:JSON.stringify(
+   {kind:capImport.kind,name:capImport.name,content:capImport.content,source:capImport.fileName||'手动导入'})})
+  if(r.ok){capImport.open=false;toast('已导入为待审批：批准锁定哈希后，手动打开开关才同步到 dsh');loadLive()}
+  else capImport.err=r.data?.error?.message||'导入失败'
+ }finally{capImport.busy=false}}
 /* browser */
 const shot=ref('')
 /* Mirror of backend NormalizeNavigationURL: bare domains get
@@ -348,7 +410,9 @@ function shotMove(ev){const img=ev.currentTarget,r=img.getBoundingClientRect()
  const y=Math.round((ev.clientY-r.top)/r.height*img.naturalHeight)
  shotCoord.value='坐标 x='+x+' y='+y+'（图片 '+img.naturalWidth+'×'+img.naturalHeight+'）'}
 /* system */
-async function backupNow(kind){if(S.demo)return toast('演示备份')
+async function backupNow(kind){if(S.demo){const b={id:'demo-'+Date.now(),kind:kind==='extensions-snapshot'?'pre-change':kind,
+  created_at:new Date().toISOString(),files:[{path:'state.db'}],total_size:1048576}
+ S.backups.unshift(b);S.lastBackup=b;return toast('快照已建（演示）：'+b.id)}
  const r=await api('/api/backup',{method:'POST',body:JSON.stringify({kind})})
  toast(r.ok?'快照已建：'+(r.data?.backup?.id||''):'备份失败');loadLive()}
 async function restore(b){if(!confirm('恢复到此快照？恢复前会自动快照当前状态，恢复后需重启。'))return
@@ -376,7 +440,21 @@ async function revokeRemote(){if(S.demo)return toast('演示撤销')
 const DSH_ST={running:'运行中',starting:'启动中',restarting:'重启中',not_found:'未找到',
  failed:'失败',disabled:'已关闭自动拉起',stopped:'已停止',direct:'降级直连模式'}
 const ENV_ST={ok:'正常',warn:'警告',missing:'缺失',error:'异常'}
-async function loadEnv(){if(S.demo)return
+function envAction(it){const a=it.action||(it.fixable?'fix':'')
+ if(a==='fix')return envFix(it)
+ if(a==='download')return dshDownload()
+ if(a==='settings'){S.view='settings';return toast('在设置页填模型 API，保存立即生效')}
+ if(a==='link'&&it.action_target){window.open(it.action_target,'_blank','noopener');return}
+ if(it.id==='model'){S.view='settings';return}
+ toast(it.hint||'该项需手动处理')}
+async function dshSyncConfig(){const r=await api('/api/dsh/config-import');if(!r.ok){toast(r.data?.message||'读取 dsh 配置失败');return}
+ const d=r.data.dsh;if(!d?.found){toast('未找到 dsh profile 配置');return}
+ const conf=r.data.conflicts||[]
+ const msg=`dsh 配置：${d.base_url||''} / ${d.model||''}\n来源：${d.source_path||''}`+(conf.length?`\n与 Lever 冲突：${conf.join(', ')}。确定=以 dsh 为准同步，取消=保留 Lever。`:'\n与 Lever 一致或无冲突，确定同步？')
+ if(!confirm(msg)){await api('/api/dsh/config-import',{method:'POST',body:JSON.stringify({source:'lever'})});toast('保留 Lever 配置');return}
+ const r2=await api('/api/dsh/config-import',{method:'POST',body:JSON.stringify({source:'dsh'})})
+ toast(r2.ok?'已同步 dsh 配置到 Lever':'同步失败：'+(r2.data?.message||''));loadEnv()}
+async function loadEnv(){if(S.demo)return toast('演示环境数据（与演示 dsh/模型状态一致）')
  const r=await api('/api/env');if(r.ok){S.env=r.data;S.dsh=r.data.dsh;if(document.activeElement?.id!=='dsh-path-input')S.dshPathInput=r.data.dsh?.manual_path||''}}
 async function envFix(it){if(S.demo)return toast('演示模式不真修')
  S.envBusy=true
@@ -418,7 +496,8 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
 <template>
 <div v-if="!S.authed" class="authwrap">
  <div class="card authcard">
-  <div class="logo" style="text-align:left">Private<small>AGENT</small></div>
+  <div class="logo" style="text-align:left">Lever<small>SMALL AGENTS</small></div>
+  <p class="muted small" style="margin:2px 0 0">Small agents. Big tasks. One coordinated system.</p>
   <h2 style="margin:6px 0 4px">{{S.setup?'首次初始化':'登录'}}</h2>
   <p class="muted small">{{S.setup?'输入数据目录 setup-code.txt 里的一次性码，设置你的密码。':'本地控制台，密码只在本机校验。'}}</p>
   <div v-if="S.setup" class="field"><label>{{t('一次性码')}}</label><input class="inp" v-model="authForm.code"></div>
@@ -430,12 +509,14 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
 </div>
 <div v-else class="shell">
  <nav class="rail">
-  <div class="logo">Private<small>AGENT</small></div>
-  <button v-for="[id,label,icon] in NAV" :key="id" class="navbtn" :class="{on:S.view===id}" @click="S.view=id">
+  <div class="logo">Lever<small>SMALL AGENTS</small></div>
+  <template v-for="[id,label,icon] in NAV" :key="id">
+  <button class="navbtn" :class="{on:S.view===id}" @click="S.view=id">
    <svg viewBox="0 0 24 24"><path :d="icon"/></svg>{{t(label)}}
    <span v-if="id==='approvals'&&S.approvals.length" class="badge-n num">{{S.approvals.length}}</span>
    <span v-if="id==='knowledge'&&S.kbCandidates.length" class="badge-n num">{{S.kbCandidates.length}}</span>
   </button>
+  </template>
  </nav>
  <div class="main">
   <header class="topbar"><h1>{{t(NAV.find(n=>n[0]===S.view)?.[1]||'')}}</h1>
@@ -444,27 +525,15 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
    <button class="btn sm" @click="logout">{{t('退出登录')}}</button></header>
 
   <Canvas v-if="S.view==='canvas'" :nodes="S.nodes" :edges="S.edges" :selected="S.selected"
-   :missing="S.missing" :models="S.models" :demo="S.demo"
+   :missing="S.missing" :models="S.models" :demo="S.demo" :side-open="sidePanelOpen" @update:side-open="setSidePanelOpen"
    @update:nodes="v=>S.nodes=v" @update:edges="v=>S.edges=v" @select="id=>S.selected=id"
    @run="runWorkflow" @toast="toast" @install="installMissing" @make="makeMissing"
    @templates="showTemplates" @example="loadExample"/>
 
   <div v-else class="content">
    <!-- chat -->
-   <div v-if="S.view==='chat'" class="chatwrap">
-    <div class="msgs">
-     <div v-for="(m,i) in S.chat" :key="i" class="msg" :class="m.who">
-      <div class="who">{{m.who==='agent'?'主 agent':'你'}}</div><div class="bubble">{{m.text}}</div></div>
-    </div>
-    <div class="composer card">
-     <textarea class="inp" v-model="chatInput" placeholder="说目标即可，例如：调研 X 并写报告 / 探索→改码→验证…（Enter 发送）"
-      @keyup.enter.exact.prevent="sendChat"></textarea>
-     <div class="row" style="margin-top:10px">
-      <button v-for="g in ['调研并汇总','探索→改码→验证','浏览器采集→整理','审查→修复→复验']" :key="g"
-       class="btn sm" @click="chatTemplate(g)">模板：{{g}}</button>
-      <div style="flex:1"></div><button class="btn primary" @click="sendChat">{{t('发送')}}</button></div>
-     <p class="muted small">{{t('一句话生成工作流 = 选模板 + 填槽 + 人话预览，你确认后才运行。')}}</p>
-    </div>
+   <div v-if="S.view==='chat'" class="chatpage">
+    <Chat :demo="S.demo" :model-name="S.settings.model_name" @toast="toast" @refresh="loadLive"/>
    </div>
    <!-- tasks -->
    <div v-else-if="S.view==='tasks'" class="grid">
@@ -479,14 +548,44 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
     <p v-if="!S.tasks.length" class="muted">{{t('暂无任务，去对话中心说个目标。')}}</p>
    </div>
    <!-- approvals -->
-   <div v-else-if="S.view==='approvals'" class="grid c2">
-    <div v-for="a in S.approvals" :key="a.id" class="card">
-     <h3>{{a.title}}</h3><div class="muted small num">{{a.id}} · {{a.task}} · {{a.role}}</div>
-     <p class="small"><b>{{t('范围')}}</b> {{a.scope}}<br><b>{{t('预算')}}</b> {{a.budget}}</p><p class="small">{{a.detail}}</p>
-     <div class="row"><button class="btn primary" @click="decide(a,true)">{{t('批准一次')}}</button>
-      <button class="btn" @click="decide(a,false)">{{t('拒绝')}}</button></div>
+   <div v-else-if="S.view==='approvals'">
+    <div class="grid c2">
+     <div v-for="a in S.approvals" :key="a.id" class="card">
+      <div class="row"><h3 style="flex:1">{{a.title}}</h3>
+       <span class="chip" :class="riskChip(a.risk)">风险 {{a.risk||'L2'}}</span>
+       <span class="chip">{{a.reversible===false?'不可逆':'可逆'}}</span></div>
+      <div class="muted small num">{{a.id}}<span v-if="a.task_id||a.task"> · 任务 {{a.task_id||a.task}}</span><span v-if="a.role"> · {{a.role}}</span><span v-if="a.workflow_id"> · {{a.workflow_id}}/{{a.node_id}}</span></div>
+      <p class="small">{{a.detail}}</p>
+      <p class="small"><b>{{t('范围')}}</b> {{a.scope||'未声明'}}<br><b>{{t('预算')}}</b> {{a.budget||'挂起不占模型租约、不堵队列'}}</p>
+      <div class="small"><b>文件清单</b>
+       <ul v-if="a.files?.length" class="num" style="margin:4px 0;padding-left:18px">
+        <li v-for="f in a.files" :key="f">{{f}}</li></ul>
+       <span v-else class="muted"> 未声明具体文件（按范围执行）</span></div>
+      <div class="small"><b>命令</b>
+       <ul v-if="a.commands?.length" class="num" style="margin:4px 0;padding-left:18px">
+        <li v-for="c in a.commands" :key="c">{{c}}</li></ul>
+       <span v-else class="muted"> 无直接命令</span></div>
+      <p v-if="a.hash" class="small num" style="word-break:break-all"><b>哈希</b> {{a.hash}}</p>
+      <details v-if="a.code||a.diff||a.risk==='L3'" class="codebox"><summary>{{t('查看代码 / diff（批准前必看）')}}</summary>
+       <pre>{{a.diff||a.code||'（后端未附代码文本：请按文件清单与哈希核对，改一字需重新审批）'}}</pre></details>
+      <p class="muted small">发起 {{fmtTime(a.created_at||a.since)}} · 过期 {{expiryText(a)}}</p>
+      <div class="field"><label>拒绝原因（拒绝时必填，记入历史）</label>
+       <input class="inp" v-model="rejectReasons[a.id]" placeholder="例如：范围太大，先缩小到单个文件"></div>
+      <div class="row"><button class="btn" :class="a.risk==='L3'?'danger':'primary'" :disabled="a.expired" @click="decide(a,true)">{{a.risk==='L3'?t('批准一次（高风险）'):t('批准一次')}}</button>
+       <button class="btn" @click="decide(a,false)">{{t('拒绝')}}</button></div>
+     </div>
     </div>
     <p v-if="!S.approvals.length" class="muted">{{t('没有待审批。审批挂起不占模型租约、不堵队列。')}}</p>
+    <div class="card" style="margin-top:14px"><h3>审批历史（{{S.approvalHistory.length}}）</h3>
+     <div v-for="h in S.approvalHistory" :key="h.id+h.decided_at" class="row"
+      style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <span class="chip" :class="h.status==='approved'?'ok':h.status==='rejected'?'err':'warn'">
+       {{({approved:'已批准',rejected:'已拒绝',expired:'已过期',cancelled:'已取消'})[h.status]||h.status}}</span>
+      <div style="flex:1;min-width:200px"><b>{{h.title}}</b>
+       <div class="muted small">{{fmtTime(h.decided_at)}} · {{h.decided_by||'—'}}<span v-if="h.reason"> · 原因：{{h.reason}}</span></div>
+       <div v-if="h.hash" class="muted small num" style="word-break:break-all">{{h.hash}}</div></div>
+      <span class="chip" :class="riskChip(h.risk)">{{h.risk||'L2'}}</span></div>
+     <p v-if="!S.approvalHistory.length" class="muted small">暂无历史决定。</p></div>
    </div>
    <!-- memory -->
    <div v-else-if="S.view==='memory'">
@@ -594,8 +693,24 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
      <div class="logbox">{{S.logs.join('\n')||'暂无事件'}}</div></div>
    </div>
    <!-- settings -->
-   <div v-else-if="S.view==='settings'" class="card" style="max-width:640px">
-    <h3>{{t('界面')}}</h3>
+   <div v-else-if="S.view==='settings'" class="card" style="max-width:640px;padding-bottom:76px">
+    <div class="row"><h3 style="flex:1">{{t('模型 API')}}</h3><span class="chip" :class="S.settings.base_url&&S.settings.model_name?'ok':'warn'">{{S.settings.base_url&&S.settings.model_name?(S.settings.api_key_set?'已配置 · api_key 已设置':'已配置 · 无 api_key（本地端点可空）'):'未配置完整：填 base_url 与模型名'}}</span></div><p class="muted small">{{t('保存后立即生效，不用重启。api_key 只写不读，留空=保持原 key。')}}</p>
+    <div class="field"><label>base_url</label><input class="inp num" v-model="S.settings.base_url"></div>
+    <div class="field"><label>model_name</label><input class="inp num" v-model="S.settings.model_name"></div>
+    <div class="field"><label>api_key（{{S.settings.api_key_set?'已设置':'未设置'}}）</label>
+     <input class="inp" type="password" v-model="setForm.api_key" :placeholder="S.settings.api_key_set?'留空保持不变':'未设置，可留空（本地端点）'"></div>
+    <label v-if="S.settings.api_key_set" class="row small" style="margin-bottom:14px"><input type="checkbox" v-model="setForm.clear_api_key">{{t('清除已存 api_key')}}</label>
+    <div class="field"><label>temperature（-1 = 服务端默认）· <span class="num">{{S.settings.temperature}}</span></label>
+     <input type="range" min="-1" max="2" step="0.05" v-model.number="S.settings.temperature" style="width:100%"></div>
+    <div class="row">
+     <div class="field" style="flex:1"><label>max_input_tokens</label><input class="inp num" type="number" v-model.number="S.settings.max_input_tokens"></div>
+     <div class="field" style="flex:1"><label>{{t('max_output_tokens（0 = 不限）')}}</label><input class="inp num" type="number" v-model.number="S.settings.max_output_tokens"></div>
+     <div class="field" style="flex:1"><label>{{t('超时 ms')}}</label><input class="inp num" type="number" v-model.number="S.settings.request_timeout_ms"></div>
+    </div>
+    <div class="savebar"><button class="btn primary" :disabled="setBusy" @click="saveSettings">{{t('保存（立即生效）')}}</button>
+     <button class="btn" :disabled="setBusy" @click="testSettings">{{t('测试连接')}}</button>
+     <span v-if="setResult" class="small">{{setResult}}</span></div>
+    <h3 style="margin-top:22px">{{t('界面')}}</h3>
     <div class="field"><label>{{t('语言')}} / Language</label>
      <select class="inp" :value="lang" @change="setLang($event.target.value)" style="max-width:220px">
       <option value="zh">中文</option><option value="en">English</option></select></div>
@@ -609,26 +724,11 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
     <div class="field"><label>{{t('字号')}} · <span class="num">{{fontSize}}px</span></label>
      <input type="range" min="12" max="18" step="1" :value="fontSize"
       @input="setFontSize(+$event.target.value)" style="width:220px"></div>
-    <h3 style="margin-top:22px">{{t('模型 API')}}</h3><p class="muted small">{{t('保存后立即生效，不用重启。api_key 只写不读，留空=保持原 key。')}}</p>
-    <div class="field"><label>base_url</label><input class="inp num" v-model="S.settings.base_url"></div>
-    <div class="field"><label>model_name</label><input class="inp num" v-model="S.settings.model_name"></div>
-    <div class="field"><label>api_key（{{S.settings.api_key_set?'已设置':'未设置'}}）</label>
-     <input class="inp" type="password" v-model="setForm.api_key" placeholder="留空保持不变"></div>
-    <label class="row small" style="margin-bottom:14px"><input type="checkbox" v-model="setForm.clear_api_key">{{t('清除已存 api_key')}}</label>
-    <div class="field"><label>temperature（-1 = 服务端默认）· <span class="num">{{S.settings.temperature}}</span></label>
-     <input type="range" min="-1" max="2" step="0.05" v-model.number="S.settings.temperature" style="width:100%"></div>
-    <div class="row">
-     <div class="field" style="flex:1"><label>max_input_tokens</label><input class="inp num" type="number" v-model.number="S.settings.max_input_tokens"></div>
-     <div class="field" style="flex:1"><label>{{t('max_output_tokens（0 = 不限）')}}</label><input class="inp num" type="number" v-model.number="S.settings.max_output_tokens"></div>
-     <div class="field" style="flex:1"><label>{{t('超时 ms')}}</label><input class="inp num" type="number" v-model.number="S.settings.request_timeout_ms"></div>
-    </div>
-    <div class="row"><button class="btn primary" @click="saveSettings">{{t('保存（立即生效）')}}</button>
-     <button class="btn" @click="testSettings">{{t('测试连接')}}</button></div>
     <h3 style="margin-top:22px">DeepSeek Harness</h3>
     <label class="row small" style="margin-bottom:8px">
-     <span class="switch"><input type="checkbox" :checked="S.dsh?.auto_start!==false"
+     <span class="switch"><input type="checkbox" :checked="dshAutoStartOn"
       @change="dshAutoStart($event.target.checked)"><i></i></span>
-     {{t('启动时自动拉起 dsh')}}</label>
+     {{t('启动时自动拉起 dsh')}}（当前：{{dshAutoStartOn?'开':'关'}}）</label>
     <p class="muted small">{{t('状态')}}：{{DSH_ST[S.dsh?.state]||S.dsh?.state||'—'}}
      <span v-if="S.dsh?.mode==='direct'"> · {{S.dsh.mode_label}}</span></p>
     <button class="btn sm" @click="S.view='env'">{{t('环境检测')}}</button>
@@ -645,21 +745,38 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
    <!-- skills -->
    <div v-else-if="S.view==='skills'">
     <div class="row" style="margin-bottom:14px">
+     <button class="btn primary" @click="capImportOpen('skill')">导入 Skill</button>
+     <button class="btn primary" @click="capImportOpen('mcp')">导入 MCP</button>
      <button class="btn" @click="backupNow('extensions-snapshot')">{{t('环境快照')}}</button>
-     <span class="muted small">{{t('注册后必须批准并锁定哈希才能启用；更新哈希变化自动待复审。')}}</span></div>
+     <span class="muted small">{{t('导入先预览 → 待审批 → 批准锁定哈希 → 手动打开开关启用并同步到 dsh；关闭开关即从 dsh 移除。')}}</span></div>
+    <div v-if="S.dshSync" class="card" style="margin-bottom:14px">
+     <div class="row"><b>dsh 同步</b>
+      <span class="chip" :class="S.dshSync.ok?'ok':'warn'">{{S.dshSync.ok?'已同步':'未完全同步'}}</span>
+      <span class="muted small">MCP：{{(S.dshSync.mcp||[]).join('、')||'无'}} · Skill：{{(S.dshSync.skills||[]).join('、')||'无'}}</span></div>
+     <p class="muted small" style="margin:6px 0 0">{{S.dshSync.note}}</p></div>
     <div class="grid c2">
-     <div v-for="s in S.skills" :key="s.id" class="card">
+     <div v-for="s in S.skills" :key="s.kind+s.id" class="card">
       <div class="row"><b style="flex:1">{{s.name}}</b>
+       <span class="chip info">{{s.kind}}</span>
        <span v-if="s.generated" class="chip info">{{t('模型生成')}}</span>
-       <span class="chip" :class="s.approval==='已批准'?'ok':'warn'">{{s.approval}}</span>
-       <span class="switch"><input type="checkbox" v-model="s.enabled" @change="toggleSkill(s)"><i></i></span></div>
-      <div class="muted small">{{s.kind}} · {{s.version}} · {{s.source}}</div>
-      <div class="small">权限：{{s.perm}}</div><div class="small num muted">{{s.hash}}</div>
-      <div v-if="s.approval!=='已批准'" class="row" style="margin-top:10px">
-       <button class="btn sm primary" @click="skillDecide(s,true)">{{t('批准锁定')}}</button>
-       <button class="btn sm" @click="skillDecide(s,false)">{{t('拒绝')}}</button></div>
+       <span class="chip" :class="s.approval==='已批准'?'ok':s.approval==='已拒绝'?'err':'warn'">{{s.approval}}</span>
+       <label class="row small" style="gap:6px">{{(s.manual_enabled??s.enabled)?'启用':'关闭'}}
+        <span class="switch"><input type="checkbox" :checked="s.manual_enabled??s.enabled"
+         @change="s.manual_enabled=$event.target.checked;toggleSkill(s)"><i></i></span></label></div>
+      <div class="muted small">{{s.version||'—'}} · {{s.source||'—'}}</div>
+      <p v-if="s.description" class="small">{{s.description}}</p>
+      <div class="small">权限：{{s.perm||'—'}}<span v-if="s.risk"> · 风险 {{s.risk}}</span></div>
+      <div v-if="s.command" class="small num" style="word-break:break-all">命令：{{s.command}} {{(s.args||[]).join(' ')}}</div>
+      <div class="small num muted" style="word-break:break-all">{{s.hash}}</div>
+      <div class="row" style="margin-top:8px">
+       <span class="chip" :class="s.dsh_synced?'ok':''">{{capState(s)}}</span><div style="flex:1"></div>
+       <button v-if="s.approval!=='已批准'" class="btn sm primary" @click="skillDecide(s,true)">{{t('批准锁定')}}</button>
+       <button v-if="s.approval==='已批准'" class="btn sm danger-o" @click="skillDecide(s,false)">{{t('撤销批准')}}</button>
+       <button v-else-if="s.approval!=='已拒绝'" class="btn sm" @click="skillDecide(s,false)">{{t('拒绝')}}</button>
+       <button class="btn sm" @click="capDelete(s)">删除</button></div>
      </div>
     </div>
+    <p v-if="!S.skills.length" class="muted">还没有 Skill/MCP，点上方「导入」添加（先预览，不会直接执行）。</p>
    </div>
    <!-- browser -->
    <div v-else-if="S.view==='browser'">
@@ -688,6 +805,7 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
     <div class="card" style="margin-bottom:14px"><h3>{{t('环境检测')}}</h3>
      <p class="muted small">{{t('检测 dsh / Node / 浏览器 / 模型端点 / 目录权限。能自动补全的一键补全；dsh 缺失会询问是否下载，拒绝则降级直连。')}}</p>
      <div class="row"><button class="btn primary" :disabled="S.envBusy" @click="loadEnv">{{t('重新检测')}}</button>
+      <button class="btn" :disabled="S.envBusy" @click="dshSyncConfig">{{t('一键同步 dsh 配置')}}</button>
       <span v-if="S.env" class="chip" :class="S.env.all_ok?'ok':'warn'">{{S.env.all_ok?t('环境完整'):t('有缺失项')}}</span>
       <span v-if="S.env?.install?.running" class="chip info">dsh {{S.env.install.stage}}…</span></div>
      <p v-if="S.env?.install?.error" class="small" style="color:var(--danger,#c0392b)">{{S.env.install.error}}</p>
@@ -708,7 +826,9 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
       <div class="row" v-if="it.id==='dsh'&&it.status==='missing'">
        <button class="btn sm primary" @click="dshDownload">{{t('下载 dsh 固定版')}}</button>
        <button class="btn sm" @click="dshDecline">{{t('不下载，用直连模式')}}</button></div>
-      <button v-else-if="it.fixable" class="btn sm" :disabled="S.envBusy" @click="envFix(it)">{{it.fix_label||t('一键补全')}}</button>
+      <button v-else-if="it.status!=='ok'" class="btn sm primary" :disabled="S.envBusy"
+       @click="envAction(it)">{{it.action_label||it.fix_label||t('一键补全')}}</button>
+      <span v-else class="chip ok">无需处理</span>
      </div>
     </div>
     <p v-if="!S.env" class="muted">{{t('尚未检测，点重新检测。')}}</p>
@@ -726,21 +846,26 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
       <span v-if="S.dsh?.pid" class="num"> · PID {{S.dsh.pid}}</span>
       <span v-if="S.dsh?.version" class="num"> · {{S.dsh.version}}</span><br>
       <span v-if="S.dsh?.path" class="num muted" style="word-break:break-all">{{S.dsh.path}}</span><br>
-      {{t('自动拉起')}}：{{S.dsh?.auto_start?t('开'):t('关')}}
+      {{t('自动拉起')}}：{{dshAutoStartOn?t('开'):t('关')}}
       <span v-if="S.dsh?.restarts"> · {{t('已重启')}} {{S.dsh.restarts}}/{{S.dsh.max_restarts}}</span></p>
      <p v-if="S.dsh?.mode==='direct'" class="small">{{S.dsh.mode_label}}</p>
      <p v-if="S.dsh?.last_error" class="muted small">{{S.dsh.last_error}}</p>
      <p v-if="S.dsh?.log_path" class="muted small num">{{t('日志')}}：{{S.dsh.log_path}}</p>
      <div class="row">
       <label class="row small"><span class="switch"><input type="checkbox"
-       :checked="S.dsh?.auto_start!==false" @change="dshAutoStart($event.target.checked)"><i></i></span>{{t('自动拉起')}}</label>
+       :checked="dshAutoStartOn" @change="dshAutoStart($event.target.checked)"><i></i></span>{{t('自动拉起')}}（{{dshAutoStartOn?'开':'关'}}）</label>
       <button class="btn sm" @click="S.view='env'">{{t('环境检测')}}</button></div></div>
     <div class="card"><h3>{{t('备份')}}</h3>
+     <p class="small">上次快照：<b>{{S.lastBackup?fmtTime(S.lastBackup.created_at):'无'}}</b>
+      <span v-if="S.lastBackup" class="muted">（{{({daily:'每日',weekly:'每周',manual:'手动','pre-change':'修改前','pre-restore':'恢复前'})[S.lastBackup.kind]||S.lastBackup.kind}} · {{S.lastBackup.files?.length??'—'}} 个文件 · {{fmtSize(S.lastBackup.total_size)}}）</span></p>
      <button class="btn primary" @click="backupNow('manual')">{{t('立即快照')}}</button>
      <div v-for="b in S.backups" :key="b.id||b" class="row" style="padding:8px 0;border-bottom:1px solid var(--line)">
-      <span class="num small" style="flex:1">{{b.id||b}} {{b.created_at||''}}</span>
+      <div style="flex:1;min-width:180px">
+       <span class="chip">{{({daily:'每日',weekly:'每周',manual:'手动','pre-change':'修改前','pre-restore':'恢复前'})[b.kind]||b.kind||'快照'}}</span>
+       <span class="small"> {{fmtTime(b.created_at)}}</span>
+       <div class="muted small num" style="word-break:break-all">{{b.id||b}} · {{b.files?.length??'—'}} 个文件 · {{fmtSize(b.total_size)}}</div></div>
       <button class="btn sm" @click="restore(b)">{{t('恢复')}}</button></div>
-     <p v-if="!S.backups.length" class="muted small">{{t('每日+每周+修改前自动快照。')}}</p></div>
+     <p v-if="!S.backups.length" class="muted small">暂无快照。每日+每周+修改前会自动快照，也可立即手动快照。</p></div>
     <div class="card"><h3>{{t('定时任务')}}</h3>
      <div class="row"><input class="inp num" style="width:150px" v-model="cronForm.expr">
       <input class="inp" style="flex:1" v-model="cronForm.objective" placeholder="目标">
@@ -776,16 +901,41 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
   <p v-if="!S.templates.length" class="muted">{{t('暂无模板（演示模式不拉取）。')}}</p>
   <button class="btn" style="margin-top:12px" @click="modal=null">{{t('关闭')}}</button></div>
 </div>
+<div v-if="capImport.open" class="modal-bg" @click.self="capImport.open=false">
+ <div class="modal"><h3 style="margin-top:0">导入 {{capImport.kind==='mcp'?'MCP':'Skill'}}</h3>
+  <div class="row" style="margin-bottom:12px">
+   <button class="btn sm" :class="{primary:capImport.kind==='skill'}" @click="capImport.kind='skill';capImport.preview=null">Skill（SKILL.md）</button>
+   <button class="btn sm" :class="{primary:capImport.kind==='mcp'}" @click="capImport.kind='mcp';capImport.preview=null">MCP（JSON/命令）</button></div>
+  <div class="field"><label>文件</label>
+   <input class="inp" type="file" accept=".md,.json,.txt,text/markdown,application/json,text/plain" @change="capFile">
+   <p v-if="capImport.fileName" class="muted small">已选 {{capImport.fileName}}</p></div>
+  <div class="field"><label>名称（可选，文件里有则自动识别）</label>
+   <input class="inp" v-model="capImport.name" placeholder="如 code-explore / searxng-search"></div>
+  <div class="field"><label>{{capImport.kind==='mcp'?'粘贴 MCP JSON（{name,command,args} 或 mcpServers 格式）或命令行':'粘贴 SKILL.md（frontmatter + 正文）或 JSON'}}</label>
+   <textarea class="inp num" rows="8" v-model="capImport.content" @input="capImport.preview=null"
+    :placeholder="capPlaceholder"></textarea></div>
+  <p v-if="capImport.err" class="small" style="color:var(--err)">{{capImport.err}}</p>
+  <div v-if="capImport.preview" class="card" style="margin-bottom:12px;background:var(--surface2)">
+   <div class="row"><b style="flex:1">预览：{{capImport.preview.name}}</b>
+    <span class="chip warn">待审批</span><span class="chip">风险 {{capImport.preview.risk||'—'}}</span></div>
+   <p class="small num" style="word-break:break-all">id {{capImport.preview.id}}<span v-if="capImport.preview.version"> · v{{capImport.preview.version}}</span><br>{{capImport.preview.hash}}</p>
+   <p v-if="capImport.preview.description" class="small">{{capImport.preview.description}}</p>
+   <p class="small">权限：{{capImport.preview.perm||'—'}}</p>
+   <p v-if="capImport.preview.command" class="small num" style="word-break:break-all">命令：{{capImport.preview.command}} {{(capImport.preview.args||[]).join(' ')}}</p>
+   <p v-for="w in (capImport.preview.warnings||[])" :key="w" class="small" style="color:var(--warn)">⚠ {{w}}</p>
+   <div v-if="capImport.preview.content_preview" class="logbox">{{capImport.preview.content_preview}}</div>
+   <p class="muted small">预览未注册、未执行。确认导入后进待审批，批准锁定哈希后手动打开开关才启用并同步到 dsh。</p></div>
+  <div class="row"><button class="btn" :disabled="capImport.busy" @click="capPreview">预览解析</button>
+   <button class="btn primary" :disabled="capImport.busy||!capImport.preview" @click="capDoImport">确认导入（待审批）</button>
+   <button class="btn" @click="capImport.open=false">取消</button></div></div>
+</div>
 <div class="toast" :class="{show:toastMsg}">{{toastMsg}}</div>
 </template>
 <style scoped>
-.chatwrap{max-width:860px;margin:0 auto;display:flex;flex-direction:column;min-height:100%}
-.msgs{flex:1;display:flex;flex-direction:column;gap:14px;padding-bottom:18px}
-.msg{max-width:78%}.msg.user{align-self:flex-end;text-align:right}
-.who{font-size:11px;color:var(--muted);font-weight:700;margin-bottom:4px}
-.bubble{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px 16px;
- box-shadow:var(--shadow);text-align:left;white-space:pre-wrap}
-.msg.user .bubble{background:var(--ink);color:var(--bg);border-color:var(--ink)}
-.composer{position:sticky;bottom:0}
+.chatpage{height:calc(100dvh - 150px);min-height:480px}
+@media(max-width:820px){.chatpage{height:calc(100dvh - 210px)}}
+.savebar{position:sticky;bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+ background:var(--glass);backdrop-filter:blur(14px);border:1px solid var(--line);
+ border-radius:14px;padding:10px 12px;margin-top:14px;box-shadow:var(--shadow);z-index:5}
 .big{font-size:26px;font-weight:750;letter-spacing:-.02em;margin-top:4px}
 </style>

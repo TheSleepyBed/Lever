@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/resource"
-	"private-agent/internal/watchdog"
+	"lever/internal/resource"
+	"lever/internal/watchdog"
 )
 
 func TestPatrolDetectsFaults(t *testing.T) {

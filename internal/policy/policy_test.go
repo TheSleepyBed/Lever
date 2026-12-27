@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"private-agent/internal/policy"
-	"private-agent/internal/state"
+	"lever/internal/policy"
+	"lever/internal/state"
 )
 
 func TestDecideLevels(t *testing.T) {

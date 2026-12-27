@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/lease"
-	"private-agent/internal/policy"
-	"private-agent/internal/state"
-	"private-agent/internal/storage"
-	"private-agent/internal/task"
-	"private-agent/internal/workflow"
+	"lever/internal/lease"
+	"lever/internal/policy"
+	"lever/internal/state"
+	"lever/internal/storage"
+	"lever/internal/task"
+	"lever/internal/workflow"
 )
 
 type fakeSubAgent struct {

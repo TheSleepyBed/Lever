@@ -8,7 +8,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"private-agent/internal/state"
+	"lever/internal/state"
 )
 
 var wantTables = []string{

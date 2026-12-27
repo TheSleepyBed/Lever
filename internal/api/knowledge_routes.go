@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"private-agent/internal/knowledge"
+	"lever/internal/knowledge"
 )
 
 const (

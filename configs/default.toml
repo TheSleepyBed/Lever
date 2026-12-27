@@ -1,4 +1,4 @@
-# private-agent default configuration (P0-02).
+# Lever default configuration (P0-02).
 # Unknown keys/sections are load errors (fail-closed).
 # Top-level keys must come before any [section].
 data_dir = "./data"

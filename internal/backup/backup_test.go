@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"private-agent/internal/backup"
+	"lever/internal/backup"
 )
 
 func setup(t *testing.T) (*backup.Manager, string) {

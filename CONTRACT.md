@@ -1,5 +1,5 @@
 # P0 模块契约（并行开发，勿改他人包）
-module private-agent, go 1.23. 依赖仅: modernc.org/sqlite, golang.org/x/crypto, golang.org/x/sys.
+module lever, go 1.23. 依赖仅: modernc.org/sqlite, golang.org/x/crypto, golang.org/x/sys.
 Go: ~/workspace/tools/go/bin/go ; GOPATH/GOCACHE 放 ~/workspace/private-agent/.gocache 等本地目录, GOFLAGS=-mod=mod, GOPROXY 默认.
 ## internal/obs
 type Logger interface{ Info/Warn/Error(event string, kv ...any) } // JSONL落盘+stderr, kv成对

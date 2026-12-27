@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"private-agent/internal/memory"
+	"lever/internal/memory"
 )
 
 func openStore(t *testing.T) *memory.Store {

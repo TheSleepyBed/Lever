@@ -25,8 +25,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"private-agent/internal/obs"
-	"private-agent/internal/state"
+	"lever/internal/obs"
+	"lever/internal/state"
 )
 
 const (

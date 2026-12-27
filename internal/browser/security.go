@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"private-agent/internal/fetch"
+	"lever/internal/fetch"
 )
 
 // Browser safety policy (P2-07), enforced in Go before any CDP

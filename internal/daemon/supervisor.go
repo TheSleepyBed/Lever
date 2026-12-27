@@ -20,9 +20,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"private-agent/internal/acp"
-	"private-agent/internal/config"
-	"private-agent/internal/obs"
+	"lever/internal/acp"
+	"lever/internal/config"
+	"lever/internal/obs"
 )
 
 // dshProcess is the slice of acp.Client the supervisor drives;
