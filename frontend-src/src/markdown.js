@@ -1,5 +1,5 @@
 // Safe Markdown renderer: HTML is escaped first, then a small subset
-// (headings, lists, bold/italic, code, blockquote, hr, links) is applied
+// (headings, lists, tables, bold/italic, code, blockquote, hr, links) is applied
 // on the escaped text, so raw HTML/script can never reach the DOM.
 // Links only allow http/https/mailto and open with noopener.
 // LaTeX via locally bundled KaTeX (trust:false), $..$ inline, $$..$$ block.
@@ -35,7 +35,15 @@ export function renderMd(src){
  const codeBlock=(lines,lang)=>`<div class="codeblock"><div class="codehead"><span>${lang||'code'}</span><button type="button" class="codecopy" title="复制代码">复制</button></div><pre><code>${lines.join('\n')}</code></pre></div>`
  const closeList=()=>{if(list){out.push(`</${list}>`);list=null}}
  const closeQuote=()=>{if(quote.length){out.push(`<blockquote>${quote.map(inline).join('<br>')}</blockquote>`);quote=[]}}
- for(const raw of lines){
+ // GFM table: header row, |---| separator (optional : alignment), body rows.
+ const splitRow=r=>{let t=r.trim();if(t.startsWith('|'))t=t.slice(1)
+  if(t.endsWith('|')&&!t.endsWith('\\|'))t=t.slice(0,-1)
+  return t.split(/(?<!\\)\|/).map(c=>c.trim().replace(/\\\|/g,'|'))}
+ const isSep=r=>{if(!r||!r.includes('-'))return null
+  const cells=splitRow(r)
+  if(!cells.length||!cells.every(c=>/^:?-{1,}:?$/.test(c)))return null
+  return cells.map(c=>c.startsWith(':')&&c.endsWith(':')?'center':c.endsWith(':')?'right':'left')}
+ for(let li=0;li<lines.length;li++){const raw=lines[li]
   if(code!==null){
    if(/^```/.test(raw)){out.push(codeBlock(code,codeLang));code=null}
    else code.push(raw)
@@ -47,6 +55,17 @@ export function renderMd(src){
   const q=raw.match(/^\s*&gt;\s?(.*)$/)
   if(q){closeList();quote.push(q[1]);continue}
   closeQuote()
+  const aligns=raw.includes('|')?isSep(lines[li+1]):null
+  if(aligns){closeList();const head=splitRow(raw),n=Math.max(head.length,aligns.length)
+   const cell=(tag,c,i)=>`<${tag}${aligns[i]&&aligns[i]!=='left'?` style="text-align:${aligns[i]}"`:''}>${inline(c??'')}</${tag}>`
+   let html='<div class="mdtable"><table><thead><tr>'
+   for(let i=0;i<n;i++)html+=cell('th',head[i],i)
+   html+='</tr></thead><tbody>';li+=2
+   for(;li<lines.length&&lines[li].trim()&&lines[li].includes('|');li++){
+    const row=splitRow(lines[li]);html+='<tr>'
+    for(let i=0;i<n;i++)html+=cell('td',row[i],i)
+    html+='</tr>'}
+   li--;out.push(html+'</tbody></table></div>');continue}
   const ul=raw.match(/^\s*[-*+]\s+(.*)$/)
   const ol=raw.match(/^\s*\d+[.)]\s+(.*)$/)
   if(ul||ol){const want=ul?'ul':'ol'

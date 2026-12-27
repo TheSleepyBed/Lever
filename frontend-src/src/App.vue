@@ -46,7 +46,6 @@ const S=reactive({demo:false,view:params.get('view')||'canvas',authed:false,setu
 /* Capability panel pops out on demand (recipes-style), closed by default;
    ?side=open deep-links it. Available on every page, not just canvas. */
 const sidePanelOpen=ref(params.get('side')==='open')
-const capTab=ref('missing')
 const dockScale=ref(Math.min(2,Math.max(.7,parseFloat(localStorage.getItem('pa-dock-scale'))||1.3)))
 function setDockScale(v){dockScale.value=v;localStorage.setItem('pa-dock-scale',String(v));
  dispatchEvent(new CustomEvent('pa-dock-scale',{detail:v}))}
@@ -967,45 +966,6 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
    <button class="btn primary" :disabled="capImport.busy||!capImport.preview" @click="capDoImport">确认导入（待审批）</button>
    <button class="btn" @click="capImport.open=false">取消</button></div></div>
 </div>
-<!-- global capability pop-out: same liquid-glass shell as saved recipes,
-     reachable without opening the workflow canvas -->
-<template v-if="S.authed&&S.view!=='canvas'">
- <button class="capfab" :class="{on:sidePanelOpen}" :aria-label="t('能力面板')"
-  @click="setSidePanelOpen(!sidePanelOpen)">
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M15 4.5v15"/></svg>
-  <span v-if="S.missing.length" class="capbadge num">{{S.missing.length}}</span>
-  <span class="captip">{{t('能力面板')}}</span></button>
- <div v-if="sidePanelOpen" class="capbg" @click="setSidePanelOpen(false)"></div>
- <section v-if="sidePanelOpen" class="cappop" :aria-label="t('能力面板')">
-  <header class="caphead"><b>{{t('能力面板')}}</b>
-   <span class="chip num" :class="S.missing.length?'err':'ok'">{{S.missing.length?t('缺失')+' '+S.missing.length:t('均已加载')}}</span>
-   <button class="capx" :aria-label="t('关闭')" @click="setSidePanelOpen(false)">×</button></header>
-  <div class="captabs2">
-   <button :class="{on:capTab==='missing'}" @click="capTab='missing'">缺失能力({{S.missing.length}})</button>
-   <button :class="{on:capTab==='models'}" @click="capTab='models'">引用模型({{S.models.length}})</button>
-  </div>
-  <div class="cappane2">
-   <template v-if="capTab==='missing'">
-    <p v-if="!S.missing.length"><span class="chip ok">{{t('所需节点均已加载')}}</span></p>
-    <p v-if="!S.missing.length" class="muted small">{{t('图引用的 skill / MCP / preset / 模型与本机清单核对无缺失，运行已解锁。')}}</p>
-    <div v-for="m in S.missing" :key="m.name" class="capmiss">
-     <b>{{m.name}}</b><span class="chip warn">引用 ×{{m.refs}}</span>
-     <div class="muted small">{{m.kind}}<span v-if="m.version"> · {{m.version}}</span><span v-if="m.source"> · {{m.source}}</span></div>
-     <div class="row" style="margin-top:8px">
-      <button class="btn sm" :disabled="!m.source" @click="installMissing(m)">{{t('一键安装')}}</button>
-      <button class="btn sm" @click="toast('已复制名称，去市场搜索：'+m.name)">{{t('跳转搜索')}}</button>
-      <button class="btn sm dark" @click="makeMissing(m)">{{t('让模型现做')}}</button>
-     </div></div>
-   </template>
-   <template v-else>
-    <div v-for="m in S.models" :key="m.name" class="capmiss"><b class="num">{{m.name}}</b>
-     <span class="chip" :class="m.available?'ok':'err'">{{m.available?'可用':'缺失'}}</span>
-     <div class="muted small">{{m.where}} · 引用 ×{{m.refs}}</div></div>
-    <p v-if="!S.models.length" class="muted">{{t('尚未配置模型，去设置侧栏填 API。')}}</p>
-   </template>
-  </div>
- </section>
-</template>
 <div class="toast" :class="{show:toastMsg}">{{toastMsg}}</div>
 </template>
 <style scoped>
@@ -1014,56 +974,5 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
 .savebar{position:sticky;bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
  background:var(--glass);backdrop-filter:blur(14px);border:1px solid var(--line);
  border-radius:14px;padding:10px 12px;margin-top:14px;box-shadow:var(--shadow);z-index:5}
-/* global capability pop-out (recipes liquid-glass shell) */
-.capfab{position:fixed;right:12px;top:50%;transform:translateY(-50%);z-index:60;
-width:41px;height:41px;border-radius:14px;display:grid;place-items:center;cursor:pointer;
-color:var(--ink);border:1px solid color-mix(in srgb,var(--ink) 13%,transparent);
-background:linear-gradient(150deg,color-mix(in srgb,var(--surface) 62%,transparent),color-mix(in srgb,var(--surface) 38%,transparent));
-backdrop-filter:blur(26px) saturate(1.8);-webkit-backdrop-filter:blur(26px) saturate(1.8);
-box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 55%,transparent),0 14px 34px rgba(10,10,25,.20);
-transition:filter .25s,transform .4s cubic-bezier(.22,1.4,.36,1),box-shadow .25s}
-.capfab svg{width:19px;height:19px}
-.capfab:hover{filter:brightness(.94);transform:translateY(-50%) scale(1.07)}
-.capfab:active{transform:translateY(-50%) scale(.93);box-shadow:inset 0 2px 7px rgba(0,0,0,.28)}
-.capfab.on{background:var(--ink);color:var(--bg)}
-.capbadge{position:absolute;top:-5px;right:-5px;min-width:16px;height:16px;padding:0 4px;
-border-radius:999px;background:var(--err);color:#fff;font-size:10px;font-weight:700;
-display:grid;place-items:center;box-shadow:0 2px 8px rgba(0,0,0,.25)}
-.captip{position:absolute;right:calc(100% + 10px);top:50%;transform:translate(6px,-50%);
-white-space:nowrap;padding:5px 11px;border-radius:999px;font-size:12px;font-weight:650;
-color:var(--ink);background:color-mix(in srgb,var(--surface) 82%,transparent);
-backdrop-filter:blur(18px) saturate(1.6);border:1px solid color-mix(in srgb,var(--ink) 11%,transparent);
-box-shadow:0 10px 26px rgba(10,10,25,.16);opacity:0;pointer-events:none;
-transition:opacity .25s,transform .4s cubic-bezier(.22,1.35,.36,1)}
-.capfab:hover .captip{opacity:1;transform:translate(0,-50%)}
-.capbg{position:fixed;inset:0;z-index:58}
-.cappop{position:fixed;right:58px;top:50%;transform:translateY(-50%);z-index:59;
-width:min(320px,calc(100vw - 76px));height:min(460px,calc(100dvh - 120px));
-display:flex;flex-direction:column;overflow:hidden;border-radius:18px;color:var(--ink);
-background:linear-gradient(150deg,color-mix(in srgb,var(--surface) 62%,transparent),
- color-mix(in srgb,var(--surface) 34%,transparent) 55%,color-mix(in srgb,var(--surface) 48%,transparent));
-backdrop-filter:blur(26px) saturate(1.8);-webkit-backdrop-filter:blur(26px) saturate(1.8);
-border:1px solid color-mix(in srgb,var(--ink) 13%,transparent);
-box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 55%,transparent),
- inset 0 -1px 0 color-mix(in srgb,var(--ink) 8%,transparent),0 18px 44px rgba(10,10,25,.20);
-transform-origin:right center;animation:cappopIn .52s cubic-bezier(.22,1.3,.36,1) both}
-@keyframes cappopIn{from{opacity:0;transform:translateY(-50%) scale(.82)}}
-.caphead{position:relative;display:flex;align-items:center;gap:8px;padding:12px 12px 10px;
-border-bottom:1px solid color-mix(in srgb,var(--ink) 9%,transparent)}
-.caphead b{font-size:14px}
-.capx{margin-left:auto;flex:none;width:24px;height:24px;border:0;border-radius:50%;display:grid;
-place-items:center;background:color-mix(in srgb,var(--ink) 9%,transparent);color:var(--muted);
-font-size:15px;line-height:1;transition:background .25s,color .25s,transform .35s cubic-bezier(.22,1.4,.36,1)}
-.capx:hover{background:var(--err);color:#fff;transform:scale(1.12) rotate(90deg)}
-.captabs2{display:flex;gap:4px;padding:8px 10px 0;flex:none}
-.captabs2 button{flex:1;border:0;background:transparent;color:var(--muted);font-size:12px;
-font-weight:650;padding:6px 2px;border-radius:9px;white-space:nowrap;
-transition:background .25s,color .25s,filter .25s,transform .35s cubic-bezier(.22,1.4,.36,1)}
-.captabs2 button:hover{filter:brightness(.94);color:var(--ink)}
-.captabs2 button.on{background:color-mix(in srgb,var(--ink) 10%,transparent);color:var(--ink)}
-.cappane2{flex:1;min-height:0;overflow-y:auto;padding:10px 12px 12px;scrollbar-width:thin}
-.capmiss{border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);border-radius:12px;
-padding:12px;margin-bottom:10px;background:color-mix(in srgb,var(--surface) 45%,transparent)}
-@media(max-width:820px){.capfab{width:46px;height:46px}.cappop{right:63px}}
 .big{font-size:26px;font-weight:750;letter-spacing:-.02em;margin-top:4px}
 </style>

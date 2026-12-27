@@ -508,6 +508,12 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .md blockquote{margin:.5em 0;padding:.2em 0 .2em 12px;border-left:3px solid var(--accent);color:var(--muted)}
 .md a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
 .md hr{border:0;border-top:1px solid var(--line);margin:.8em 0}
+.md .mdtable{overflow-x:auto;margin:.55em 0;border:1px solid var(--line);border-radius:12px;scrollbar-width:thin}
+.md table{border-collapse:collapse;width:100%;font-size:.94em}
+.md th,.md td{padding:7px 11px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}
+.md thead th{background:color-mix(in srgb,var(--ink) 6%,transparent);font-weight:700}
+.md tbody tr:last-child td{border-bottom:0}
+.md tbody tr{transition:background .2s}.md tbody tr:hover{background:color-mix(in srgb,var(--ink) 4%,transparent)}
 .md .math-block{overflow-x:auto;padding:.4em 0;text-align:center}
 .md .katex{font-size:1.05em}
 </style>
