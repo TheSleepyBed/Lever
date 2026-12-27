@@ -98,6 +98,11 @@ func (c *Client) ChatConversation(ctx context.Context, system string, msgs []Con
 			res, err = res2, nil
 		}
 	}
+	if thinking == "off" {
+		// Deep-think off means off in the UI too: some servers
+		// still stream reasoning_content despite the switches.
+		res.Reasoning = ""
+	}
 	res.DurationMs = time.Since(start).Milliseconds()
 	if c.log != nil {
 		kv := []any{"model", c.Settings().Model, "thinking", thinking,
@@ -163,10 +168,26 @@ func (c *Client) chatConversation(ctx context.Context, system string, msgs []Con
 		t := s.Temperature
 		reqBody.Temperature = &t
 	}
+	if thinking == "off" {
+		// Qwen-style local servers (Strata/llama.cpp) often ignore
+		// chat_template_kwargs but honour the /no_think soft switch
+		// in the last user turn. Append it even on the plain retry
+		// path so a 400 fallback cannot re-enable thinking.
+		for i := len(out) - 1; i >= 0; i-- {
+			if out[i]["role"] == "user" {
+				if txt, ok := out[i]["content"].(string); ok &&
+					!strings.Contains(txt, "/no_think") {
+					out[i]["content"] = txt + " /no_think"
+				}
+				break
+			}
+		}
+	}
 	if withThinkingFields {
 		if thinking == "off" {
-			reqBody.ReasoningEffort = "minimal"
-			reqBody.ChatTemplateKwargs = map[string]any{"enable_thinking": false}
+			reqBody.ReasoningEffort = "none"
+			reqBody.ChatTemplateKwargs = map[string]any{
+				"enable_thinking": false, "thinking_budget": 0}
 		} else {
 			reqBody.ReasoningEffort = thinking
 			reqBody.ChatTemplateKwargs = map[string]any{

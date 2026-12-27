@@ -22,7 +22,11 @@ func TestChatConversationThinkingLevels(t *testing.T) {
 	for _, level := range []string{"low", "medium", "high", "max", "off"} {
 		res, err := c.ChatConversation(context.Background(), "sys",
 			[]ConvMessage{{Role: "user", Content: "hi"}}, ConvOptions{Thinking: level})
-		if err != nil || res.Text != "好" || res.Reasoning != "想" {
+		wantReasoning := "想"
+		if level == "off" {
+			wantReasoning = "" // off suppresses reasoning in the UI
+		}
+		if err != nil || res.Text != "好" || res.Reasoning != wantReasoning {
 			t.Fatalf("%s: res=%+v err=%v", level, res, err)
 		}
 	}
@@ -37,8 +41,16 @@ func TestChatConversationThinkingLevels(t *testing.T) {
 		t.Fatalf("max reasoning_effort=%v", bodies[3]["reasoning_effort"])
 	}
 	off := bodies[4]["chat_template_kwargs"].(map[string]any)
-	if off["enable_thinking"] != false {
+	if off["enable_thinking"] != false || off["thinking_budget"] != float64(0) {
 		t.Fatalf("off kwargs=%v", off)
+	}
+	if bodies[4]["reasoning_effort"] != "none" {
+		t.Fatalf("off reasoning_effort=%v", bodies[4]["reasoning_effort"])
+	}
+	msgs := bodies[4]["messages"].([]any)
+	last := msgs[len(msgs)-1].(map[string]any)
+	if last["content"] != "hi /no_think" {
+		t.Fatalf("off must append /no_think, got %v", last["content"])
 	}
 	if _, err := c.ChatConversation(context.Background(), "",
 		[]ConvMessage{{Role: "user", Content: "hi"}}, ConvOptions{Thinking: "ultra"}); err == nil {
