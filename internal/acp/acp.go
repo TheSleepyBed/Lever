@@ -329,7 +329,15 @@ func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
 	c.mu.Lock()
 	c.sessions[res.SessionID] = &strings.Builder{}
 	c.mu.Unlock()
-	if c.opts.Provider != "" && c.opts.Model != "" {
+	if c.opts.Provider == "" || c.opts.Model == "" {
+		// Never silently inherit dsh's builtin default route
+		// (deepseek-official): that surfaces as a confusing
+		// "llm-deepseek: no API key" deep inside a sub-agent.
+		return "", errCode("model_not_configured",
+			"本地模型未配置（provider=%q model=%q）：先在设置页填 base_url 与模型名并保存，子 agent 才会走本地模型而不是 dsh 官方路由",
+			c.opts.Provider, c.opts.Model)
+	}
+	{
 		value, _ := json.Marshal([]string{c.opts.Provider, c.opts.Model})
 		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{
 			"sessionId": res.SessionID, "configId": "model", "value": string(value),
@@ -338,6 +346,15 @@ func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
 		}
 	}
 	return res.SessionID, nil
+}
+
+// SetModel hot-updates provider+model for future sessions (settings
+// page save), so sub-agents follow the same model as direct chat.
+func (c *Client) SetModel(provider, model string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.opts.Provider = provider
+	c.opts.Model = model
 }
 
 // Prompt sends one prompt and waits for completion, collecting

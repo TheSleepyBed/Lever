@@ -240,3 +240,11 @@ func TestRelativeCwdAbsolutizedForSessionNew(t *testing.T) {
 		t.Fatalf("missing cwd err = %v, want structured invalid_cwd", err)
 	}
 }
+
+func TestSetModelHotUpdate(t *testing.T) {
+	c := New(Options{Provider: "strata", Model: ""})
+	c.SetModel("strata", "qwen-test")
+	if c.opts.Provider != "strata" || c.opts.Model != "qwen-test" {
+		t.Errorf("opts = %+v", c.opts)
+	}
+}

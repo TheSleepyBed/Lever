@@ -318,6 +318,12 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 			}
 			return core.Status()
 		},
+		OnModelSettingsChanged: func(baseURL, model string) error {
+			if core == nil {
+				return nil
+			}
+			return core.UpdateModel(baseURL, model)
+		},
 		SearchStatus: a.searchStatus, ChatSearch: chatSearch,
 		SyncCapabilities: a.syncCapabilitiesToDSH,
 		EnvReport:        a.envReport,

@@ -133,3 +133,18 @@ func TestInstanceLockRejectsSecond(t *testing.T) {
 		t.Fatal("second instance lock must be rejected")
 	}
 }
+
+// Regression: sub-agents must route to the local model (provider
+// strata), never dsh's builtin deepseek-official route.
+func TestGenerateDSHPatchLocalRouteOnly(t *testing.T) {
+	patch := GenerateDSHPatch(testCfg(), CollabMount{Command: "/opt/agent"})
+	if strings.Contains(patch, "deepseek-official") || strings.Contains(patch, "llm-deepseek") {
+		t.Errorf("patch routes to official DeepSeek:\n%s", patch)
+	}
+	if strings.Count(patch, "provider: strata") != 2 {
+		t.Errorf("provider strata must appear in insert + agent-default-model:\n%s", patch)
+	}
+	if !strings.Contains(patch, "model: qwen-test") {
+		t.Errorf("agent-default-model missing local model:\n%s", patch)
+	}
+}

@@ -96,6 +96,11 @@ func (s *Server) handlePutModelSettings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.llm.Update(next)
+	if s.dep().OnModelSettingsChanged != nil {
+		if err := s.dep().OnModelSettingsChanged(next.BaseURL, next.Model); err != nil {
+			s.logWarn("dsh_model_sync_failed", "err", err.Error())
+		}
+	}
 	// Log shape only — never the key, never the full URL credentials
 	// (Validate already rejects embedded credentials).
 	s.logInfo("model_settings_updated",
@@ -155,6 +160,11 @@ func (s *Server) handleTestModelSettings(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			s.llm.Update(next)
+			if s.dep().OnModelSettingsChanged != nil {
+				if err := s.dep().OnModelSettingsChanged(next.BaseURL, next.Model); err != nil {
+					s.logWarn("dsh_model_sync_failed", "err", err.Error())
+				}
+			}
 			s.logInfo("model_settings_updated", "base_url", next.BaseURL,
 				"model", next.Model, "api_key_set", next.APIKey != "", "via", "test")
 		}
@@ -326,6 +336,11 @@ func (s *Server) handleDSHConfigImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.llm.Update(next)
+	if s.dep().OnModelSettingsChanged != nil {
+		if err := s.dep().OnModelSettingsChanged(next.BaseURL, next.Model); err != nil {
+			s.logWarn("dsh_model_sync_failed", "err", err.Error())
+		}
+	}
 	s.logInfo("dsh_config_imported", "source_path", imp.SourcePath, "base_url", next.BaseURL, "model", next.Model, "api_key_set", next.APIKey != "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "applied": "dsh", "preview": s.dshImportPreview()})
 }

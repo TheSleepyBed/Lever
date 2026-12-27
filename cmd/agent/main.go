@@ -139,6 +139,13 @@ func run() error {
 			"base_url", modelSettings.BaseURL, "model", modelSettings.Model,
 			"api_key_set", modelSettings.APIKey != "")
 	}
+	// Persisted Web-UI settings must also drive the dsh profile +
+	// ACP model selection. Without this, cfg.Model.Name stayed at
+	// the config.toml seed (often empty), ACP skipped
+	// set_config_option, and dsh fell back to its builtin
+	// deepseek-official route ("llm-deepseek: no API key").
+	cfg.Model.BaseURL = modelSettings.BaseURL
+	cfg.Model.Name = modelSettings.Model
 	llm := provider.NewWithSettings(modelSettings, log, metrics)
 	// P0 core: storage (all tables), global FIFO queue + unique
 	// model lease, task state machine, dsh ACP executor. The

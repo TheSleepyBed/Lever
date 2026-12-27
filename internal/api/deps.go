@@ -80,6 +80,9 @@ type Deps struct {
 	Confirmer *auth.Confirmer
 
 	CoreStatus func() map[string]any
+	// OnModelSettingsChanged syncs saved model settings into the
+	// dsh profile + ACP sessions (compose wires core.UpdateModel).
+	OnModelSettingsChanged func(baseURL, model string) error
 	// Environment wizard + dsh supervision (compose wires core).
 	EnvReport        func(ctx context.Context) map[string]any
 	EnvFix           func(ctx context.Context, id string) (string, error)

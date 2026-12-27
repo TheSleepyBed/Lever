@@ -249,6 +249,22 @@ func (c *Core) SyncMCPMounts(mounts []MCPMount) (string, error) {
 	return patch, nil
 }
 
+// UpdateModel syncs a settings-page model change into the dsh
+// profile (regenerated cordis.patch.yml) and future ACP sessions,
+// so sub-agents use the local model instead of dsh's builtin
+// deepseek-official default route.
+func (c *Core) UpdateModel(baseURL, model string) error {
+	c.Cfg.Model.BaseURL = baseURL
+	c.Cfg.Model.Name = model
+	c.ACP.SetModel(c.Cfg.DSH.Provider, model)
+	patch, err := WriteDSHProfile(c.Cfg, c.DataDir, c.mount, c.extraMCP...)
+	if err != nil {
+		return err
+	}
+	c.DSHPatch = patch
+	return nil
+}
+
 // ExtraMCPMounts returns the currently synced user MCP names.
 func (c *Core) ExtraMCPMounts() []MCPMount {
 	return append([]MCPMount(nil), c.extraMCP...)
