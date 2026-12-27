@@ -1,5 +1,5 @@
 {
- "description": "遍历代码目录，编码角色审查、审查角色复核，审批后保存报告。",
+ "description": "遍历代码目录，审查角色审查并复核（读代码用 dsh 自带工具，无需额外 skill/MCP），审批后保存报告。",
  "id": "code-review",
  "keywords": [
   "代码审查",
@@ -32,7 +32,7 @@
     "focus": "{{param.focus}}"
    },
    "preset": "accurate",
-   "role": "coder",
+   "role": "reviewer",
    "timeout_ms": 0,
    "type": "llm"
   },
