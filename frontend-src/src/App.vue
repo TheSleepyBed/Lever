@@ -58,6 +58,13 @@ const lease=computed(()=>S.system.lease||S.tasks.find(t=>t.status==='running')?.
 const queueN=computed(()=>S.tasks.filter(t=>['queued','planning','waiting_approval'].includes(t.status)).length)
 const dshAutoStartOn=computed(()=>S.dsh?.auto_start!==false)
 const curNode=computed(()=>S.tasks.find(t=>t.status==='running')?.title||'无')
+/* Keep the capability-panel model list in sync with settings: the
+   workflow page reads S.models, so a settings save must refresh it
+   immediately (previously it kept the stale base_url until restart). */
+function syncModels(available){
+ S.models=[{name:S.settings.model_name||'未配置',where:S.settings.base_url||'',
+  available:available!==undefined?available:!!S.settings.model_name,
+  refs:S.nodes.filter(n=>n.type==='llm').length}]}
 async function loadLive(){
  S.missing=[];S.logs=[];S.browserEls=[];S.browserLog=[];S.backups=[];S.candidates=[]
  S.cron=[];S.templates=[];S.workflows=[];S.metrics={};S.system={};S.models=[];S.approvalHistory=[];S.lastBackup=null;S.dshSync=null
@@ -65,9 +72,7 @@ async function loadLive(){
  const jobs=[
   ['/api/tasks',d=>{const l=asList(d,'tasks');if(l)S.tasks=l}],
   ['/api/approvals',d=>{const l=asList(d,'approvals');if(l)S.approvals=l;if(Array.isArray(d?.history))S.approvalHistory=d.history}],
-  ['/api/settings/model',d=>{if(d&&(d.model||d.base_url)){S.settings={...S.settings,...(d.model||d)}
-    S.models=[{name:S.settings.model_name||'未配置',where:S.settings.base_url||'',
-     available:!!S.settings.model_name,refs:S.nodes.filter(n=>n.type==='llm').length}]}}],
+  ['/api/settings/model',d=>{if(d&&(d.model||d.base_url)){S.settings={...S.settings,...(d.model||d)};syncModels()}}],
   ['/api/capabilities',d=>{S.skills=[...(asList(d,'skills')||[]),...(asList(d,'mcp')||[])];if(d?.dsh_sync)S.dshSync=d.dsh_sync}],
   ['/api/settings/browser',d=>{if(d?.browser)S.browserSettings={...S.browserSettings,...d.browser}}],
   ['/api/browser/status',d=>{if(d)S.browserStatus=d}],
@@ -277,12 +282,12 @@ const setPayload=()=>({base_url:S.settings.base_url,model_name:S.settings.model_
  api_key:setForm.api_key,clear_api_key:setForm.clear_api_key,
  temperature:+S.settings.temperature,max_input_tokens:+S.settings.max_input_tokens,
  max_output_tokens:+S.settings.max_output_tokens,request_timeout_ms:+S.settings.request_timeout_ms})
-function applyModelDTO(d){const m=d?.model||d;if(m&&(m.base_url!==undefined||m.model_name!==undefined))
- S.settings={...S.settings,...m}}
+function applyModelDTO(d,available){const m=d?.model||d;if(m&&(m.base_url!==undefined||m.model_name!==undefined)){
+ S.settings={...S.settings,...m};syncModels(available)}}
 async function saveSettings(){
  if(S.demo){if(setForm.clear_api_key)S.settings.api_key_set=false
   else if(setForm.api_key)S.settings.api_key_set=true
-  setForm.api_key='';setForm.clear_api_key=false
+  setForm.api_key='';setForm.clear_api_key=false;syncModels()
   setResult='已保存（演示），立即生效';return toast(setResult)}
  setBusy.value=true
  try{const r=await api('/api/settings/model',{method:'PUT',body:JSON.stringify(setPayload())})
@@ -294,7 +299,7 @@ async function testSettings(){
  if(S.demo){setResult='演示：测试连接只查 /models，不生成';return toast(setResult)}
  setBusy.value=true;setResult='测试中（只查 /models，不生成）…'
  try{const r=await api('/api/settings/model/test',{method:'POST',body:JSON.stringify(setPayload())})
-  applyModelDTO(r.data)
+  applyModelDTO(r.data,!!(r.data?.test?.ok&&r.data?.test?.model_available))
   if(r.ok){setForm.api_key='';setForm.clear_api_key=false}
   const t=r.data?.test
   setResult=t?(t.ok?`连接正常 · ${t.latency_ms}ms · 模型${t.model_available?'可用':'不在列表'}`
@@ -476,7 +481,9 @@ async function dshSyncConfig(){const r=await api('/api/dsh/config-import');if(!r
  const msg=`dsh 配置：${d.base_url||''} / ${d.model||''}\n来源：${d.source_path||''}`+(conf.length?`\n与 Lever 冲突：${conf.join(', ')}。确定=以 dsh 为准同步，取消=保留 Lever。`:'\n与 Lever 一致或无冲突，确定同步？')
  if(!confirm(msg)){await api('/api/dsh/config-import',{method:'POST',body:JSON.stringify({source:'lever'})});toast('保留 Lever 配置');return}
  const r2=await api('/api/dsh/config-import',{method:'POST',body:JSON.stringify({source:'dsh'})})
- toast(r2.ok?'已同步 dsh 配置到 Lever':'同步失败：'+(r2.data?.message||''));loadEnv()}
+ toast(r2.ok?'已同步 dsh 配置到 Lever':'同步失败：'+(r2.data?.message||''))
+ if(r2.ok){const sm=await api('/api/settings/model');if(sm.ok)applyModelDTO(sm.data)}
+ loadEnv()}
 async function loadEnv(){if(S.demo)return toast('演示环境数据（与演示 dsh/模型状态一致）')
  const r=await api('/api/env');if(r.ok){S.env=r.data;S.dsh=r.data.dsh;if(document.activeElement?.id!=='dsh-path-input')S.dshPathInput=r.data.dsh?.manual_path||''}}
 async function envFix(it){if(S.demo)return toast('演示模式不真修')
