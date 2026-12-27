@@ -40,8 +40,11 @@ type ConvOptions struct {
 // ConvResult is the assistant reply plus separated reasoning text
 // (reasoning_content), when the server exposes it.
 type ConvResult struct {
-	Text      string
-	Reasoning string
+	Text             string
+	Reasoning        string
+	PromptTokens     int
+	CompletionTokens int
+	DurationMs       int64
 }
 
 var thinkingBudget = map[string]int{
@@ -95,6 +98,7 @@ func (c *Client) ChatConversation(ctx context.Context, system string, msgs []Con
 			res, err = res2, nil
 		}
 	}
+	res.DurationMs = time.Since(start).Milliseconds()
 	if c.log != nil {
 		kv := []any{"model", c.Settings().Model, "thinking", thinking,
 			"turns", len(msgs), "latency_ms", time.Since(start).Milliseconds(),
@@ -224,6 +228,7 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 			Error *struct {
 				Message string `json:"message"`
 			} `json:"error"`
+			Usage *usageT `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &cr); err != nil {
 			return ConvResult{}, fmt.Errorf("provider: decode response: %w", err)
@@ -235,9 +240,14 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 			return ConvResult{}, errors.New("provider: response has no choices")
 		}
 		text, err := decodeContent(cr.Choices[0].Message.Content)
-		return ConvResult{Text: text, Reasoning: cr.Choices[0].Message.ReasoningContent}, err
+		res := ConvResult{Text: text, Reasoning: cr.Choices[0].Message.ReasoningContent}
+		if cr.Usage != nil {
+			res.PromptTokens, res.CompletionTokens = cr.Usage.PromptTokens, cr.Usage.CompletionTokens
+		}
+		return res, err
 	}
 	var out, reasoning strings.Builder
+	var usage *usageT
 	sc := bufio.NewScanner(br)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
@@ -259,12 +269,16 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 			Error *struct {
 				Message string `json:"message"`
 			} `json:"error"`
+			Usage *usageT `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			continue
 		}
+		if chunk.Usage != nil {
+			usage = chunk.Usage
+		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
-			return ConvResult{out.String(), reasoning.String()},
+			return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
 				fmt.Errorf("provider: server error: %s", truncate(chunk.Error.Message, 512))
 		}
 		for _, ch := range chunk.Choices {
@@ -279,19 +293,23 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 				continue
 			}
 			if out.Len()+len(part) > maxStreamBytes {
-				return ConvResult{out.String(), reasoning.String()},
+				return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
 					errors.New("provider: streamed reply exceeds 64MiB cap")
 			}
 			out.WriteString(part)
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return ConvResult{out.String(), reasoning.String()},
+		return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
 			fmt.Errorf("provider: read stream: %w", err)
 	}
 	if out.Len() == 0 {
-		return ConvResult{"", reasoning.String()},
+		return ConvResult{Reasoning: reasoning.String()},
 			errors.New("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited)")
 	}
-	return ConvResult{out.String(), reasoning.String()}, nil
+	res := ConvResult{Text: out.String(), Reasoning: reasoning.String()}
+	if usage != nil {
+		res.PromptTokens, res.CompletionTokens = usage.PromptTokens, usage.CompletionTokens
+	}
+	return res, nil
 }

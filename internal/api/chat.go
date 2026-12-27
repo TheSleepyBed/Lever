@@ -228,10 +228,18 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 		return
 	}
 	s.inc("chat_discuss_total", map[string]string{"thinking": thinking})
+	ctxWindow := 0
+	if s.cfg != nil {
+		ctxWindow = s.cfg.DSH.ContextWindow
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode": "discuss", "reply": res.Text, "reasoning": res.Reasoning,
 		"thinking": thinking, "model": s.llm.Settings().Model,
 		"search_note": searchNote,
+		"usage": map[string]any{
+			"prompt_tokens": res.PromptTokens, "completion_tokens": res.CompletionTokens,
+			"duration_ms": res.DurationMs, "context_window": ctxWindow,
+		},
 	})
 }
 
@@ -259,9 +267,14 @@ func (s *Server) handleChatMeta(w http.ResponseWriter, r *http.Request) {
 	if s.llm != nil {
 		model = s.llm.Settings().Model
 	}
+	ctxWindow := 0
+	if s.cfg != nil {
+		ctxWindow = s.cfg.DSH.ContextWindow
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"model": model, "thinking_levels": []string{"low", "medium", "high", "max"},
-		"workspaces": workspaces, "search": search,
+		"model": model, "context_window": ctxWindow,
+		"thinking_levels": []string{"low", "medium", "high", "max"},
+		"workspaces":      workspaces, "search": search,
 		"upload_max_bytes": chatUploadMaxBytes,
 	})
 }

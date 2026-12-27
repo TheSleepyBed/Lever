@@ -14,6 +14,26 @@ const opt=reactive({deepThink:true,thinking:'medium',smartSearch:false,taskMode:
  workspace:'',workspaceLabel:'工作区'})
 const meta=reactive({model:'',workspaces:[],searchEnabled:false,searchMode:'off'})
 const modelLabel=computed(()=>meta.model||props.modelName||'未配置模型')
+/* ---- token/s + 上下文长度（输入框右下） ---- */
+const stats=reactive({tps:0,ctxUsed:0,ctxWindow:131072,estimated:true})
+const fmtTok=n=>n>=1000?(n/1000).toFixed(n>=10000?0:1)+'k':String(Math.round(n))
+const ctxLabel=computed(()=>fmtTok(stats.ctxUsed)+' / '+fmtTok(stats.ctxWindow))
+function estimateCtx(){const chars=msgs.value.reduce((a,m)=>a+(m.text||'').length+(m.reasoning||'').length,0)
+ if(stats.estimated)stats.ctxUsed=Math.round(chars/1.8)}
+function applyUsage(u,fallbackChars,elapsedMs){
+ if(u?.context_window)stats.ctxWindow=u.context_window
+ const secs=Math.max((u?.duration_ms||elapsedMs||0)/1000,.1)
+ if(u?.completion_tokens){stats.tps=Math.round(u.completion_tokens/secs)
+  stats.ctxUsed=(u.prompt_tokens||0)+u.completion_tokens;stats.estimated=false}
+ else if(fallbackChars){stats.tps=Math.round(fallbackChars/1.8/secs);estimateCtx()}}
+/* 思考计时 + 当前调用标签 */
+const thinkStart=ref(0),thinkNow=ref(0);let thinkTimer=null
+const thinkSecs=computed(()=>thinkStart.value?Math.max(0,Math.round((thinkNow.value-thinkStart.value)/1000)):0)
+function startThink(){thinkStart.value=Date.now();thinkNow.value=Date.now()
+ clearInterval(thinkTimer);thinkTimer=setInterval(()=>thinkNow.value=Date.now(),500)}
+function stopThink(){clearInterval(thinkTimer);const s=thinkSecs.value;thinkStart.value=0;return s}
+const callLabel=computed(()=>opt.taskMode?'派发子 agent':opt.smartSearch?'智能搜索 · SearXNG':'模型生成')
+const fmtSecs=s=>s>=60?Math.floor(s/60)+'分'+(s%60)+'秒':s+'秒'
 const modeLabel=computed(()=>opt.taskMode?'工作流任务':'讨论项目')
 const canSend=computed(()=>!busy.value&&(input.value.trim()||pending.value.some(p=>p.id||p.localUrl))
  &&!pending.value.some(p=>p.progress<100&&!p.error))
@@ -62,7 +82,9 @@ function demoSeed(){const now=Date.now(),mk=(title,mins,ms)=>({id:uid(),title,
  sessions.value=[
   mk('Lever 画布节点编排讨论',12,[{...GREETING},
    {who:'user',text:'画布节点编排先聊聊：主 agent 派子 agent 时怎么拆？'},
-   {who:'agent',text:'先按目标拆成可串行的节点链，每个子 agent 只拿自己的上下文，结论回主对话拍板。'}]),
+   {who:'agent',reasoning:'先看目标能否拆成串行链：每步输入输出明确、子 agent 上下文隔离、结论回主对话拍板。风险在并行依赖，串行租约下先排关键路径。',
+    thinkMs:12000,callLabel:'模型生成',
+    text:'先按目标拆成可串行的节点链，每个子 agent 只拿自己的上下文，结论回主对话拍板。'}]),
   mk('本地模型串行租约怎么排',180,[{...GREETING},
    {who:'user',text:'本地模型只有一个，串行租约怎么排队才不堵？'},
    {who:'agent',text:'单租约串行：审批挂起不占租约，队列按优先级进，超时释放。'}]),
@@ -96,13 +118,13 @@ function delSession(s){if(busy.value)return emit('toast','正在生成回复，�
   activeId.value=cur.id;applySession(cur)}
  save()}
 async function loadMeta(){if(props.demo){meta.model=props.modelName||'qwen4-35B-A3B-Uncensored'
-  meta.workspaces=[{id:'workspace',label:'工作区',path:'/home/user/lever/workspace'}]
+  meta.workspaces=[{id:'workspace',label:'工作区',path:'/home/user/lever/workspace'}];stats.tps=62;stats.ctxUsed=12400;stats.estimated=false
   opt.workspace=meta.workspaces[0].path;return}
  const r=await api('/api/chat/meta')
  if(r.ok&&r.data){meta.model=r.data.model||''
   meta.workspaces=r.data.workspaces||[]
   meta.searchEnabled=!!r.data.search?.enabled
-  meta.searchMode=r.data.search?.mode||'off'
+  meta.searchMode=r.data.search?.mode||'off';if(r.data.context_window)stats.ctxWindow=r.data.context_window
   if(!opt.workspace&&meta.workspaces[0])opt.workspace=meta.workspaces[0].path
   const w=meta.workspaces.find(w=>w.path===opt.workspace)
   if(w)opt.workspaceLabel=w.label}}
@@ -179,14 +201,16 @@ async function send(){if(!canSend.value)return
   .map(p=>({id:p.id,name:p.name,path:p.path,url:p.url,mime:p.mime,kind:p.kind,size:p.size}))
  input.value='';pending.value=[];const q=quoted.value;quoted.value=null;autoGrow()
  msgs.value.push({who:'user',text:rawText,quote:q,attachments:atts});save();scrollBottom()
- if(props.demo){busy.value=true
-  setTimeout(()=>{busy.value=false
-   msgs.value.push({who:'agent',reasoning:opt.deepThink?'演示思考：先确认目标、约束与风险，再给结论。':'',
+ if(props.demo){busy.value=true;startThink()
+  setTimeout(()=>{busy.value=false;const secs=stopThink()
+   applyUsage(null,120,700)
+   msgs.value.push({who:'agent',thinkMs:secs*1000,callLabel:callLabel.value,
+    reasoning:opt.deepThink?'演示思考：先确认目标、约束与风险，再给结论。':'',
     text:opt.taskMode?'演示：已建工作流任务串行派发，结论会回这里（任务中心可看进度）。'
      :'演示讨论：这条只进对话框、不建任务。咱们可以先把方案聊透、拍板，再打开任务模式执行。'
       +(atts.length?' 附件路径已收到：'+atts.map(a=>a.path).join('、'):'')})
    save();scrollBottom()},700);return}
- busy.value=true
+ busy.value=true;startThink();const sendStart=Date.now()
  try{
   const r=await api('/api/chat',{method:'POST',body:JSON.stringify({
    mode:opt.taskMode?'task':'discuss',task_mode:opt.taskMode,text,
@@ -195,12 +219,16 @@ async function send(){if(!canSend.value)return
    smart_search:opt.smartSearch,workspace:opt.workspace})})
   if(!r.ok){msgs.value.push({who:'agent',text:'出错了：'+(r.data?.error?.message||('HTTP '+r.status))})}
   else if(opt.taskMode){
-   msgs.value.push({who:'agent',text:'已建任务 '+(r.data?.id||'')+'，串行排队中…结论回这里，任务中心可看进度。',taskId:r.data?.id})
+   msgs.value.push({who:'agent',thinkMs:(Date.now()-sendStart),callLabel:'派发子 agent',
+    text:'已建任务 '+(r.data?.id||'')+'，串行排队中…结论回这里，任务中心可看进度。',taskId:r.data?.id})
    emit('refresh');if(r.data?.id)pollTask(r.data.id)}
-  else msgs.value.push({who:'agent',text:r.data?.reply||'（模型无回复）',
-   reasoning:r.data?.reasoning||'',searchNote:r.data?.search_note||''})
+  else{applyUsage(r.data?.usage,(r.data?.reply||'').length+(r.data?.reasoning||'').length,Date.now()-sendStart)
+   msgs.value.push({who:'agent',text:r.data?.reply||'（模型无回复）',
+    thinkMs:r.data?.usage?.duration_ms||(Date.now()-sendStart),
+    callLabel:opt.smartSearch?'智能搜索 · SearXNG':'模型生成',
+    reasoning:r.data?.reasoning||'',searchNote:r.data?.search_note||''})}
  }catch(e){msgs.value.push({who:'agent',text:'请求失败：'+e.message})}
- busy.value=false;save();scrollBottom()}
+ busy.value=false;stopThink();estimateCtx();save();scrollBottom()}
 function onKey(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}}
 function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
  el.style.height='auto';el.style.height=Math.min(el.scrollHeight,180)+'px'})}
@@ -234,8 +262,13 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
  </Teleport>
  <div class="msgs" ref="scrollBox" @click="onMsgsClick">
   <div v-for="(m,i) in msgs" :key="i" class="msg" :class="m.who">
-   <details v-if="m.reasoning" class="reasoning">
-    <summary>已深度思考（{{opt.thinking}}）</summary><div>{{m.reasoning}}</div></details>
+   <div v-if="m.reasoning" class="reasoning">
+    <button class="thinkhead" @click="m.thinkOpen=!m.thinkOpen">
+     <span>已思考{{m.thinkMs?'（用时 '+fmtSecs(Math.round(m.thinkMs/1000))+'）':''}}</span>
+     <span class="chev" :class="{open:m.thinkOpen}">›</span>
+     <span v-if="!m.thinkOpen&&m.callLabel" class="calltag">{{m.callLabel}}</span>
+    </button>
+    <div v-if="m.thinkOpen" class="thinkbody">{{m.reasoning}}</div></div>
    <div v-if="m.attachments?.length" class="attrow">
     <template v-for="a in m.attachments" :key="a.id||a.name">
      <img v-if="a.kind==='image'" class="attimg" :src="a.url" :alt="a.name" :title="a.path">
@@ -251,7 +284,11 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
    <div v-if="m.searchNote" class="msgnote">{{m.searchNote}}</div>
    <div v-if="m.taskId" class="msgnote">任务 {{m.taskId}}</div>
   </div>
-  <div v-if="busy" class="msg agent"><div class="bubble typing"><i></i><i></i><i></i></div></div>
+  <div v-if="busy" class="msg agent">
+   <div class="reasoning live"><button class="thinkhead" disabled>
+    <span>思考中{{thinkSecs?'（'+fmtSecs(thinkSecs)+'）':''}}</span><span class="chev">›</span>
+    <span class="calltag">{{callLabel}}</span></button></div>
+   <div class="bubble typing"><i></i><i></i><i></i></div></div>
  </div>
 
  <div class="composer">
@@ -278,6 +315,8 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
    <button class="capsule task" :class="{on:opt.taskMode}" @click="opt.taskMode=!opt.taskMode;save()"
     title="开=发送即建工作流任务；关=只讨论项目">⚙ 任务模式{{opt.taskMode?'开':'关'}}</button>
    <div class="sp"></div>
+   <span class="statstag num" :title="stats.estimated?'上下文为估算值，回复后按模型 usage 校准':'按模型 usage 实测'">
+    ⚡ {{stats.tps||'—'}} tok/s · 上下文 {{ctxLabel}}{{stats.estimated?'（估算）':''}}</span>
    <input ref="fileInput" type="file" multiple hidden
     accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.zip,.log"
     @change="addFiles($event.target.files);$event.target.value=''">
@@ -318,8 +357,14 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .msg.agent .bubble{padding:2px 4px}
 .reasoning{font-size:12.5px;color:var(--muted);background:var(--surface2);border-radius:14px;
  padding:8px 12px;max-width:100%}
-.reasoning summary{cursor:pointer;font-weight:650}
-.reasoning div{white-space:pre-wrap;margin-top:6px;max-height:240px;overflow:auto}
+.thinkhead{display:flex;align-items:center;gap:6px;border:0;background:transparent;
+ color:var(--muted);font-weight:650;font-size:12.5px;padding:2px 0;text-align:left}
+.thinkhead .chev{display:inline-block;transition:transform .35s var(--spring);font-size:15px;line-height:1}
+.thinkhead .chev.open{transform:rotate(90deg)}
+.calltag{margin-left:8px;font-weight:600;color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent);
+ border-radius:999px;padding:1px 9px;font-size:11.5px;white-space:nowrap}
+.thinkbody{white-space:pre-wrap;margin-top:6px;max-height:240px;overflow:auto}
+.statstag{font-size:12px;color:var(--muted);white-space:nowrap}
 .msgnote{font-size:12px;color:var(--muted)}
 .attrow{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .msg.agent .attrow{justify-content:flex-start}
