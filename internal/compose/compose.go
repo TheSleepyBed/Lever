@@ -177,7 +177,7 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		allowPrivate = nil
 	}
 	// Settings-page values (persisted) win over the config seed.
-	browserSettings := browser.Settings{AllowPrivateHosts: allowPrivate, AllowFakeIP: cfg.Browser.AllowFakeIP}
+	browserSettings := browser.Settings{AllowPrivateHosts: allowPrivate, AllowFakeIP: cfg.Browser.AllowFakeIP, ExecutablePath: cfg.Browser.Executable}
 	if persisted, ok, err := browser.LoadSettings(dataDir, browserSettings); err != nil {
 		a.log.Warn("browser_settings_load_failed", "err", err.Error())
 	} else if ok {
@@ -192,7 +192,7 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 	allowFakeIP := browserSettings.AllowFakeIP
 	a.browser = browser.New(browser.Config{
 		ExtraArgs:  extraArgs,
-		Executable: cfg.Browser.Executable, ProfileDir: profileDir,
+		Executable: browserSettings.ExecutablePath, ProfileDir: profileDir,
 		Policy:      browser.Policy{AllowPrivateHosts: browserSettings.AllowPrivateHosts, AllowFakeIP: &allowFakeIP},
 		DownloadDir: downloadDir, Headless: cfg.Browser.Headless, NoSandbox: cfg.Browser.NoSandbox, ProxyURL: cfg.Browser.ProxyURL,
 		IdleTimeout: time.Duration(cfg.Browser.IdleTimeoutMs) * time.Millisecond,

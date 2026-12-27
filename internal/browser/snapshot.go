@@ -506,6 +506,10 @@ func (m *Manager) ExecuteTool(ctx context.Context, name string, args map[string]
 	}
 	boolean := func(k string) bool { b, _ := args[k].(bool); return b }
 
+	// Accept bare aliases (click/scroll/...) from the web UI.
+	if !strings.HasPrefix(name, "browser_") {
+		name = "browser_" + name
+	}
 	switch name {
 	case "browser_navigate":
 		return m.Navigate(ctx, str("url"))

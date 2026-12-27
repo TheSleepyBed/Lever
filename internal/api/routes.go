@@ -828,7 +828,16 @@ func (s *Server) decideApproval(id, wfID, nodeID string, ok bool, reason string)
 	}
 	if wfID != "" && nodeID != "" && s.sched != nil {
 		if d.Approvals != nil {
-			_, _ = d.Approvals.Decide("ap_"+wfID+"_"+nodeID, ok, "ui", reason)
+			aid := "ap_" + wfID + "_" + nodeID
+			if _, found, _ := d.Approvals.Get(aid); !found {
+				// Scheduler approval nodes may not have an engine
+				// request; record one so history shows the decision.
+				_, _ = d.Approvals.Create(approval.Request{
+					ID: aid, WorkflowID: wfID, NodeID: nodeID,
+					Title: "工作流审批 " + nodeID, Risk: "L2", Reversible: true,
+				})
+			}
+			_, _ = d.Approvals.Decide(aid, ok, "ui", reason)
 		}
 		return s.sched.Approve(wfID, nodeID, ok)
 	}

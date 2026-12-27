@@ -406,7 +406,7 @@ async function navigate(){const n=normalizeBrowserUrl(S.browserUrl)
  if(S.demo){S.browserLog.push('打开 '+n.url+'（演示）');return}
  const r=await api('/api/browser/navigate',{method:'POST',body:JSON.stringify({url:n.url})})
  const els=r.data?.snapshot?.elements
- if(els)S.browserEls=els
+ if(els){S.browserEls=els;S.browserSnapshotId=r.data?.snapshot?.snapshot_id||r.data?.snapshot?.id||''}
  if(!r.ok){S.browserErr=r.data?.error?.message||'导航失败';toast(S.browserErr)}
  S.browserLog.push(r.ok?'打开 '+n.url:(r.data?.error?.message||'导航失败'))
  const st=await api('/api/browser/status');if(st.ok)S.browserStatus=st.data}
@@ -414,14 +414,14 @@ async function saveBrowserSettings(){
  if(S.demo)return toast('演示：保存后立即生效，不用重启')
  const r=await api('/api/settings/browser',{method:'PUT',body:JSON.stringify({
   allow_private_hosts:S.browserSettings.allow_private_hosts_text,
-  allow_fake_ip:!!S.browserSettings.allow_fake_ip})})
+  allow_fake_ip:!!S.browserSettings.allow_fake_ip,executable_path:S.browserSettings.executable_path||''})})
  if(r.ok&&r.data?.browser)S.browserSettings={...S.browserSettings,...r.data.browser}
  toast(r.ok?'浏览器设置已保存，立即生效':(r.data?.error?.message||'保存失败'))}
 async function clickEl(e){S.browserLog.push('点击 ['+e.n+'] '+e.text)
  if(S.demo)return
  const r=await api('/api/browser/action',{method:'POST',
-  body:JSON.stringify({tool:'click',args:{ref:e.n},approved:false})})
- if(r.data?.snapshot?.elements)S.browserEls=r.data.snapshot.elements
+  body:JSON.stringify({tool:'browser_click',args:{snapshot_id:S.browserSnapshotId||'',ref:e.n},approved:false})})
+ if(r.data?.snapshot?.elements){S.browserEls=r.data.snapshot.elements;S.browserSnapshotId=r.data.snapshot.snapshot_id||r.data.snapshot.id||S.browserSnapshotId}
  if(!r.ok)S.browserLog.push(r.data?.error?.message||'动作失败（可能需审批）')}
 const shotCoord=ref('')
 async function screenshot(grid){if(S.demo)return toast('演示截图：真机点此抓一张，不推流')
@@ -765,6 +765,8 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
      <span class="switch"><input type="checkbox" v-model="S.browserSettings.allow_fake_ip"><i></i></span>
      放行 Clash fake-IP DNS（198.18.0.0/15，默认开）</label>
     <p class="muted small">开 fake-IP 时公网域名会解析到 198.18.x.x，由代理核心拦截转发，不是局域网地址；关掉则这类域名会被私网防护拦截。真私网（192.168/10/127 等）无论开关都拦截，除非加入下面白名单。</p>
+    <div class="field"><label>浏览器可执行路径（空=自动检测 Edge/Chrome；找不到浏览器时填 msedge.exe/chrome.exe 全路径）</label>
+     <input class="inp num" v-model="S.browserSettings.executable_path" placeholder="如 C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe"></div>
     <div class="field"><label>allow_private_hosts（允许访问的本机/局域网 host，逗号分隔，精确匹配）</label>
      <input class="inp num" v-model="S.browserSettings.allow_private_hosts_text" placeholder="如 192.168.1.1, router.local:8080（空=全部拦截）"></div>
     <div class="row"><button class="btn primary" @click="saveBrowserSettings">{{t('保存（立即生效）')}}</button></div>

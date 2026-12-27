@@ -168,7 +168,10 @@ func (m *Manager) Policy() Policy {
 // BrowserSettings returns the settings-page view of the policy.
 func (m *Manager) BrowserSettings() Settings {
 	p := m.Policy()
-	return Settings{AllowPrivateHosts: p.AllowPrivateHosts, AllowFakeIP: p.FakeIPAllowed()}
+	m.policyMu.RLock()
+	exe := m.cfg.Executable
+	m.policyMu.RUnlock()
+	return Settings{AllowPrivateHosts: p.AllowPrivateHosts, AllowFakeIP: p.FakeIPAllowed(), ExecutablePath: exe}
 }
 
 // SetBrowserSettings hot-applies settings-page values; the next
@@ -179,6 +182,7 @@ func (m *Manager) SetBrowserSettings(s Settings) {
 	m.cfg.Policy.AllowPrivateHosts = append([]string(nil), s.AllowPrivateHosts...)
 	allow := s.AllowFakeIP
 	m.cfg.Policy.AllowFakeIP = &allow
+	m.cfg.Executable = strings.TrimSpace(s.ExecutablePath)
 }
 
 // EnsureStarted launches the browser if needed (on-demand start).

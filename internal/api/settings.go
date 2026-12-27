@@ -203,7 +203,7 @@ func (s *Server) browserSettingsDTO() map[string]any {
 		"allow_private_hosts_text": strings.Join(hosts, ", "),
 		"allow_fake_ip":            bs.AllowFakeIP,
 		"profile_dir":              st.ProfileDir,
-		"executable_path":          st.ExecutablePath,
+		"executable_path":          firstNonEmpty(bs.ExecutablePath, st.ExecutablePath),
 	}
 }
 
@@ -221,6 +221,7 @@ func (s *Server) handlePutBrowserSettings(w http.ResponseWriter, r *http.Request
 		AllowPrivateHosts     *string  `json:"allow_private_hosts"`
 		AllowPrivateHostsList []string `json:"allow_private_hosts_list"`
 		AllowFakeIP           *bool    `json:"allow_fake_ip"`
+		ExecutablePath        *string  `json:"executable_path"`
 	}
 	if !decodeBody(w, r, &req) {
 		return
@@ -239,6 +240,9 @@ func (s *Server) handlePutBrowserSettings(w http.ResponseWriter, r *http.Request
 	}
 	if req.AllowFakeIP != nil {
 		next.AllowFakeIP = *req.AllowFakeIP
+	}
+	if req.ExecutablePath != nil {
+		next.ExecutablePath = *req.ExecutablePath
 	}
 	if err := next.Validate(); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_browser_settings", err.Error())

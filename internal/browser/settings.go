@@ -15,6 +15,10 @@ import (
 type Settings struct {
 	AllowPrivateHosts []string `json:"allow_private_hosts"`
 	AllowFakeIP       bool     `json:"allow_fake_ip"`
+	// ExecutablePath: explicit Edge/Chromium path from the settings
+	// page; empty = auto-detect. Lets users fix browser_not_found
+	// without editing config.toml.
+	ExecutablePath string `json:"executable_path,omitempty"`
 }
 
 // SettingsFileName is the persisted browser-settings file.
@@ -27,6 +31,7 @@ func (s *Settings) Validate() error {
 		return err
 	}
 	s.AllowPrivateHosts = hosts
+	s.ExecutablePath = strings.TrimSpace(s.ExecutablePath)
 	return nil
 }
 
