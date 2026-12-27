@@ -1,3 +1,5 @@
+<!-- Chat center: discuss/task modes, Markdown+LaTeX rendering,
+     collapsible deep thinking, floating history rail, attachments. -->
 <script setup>
 import {ref,reactive,computed,onMounted,nextTick} from 'vue'
 import {api} from '../lib.js'

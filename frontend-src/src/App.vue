@@ -1,3 +1,5 @@
+<!-- Lever app shell: left navigation rail, page switching, status bar
+     (model lease / queue / approvals), theme and language. -->
 <script setup>
 import {ref,reactive,computed,onMounted} from 'vue'
 import Canvas from './components/Canvas.vue'

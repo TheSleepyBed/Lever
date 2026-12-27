@@ -1,3 +1,5 @@
+<!-- Workflow canvas (Vue Flow): floating liquid-glass dock, node picker
+     by category, saved-recipes panel, capability panel, recipe import/export. -->
 <script setup>
 import {computed,ref,watch,onMounted,onBeforeUnmount,nextTick} from 'vue'
 import {VueFlow,Background,Controls,MiniMap} from '@xyflow/vue'
