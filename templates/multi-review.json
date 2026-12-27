@@ -1,0 +1,121 @@
+{
+ "description": "规划后研究与分析并行，审查角色把关，写作角色定稿，审批后保存。",
+ "id": "multi-review",
+ "keywords": [
+  "多角色",
+  "审核",
+  "评审",
+  "多方",
+  "review board"
+ ],
+ "name": "多角色审核",
+ "nodes": [
+  {
+   "goal": "拆解审核要点",
+   "id": "plan",
+   "inputs": {
+    "topic": "{{param.topic}}"
+   },
+   "preset": "accurate",
+   "role": "planner",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "plan"
+   ],
+   "goal": "从资料角度给出意见",
+   "id": "research_view",
+   "inputs": {
+    "plan": "{{plan.output}}"
+   },
+   "preset": "accurate",
+   "role": "researcher",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "plan"
+   ],
+   "goal": "从数据与风险角度给出意见",
+   "id": "analysis_view",
+   "inputs": {
+    "plan": "{{plan.output}}"
+   },
+   "preset": "accurate",
+   "role": "analyst",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "research_view",
+    "analysis_view"
+   ],
+   "goal": "交叉审核两方意见并裁决分歧",
+   "id": "review_both",
+   "inputs": {
+    "analysis": "{{analysis_view.output}}",
+    "research": "{{research_view.output}}"
+   },
+   "preset": "accurate",
+   "role": "reviewer",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "review_both"
+   ],
+   "goal": "写成最终结论",
+   "id": "final_write",
+   "inputs": {
+    "verdict": "{{review_both.output}}"
+   },
+   "preset": "accurate",
+   "role": "writer",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "final_write"
+   ],
+   "goal": "确认定稿后保存",
+   "id": "approve_save",
+   "preset": "approve",
+   "type": "approval"
+  },
+  {
+   "depends_on": [
+    "approve_save"
+   ],
+   "goal": "保存定稿",
+   "id": "save_final",
+   "inputs": {
+    "content": "{{final_write.output}}",
+    "path": "{{param.output_path}}"
+   },
+   "preset": "file_write",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "file"
+  }
+ ],
+ "params": [
+  {
+   "label": "审核主题",
+   "name": "topic",
+   "required": true,
+   "type": "string"
+  },
+  {
+   "default": "reports/multi-review.md",
+   "label": "定稿路径",
+   "name": "output_path",
+   "type": "path"
+  }
+ ]
+}

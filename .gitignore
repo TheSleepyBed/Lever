@@ -1,0 +1,11 @@
+data/
+config.toml
+.env
+agent-linux
+agent-windows.exe
+*.zip
+.gocache/
+.gopath/
+node_modules/
+screenshots/
+screenshots-v2/

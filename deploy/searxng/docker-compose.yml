@@ -1,0 +1,83 @@
+# SearXNG for private-agent search (P2-02).
+#
+# Topology: SearXNG itself is never exposed. Caddy is the only entry
+# point, requires a Bearer token, only proxies /search, and binds to
+# loopback by default (reach it via SSH tunnel / Cloudflare Tunnel /
+# Tailscale, or change the bind + add TLS as described in README.md).
+# The agent client sends: Authorization: Bearer <SEARCH_API_TOKEN>
+# and expects SearXNG JSON (format=json, enabled in settings.yml).
+#
+# Usage:
+#   cp .env.example .env   # fill in real secrets, chmod 600 .env
+#   docker compose up -d
+#   curl -H "Authorization: Bearer $TOKEN" \
+#     "http://127.0.0.1:8888/search?q=test&format=json"
+# Rollback: docker compose down   (agent: search.mode=off)
+
+services:
+  searxng:
+    # Pin by digest after first pull for supply-chain safety:
+    #   docker pull searxng/searxng:latest
+    #   docker inspect --format='{{index .RepoDigests 0}}' searxng/searxng
+    # then replace :latest with @sha256:...
+    image: searxng/searxng:latest
+    container_name: private-agent-searxng
+    restart: unless-stopped
+    environment:
+      # Must match settings.yml server.secret_key usage; the image
+      # entrypoint substitutes it. Keep the real value only in .env.
+      - SEARXNG_SECRET=${SEARXNG_SECRET:?set SEARXNG_SECRET in .env}
+      - SEARXNG_BASE_URL=http://127.0.0.1:8888/
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    depends_on:
+      - valkey
+    networks:
+      - searchnet
+    # No ports: reachable only from Caddy on the internal network.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 256
+
+  valkey:
+    # Backs SearXNG's limiter (rate limiting / bot detection).
+    image: valkey/valkey:8-alpine
+    container_name: private-agent-searxng-valkey
+    restart: unless-stopped
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    networks:
+      - searchnet
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: private-agent-searxng-proxy
+    restart: unless-stopped
+    environment:
+      - SEARCH_API_TOKEN=${SEARCH_API_TOKEN:?set SEARCH_API_TOKEN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      # Loopback only by default. For direct VPS access with TLS,
+      # see README.md "公网 HTTPS" — do not publish plain HTTP.
+      - "127.0.0.1:8888:8888"
+    depends_on:
+      - searxng
+    networks:
+      - searchnet
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+
+networks:
+  searchnet:
+    driver: bridge

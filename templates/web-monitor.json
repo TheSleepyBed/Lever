@@ -1,0 +1,82 @@
+{
+ "description": "抓取目标网页，与上次记录比对变化，结论写入记忆候选。",
+ "id": "web-monitor",
+ "keywords": [
+  "监控网页",
+  "网页监控",
+  "盯着",
+  "变化",
+  "monitor"
+ ],
+ "name": "网页监控",
+ "nodes": [
+  {
+   "goal": "读取上次监控记录",
+   "id": "read_previous",
+   "inputs": {
+    "key": "web-monitor:{{param.url}}"
+   },
+   "preset": "memory_read",
+   "side_effect": "read_only",
+   "timeout_ms": 30000,
+   "type": "memory"
+  },
+  {
+   "goal": "抓取目标网页正文",
+   "id": "fetch_page",
+   "inputs": {
+    "url": "{{param.url}}"
+   },
+   "preset": "fetch_url",
+   "side_effect": "read_only",
+   "timeout_ms": 60000,
+   "type": "fetch"
+  },
+  {
+   "depends_on": [
+    "read_previous",
+    "fetch_page"
+   ],
+   "goal": "比对本次与上次内容，指出变化",
+   "id": "compare",
+   "inputs": {
+    "current": "{{fetch_page.output}}",
+    "keyword": "{{param.keyword}}",
+    "previous": "{{read_previous.output}}"
+   },
+   "preset": "fast",
+   "role": "analyst",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "compare"
+   ],
+   "goal": "把本次结果记为记忆候选",
+   "id": "record",
+   "inputs": {
+    "key": "web-monitor:{{param.url}}",
+    "value": "{{compare.output}}"
+   },
+   "preset": "memory_propose",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "memory"
+  }
+ ],
+ "params": [
+  {
+   "label": "目标网址",
+   "name": "url",
+   "required": true,
+   "type": "url"
+  },
+  {
+   "default": "",
+   "label": "关注关键词",
+   "name": "keyword",
+   "type": "string"
+  }
+ ]
+}

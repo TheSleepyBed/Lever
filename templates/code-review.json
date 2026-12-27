@@ -1,0 +1,98 @@
+{
+ "description": "遍历代码目录，编码角色审查、审查角色复核，审批后保存报告。",
+ "id": "code-review",
+ "keywords": [
+  "代码审查",
+  "审查代码",
+  "code review",
+  "看代码",
+  "review"
+ ],
+ "name": "代码审查",
+ "nodes": [
+  {
+   "goal": "遍历代码文件清单",
+   "id": "walk_code",
+   "inputs": {
+    "path": "{{param.path}}"
+   },
+   "preset": "file_walk",
+   "side_effect": "read_only",
+   "timeout_ms": 60000,
+   "type": "file"
+  },
+  {
+   "depends_on": [
+    "walk_code"
+   ],
+   "goal": "审查代码并列出问题与证据",
+   "id": "review_code",
+   "inputs": {
+    "entries": "{{walk_code.output}}",
+    "focus": "{{param.focus}}"
+   },
+   "preset": "accurate",
+   "role": "coder",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "review_code"
+   ],
+   "goal": "复核审查结论，剔除误报",
+   "id": "second_opinion",
+   "inputs": {
+    "findings": "{{review_code.output}}"
+   },
+   "preset": "accurate",
+   "role": "reviewer",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "second_opinion"
+   ],
+   "goal": "确认审查报告后保存",
+   "id": "approve_save",
+   "preset": "approve",
+   "type": "approval"
+  },
+  {
+   "depends_on": [
+    "approve_save"
+   ],
+   "goal": "保存审查报告",
+   "id": "save_report",
+   "inputs": {
+    "content": "{{second_opinion.output}}",
+    "path": "{{param.output_path}}"
+   },
+   "preset": "file_write",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "file"
+  }
+ ],
+ "params": [
+  {
+   "label": "代码路径",
+   "name": "path",
+   "required": true,
+   "type": "path"
+  },
+  {
+   "default": "正确性与安全",
+   "label": "关注点",
+   "name": "focus",
+   "type": "string"
+  },
+  {
+   "default": "reports/code-review.md",
+   "label": "报告路径",
+   "name": "output_path",
+   "type": "path"
+  }
+ ]
+}

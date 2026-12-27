@@ -1,0 +1,96 @@
+{
+ "description": "读取源文件，按字段清单提取结构化数据，审批后落盘。",
+ "id": "data-extract",
+ "keywords": [
+  "提取数据",
+  "数据提取",
+  "抽取",
+  "extract",
+  "整理成表"
+ ],
+ "name": "数据提取",
+ "nodes": [
+  {
+   "goal": "读取源文件",
+   "id": "read_source",
+   "inputs": {
+    "path": "{{param.source}}"
+   },
+   "preset": "file_read",
+   "side_effect": "read_only",
+   "timeout_ms": 60000,
+   "type": "file"
+  },
+  {
+   "depends_on": [
+    "read_source"
+   ],
+   "goal": "按字段清单提取数据，不编造缺失值",
+   "id": "extract_fields",
+   "inputs": {
+    "content": "{{read_source.output}}",
+    "fields": "{{param.fields}}",
+    "format": "{{param.format}}"
+   },
+   "preset": "accurate",
+   "role": "analyst",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "extract_fields"
+   ],
+   "goal": "确认提取结果后保存",
+   "id": "approve_save",
+   "preset": "approve",
+   "type": "approval"
+  },
+  {
+   "depends_on": [
+    "approve_save"
+   ],
+   "goal": "保存提取结果",
+   "id": "save_result",
+   "inputs": {
+    "content": "{{extract_fields.output}}",
+    "path": "{{param.output_path}}"
+   },
+   "preset": "file_write",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "file"
+  }
+ ],
+ "params": [
+  {
+   "label": "源文件路径",
+   "name": "source",
+   "required": true,
+   "type": "path"
+  },
+  {
+   "label": "要提取的字段",
+   "name": "fields",
+   "required": true,
+   "type": "string"
+  },
+  {
+   "default": "json",
+   "enum": [
+    "json",
+    "csv",
+    "markdown"
+   ],
+   "label": "输出格式",
+   "name": "format",
+   "type": "enum"
+  },
+  {
+   "default": "reports/extracted.json",
+   "label": "输出路径",
+   "name": "output_path",
+   "type": "path"
+  }
+ ]
+}

@@ -1,0 +1,58 @@
+{
+ "description": "循环容器遍历列表，每轮派发一个一次性子 agent（新会话、独立上下文、串行租约），互不知情；改 config.items 与子图 dispatch 目标即可复用。需要 dsh 子 agent 执行体。",
+ "id": "loop-dispatch-demo",
+ "keywords": [
+  "循环派发",
+  "子agent",
+  "子 agent",
+  "dispatch",
+  "逐个处理",
+  "每轮一个"
+ ],
+ "name": "循环派发子 Agent（演示）",
+ "nodes": [
+  {
+   "config": {
+    "items": [
+     "苹果",
+     "香蕉",
+     "橙子"
+    ],
+    "subgraph": {
+     "edges": [],
+     "nodes": [
+      {
+       "config": {
+        "objective": "用一句话介绍{{_item}}（这是第{{iteration}}轮）。只说这一项，不要提其他轮次。",
+        "role": "researcher"
+       },
+       "goal": "介绍本轮的一项",
+       "id": "sub",
+       "objective": "用一句话介绍{{_item}}（这是第{{iteration}}轮）。只说这一项，不要提其他轮次。",
+       "preset": "dispatch",
+       "role": "researcher",
+       "side_effect": "read_only",
+       "type": "dispatch"
+      }
+     ]
+    }
+   },
+   "goal": "遍历列表，每轮派发一个子 agent",
+   "id": "each_item",
+   "preset": "each",
+   "side_effect": "read_only",
+   "type": "loop"
+  },
+  {
+   "depends_on": [
+    "each_item"
+   ],
+   "goal": "汇总各轮子 agent 结果",
+   "id": "done",
+   "preset": "end",
+   "side_effect": "read_only",
+   "type": "end"
+  }
+ ],
+ "params": []
+}

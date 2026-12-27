@@ -1,0 +1,126 @@
+{
+ "description": "每天晚上定时触发：读当天记忆与踩坑，模型总结成非常简短的知识库条目，经审批后以候选形式塞进知识库，人工确认后成为 Wiki 条目。试跑时把 time 改成一两分钟后即可立即验证。",
+ "id": "daily-memory-digest",
+ "keywords": [
+  "每日总结",
+  "记忆总结",
+  "踩坑总结",
+  "知识库条目",
+  "晚间总结",
+  "daily digest"
+ ],
+ "name": "每日记忆总结进知识库",
+ "nodes": [
+  {
+   "config": {
+    "at": "{{param.time}}"
+   },
+   "goal": "等到每晚指定时间再放行下游",
+   "id": "nightly",
+   "preset": "at_time",
+   "side_effect": "read_only",
+   "timeout_ms": 900000,
+   "type": "schedule"
+  },
+  {
+   "depends_on": [
+    "nightly"
+   ],
+   "goal": "读取当天记忆与踩坑片段",
+   "id": "read_memory",
+   "inputs": {
+    "query": "{{param.query}}"
+   },
+   "preset": "memory_read",
+   "side_effect": "read_only",
+   "timeout_ms": 30000,
+   "type": "memory"
+  },
+  {
+   "config": {
+    "prompt": "把当天记忆和踩坑总结成一条非常非常简短的知识库条目：总长不超过 120 字，只保留可复用的经验与教训，一条一行用「- 」开头，不要寒暄不要解释。条目正文同时放进 summary 和 data.output，两处写同一内容。"
+   },
+   "depends_on": [
+    "read_memory"
+   ],
+   "goal": "叠加总结要求",
+   "id": "digest_prompt",
+   "preset": "prompt",
+   "side_effect": "read_only",
+   "timeout_ms": 10000,
+   "type": "prompt"
+  },
+  {
+   "depends_on": [
+    "digest_prompt"
+   ],
+   "goal": "把当天记忆与踩坑总结成极简知识库条目",
+   "id": "summarize",
+   "inputs": {
+    "objective": "以下是当天记忆与踩坑片段，请按叠加提示词的要求总结：\n{{read_memory.data.content}}"
+   },
+   "preset": "fast",
+   "role": "writer",
+   "side_effect": "read_only",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "config": {
+    "tags": [
+     "每日总结",
+     "踩坑"
+    ]
+   },
+   "depends_on": [
+    "summarize"
+   ],
+   "goal": "把总结条目作为候选塞进知识库待确认",
+   "id": "save_candidate",
+   "inputs": {
+    "category": "每日总结",
+    "content": "{{summarize.output}}",
+    "title": "{{param.title}}"
+   },
+   "preset": "write_candidate",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "knowledge"
+  },
+  {
+   "depends_on": [
+    "save_candidate"
+   ],
+   "goal": "输出候选条目 id",
+   "id": "finish",
+   "inputs": {
+    "candidate_id": "{{save_candidate.data.candidate_id}}",
+    "entry": "{{summarize.output}}"
+   },
+   "preset": "end",
+   "side_effect": "read_only",
+   "timeout_ms": 10000,
+   "type": "end"
+  }
+ ],
+ "params": [
+  {
+   "default": "23:30",
+   "label": "每晚触发时间 HH:MM",
+   "name": "time",
+   "type": "string"
+  },
+  {
+   "default": "今天 记忆 踩坑 经验 教训",
+   "label": "记忆检索词",
+   "name": "query",
+   "type": "string"
+  },
+  {
+   "default": "每日记忆与踩坑总结",
+   "label": "知识库条目标题",
+   "name": "title",
+   "type": "string"
+  }
+ ]
+}

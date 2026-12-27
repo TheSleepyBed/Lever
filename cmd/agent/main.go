@@ -1,0 +1,300 @@
+// Command agent is the private-agent daemon: it assembles config,
+// state, scheduler, provider, tools and the HTTP API/UI into a single
+// binary.
+//
+// Usage:
+//
+//	agent [-config config.toml] [-data dir] [-workspace dir]
+//	agent -set-password [-data dir]   # set password from console, exit
+//	agent collab-mcp [-config ...]    # collaboration MCP server (stdio),
+//	                                  # spawned by dsh via cordis.patch.yml
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"syscall"
+	"time"
+
+	"private-agent/internal/api"
+	"private-agent/internal/compose"
+	"private-agent/internal/config"
+	"private-agent/internal/daemon"
+	"private-agent/internal/obs"
+	"private-agent/internal/provider"
+	"private-agent/internal/state"
+	"private-agent/mcp-servers/collaboration"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "agent:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "collab-mcp" {
+		return runCollabMCP(os.Args[2:])
+	}
+	configPath := flag.String("config", "config.toml", "配置文件路径（不存在则用默认值）")
+	dataFlag := flag.String("data", "", "数据目录（覆盖配置）")
+	workspaceFlag := flag.String("workspace", "", "工作区目录（覆盖配置）")
+	setPassword := flag.Bool("set-password", false, "在控制台设置密码后退出")
+	flag.Parse()
+
+	// Soft memory limit (v3 §16.2). Respect an explicit GOMEMLIMIT env.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(128 << 20) // 128MiB
+	}
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid config: %w", err)
+	}
+	dataDir := firstNonEmpty(*dataFlag, cfg.DataDir, "data")
+	workspaceDir := firstNonEmpty(*workspaceFlag, cfg.WorkspaceDir, "workspace")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+		return err
+	}
+
+	// Single-instance lock before touching the DB or password file:
+	// two daemons must never double-write SQLite (v3 §16.3).
+	release, err := state.AcquireInstanceLock(dataDir)
+	if err != nil {
+		return fmt.Errorf("another instance is running (or stale lock): %w", err)
+	}
+	defer release()
+
+	if *setPassword {
+		return consoleSetPassword(dataDir)
+	}
+
+	log, err := obs.NewLogger(filepath.Join(dataDir, "agent.log"), 5<<20, 3)
+	if err != nil {
+		return fmt.Errorf("open log: %w", err)
+	}
+	metrics := obs.NewMetrics()
+	bus := obs.NewBus()
+
+	store, err := state.Open(filepath.Join(dataDir, "state.db"), log)
+	if err != nil {
+		return fmt.Errorf("open state: %w", err)
+	}
+	defer store.Close()
+
+	// Crash recovery: nodes left "running" become "unknown" and need
+	// human verification; they are never auto-rerun (v3 §16.3).
+	if n, err := store.RecoverRunning(); err != nil {
+		log.Error("recover_running_failed", "err", err.Error())
+	} else if n > 0 {
+		log.Warn("recovered_running_nodes", "count", n)
+		fmt.Fprintf(os.Stderr, "警告：%d 个节点在上次退出时处于 running，已转为 unknown，需人工核对后处理。\n", n)
+	}
+
+	// Model settings: config.toml is the seed, Web-UI-saved settings
+	// (dataDir/model-settings.json, 0600) override it and hot-swap
+	// thereafter without restart.
+	seed := provider.Settings{
+		BaseURL:          cfg.Model.BaseURL,
+		Model:            cfg.Model.Name,
+		APIKey:           os.Getenv("OPENAI_API_KEY"),
+		Temperature:      -1,
+		MaxInputTokens:   cfg.Model.MaxInputTokens,
+		MaxOutputTokens:  cfg.Model.MaxOutputTokens,
+		RequestTimeoutMs: cfg.Model.RequestTimeoutMs,
+	}
+	// RequestTimeoutMs 0 = no deadline (generate until done).
+	modelSettings, persisted, err := provider.LoadSettings(dataDir, seed)
+	if err != nil {
+		return fmt.Errorf("load model settings: %w", err)
+	}
+	if persisted {
+		log.Info("model_settings_loaded", "source", provider.SettingsFileName,
+			"base_url", modelSettings.BaseURL, "model", modelSettings.Model,
+			"api_key_set", modelSettings.APIKey != "")
+	}
+	llm := provider.NewWithSettings(modelSettings, log, metrics)
+	// P0 core: storage (all tables), global FIFO queue + unique
+	// model lease, task state machine, dsh ACP executor. The
+	// dispatch loop runs alongside the legacy workflow scheduler;
+	// the cross-process lease keeps model access serial.
+	absConfig, _ := filepath.Abs(*configPath)
+	absData, _ := filepath.Abs(dataDir)
+	absWorkspace, _ := filepath.Abs(workspaceDir)
+	core, err := daemon.OpenCoreWithMount(cfg, dataDir, workspaceDir, log, bus,
+		[]string{"collab-mcp", "-config", absConfig, "-data", absData, "-workspace", absWorkspace})
+	if err != nil {
+		return fmt.Errorf("open core: %w", err)
+	}
+	defer core.Close()
+	log.Info("core_opened", "dsh_patch", core.DSHPatch, "dsh_found", core.Status()["dsh_found"])
+
+	app, err := compose.Build(cfg, dataDir, workspaceDir, log, metrics, bus, llm, store, core)
+	if err != nil {
+		return fmt.Errorf("compose: %w", err)
+	}
+	defer app.Close()
+
+	listen := cfg.UI.Listen
+	if listen == "" {
+		listen = "127.0.0.1:8787"
+	}
+	httpSrv := &http.Server{
+		Addr:              listen,
+		Handler:           app.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go app.Run(ctx)
+	// Auto-launch DeepSeek Harness (supervisor: health check,
+	// bounded crash restart, graceful stop on shutdown).
+	// config dsh.auto_start / 设置页开关可关；找不到时状态页
+	// 明确提示安装，不假装。collab-mcp 子进程不走这里。
+	core.StartDSH(ctx)
+	if st := core.DSH.Status(); st["found"] == false {
+		fmt.Fprintf(os.Stderr, "提示：%s\n", st["install_hint"])
+	}
+
+	// Provider capability probe (v3 §16.2): log what is known/unknown,
+	// never block startup on a model that is still loading.
+	go func() {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		info := llm.Probe(probeCtx)
+		log.Info("provider_probe", "info", fmt.Sprint(info))
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("http_listen", "addr", listen)
+		errCh <- httpSrv.ListenAndServe()
+	}()
+
+	fmt.Fprintf(os.Stderr, "private-agent 已启动：http://%s\n", listen)
+	if !api.HasPassword(dataDir) {
+		fmt.Fprintf(os.Stderr, "尚未设置密码：打开上面的地址，用 %s 中的一次性码完成首次设置；或运行 agent -set-password。\n",
+			filepath.Join(dataDir, "setup-code.txt"))
+	}
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("http server: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		log.Info("shutdown_started")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Error("http_shutdown_failed", "err", err.Error())
+			_ = httpSrv.Close()
+		}
+		// Scheduler observes ctx cancellation; give in-flight node
+		// bookkeeping a brief moment before closing the store.
+		time.Sleep(200 * time.Millisecond)
+		log.Info("shutdown_done")
+		return nil
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func consoleSetPassword(dataDir string) error {
+	reader := bufio.NewReader(os.Stdin)
+	fmt.Fprint(os.Stderr, "输入新密码（至少 8 位，输入会显示在终端上）：")
+	pw1, err := reader.ReadString('\n')
+	if err != nil && pw1 == "" {
+		return err
+	}
+	fmt.Fprint(os.Stderr, "再次输入新密码：")
+	pw2, err := reader.ReadString('\n')
+	if err != nil && pw2 == "" {
+		return err
+	}
+	pw1 = strings.TrimRight(pw1, "\r\n")
+	pw2 = strings.TrimRight(pw2, "\r\n")
+	if pw1 != pw2 {
+		return errors.New("两次输入的密码不一致")
+	}
+	if err := api.SetPassword(dataDir, pw1); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "密码已设置。")
+	return nil
+}
+
+// runCollabMCP is the collaboration MCP server mode: dsh spawns
+// this process (cordis.patch.yml mount) and the main agent calls
+// dispatch/wait/status/cancel/get_result/run_collaboration over
+// stdio. stdout is the MCP transport; logs go to a file.
+func runCollabMCP(args []string) error {
+	fs := flag.NewFlagSet("collab-mcp", flag.ContinueOnError)
+	configPath := fs.String("config", "config.toml", "配置文件路径")
+	dataFlag := fs.String("data", "", "数据目录（覆盖配置）")
+	workspaceFlag := fs.String("workspace", "", "工作区目录（覆盖配置）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid config: %w", err)
+	}
+	dataDir := firstNonEmpty(*dataFlag, cfg.DataDir, "data")
+	workspaceDir := firstNonEmpty(*workspaceFlag, cfg.WorkspaceDir, "workspace")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	log, err := obs.NewLogger(filepath.Join(dataDir, "collaboration.log"), 5<<20, 3)
+	if err != nil {
+		return fmt.Errorf("open log: %w", err)
+	}
+	bus := obs.NewBus()
+	absConfig, _ := filepath.Abs(*configPath)
+	absData, _ := filepath.Abs(dataDir)
+	absWorkspace, _ := filepath.Abs(workspaceDir)
+	core, err := daemon.OpenCoreWithMount(cfg, dataDir, workspaceDir, log, bus,
+		[]string{"collab-mcp", "-config", absConfig, "-data", absData, "-workspace", absWorkspace})
+	if err != nil {
+		return fmt.Errorf("open core: %w", err)
+	}
+	defer core.Close()
+	ctx, stop := daemon.SignalContext()
+	defer stop()
+	go core.Run(ctx)
+	return collaboration.New(core.Tasks).Serve(ctx, os.Stdin, os.Stdout)
+}

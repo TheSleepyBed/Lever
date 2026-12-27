@@ -1,0 +1,8 @@
+{
+  "name": "private-agent-dsh",
+  "private": true,
+  "description": "Pinned dsh runtime for private-agent (official package, no fork)",
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.5"
+  }
+}

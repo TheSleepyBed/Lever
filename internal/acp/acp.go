@@ -1,0 +1,626 @@
+// Package acp is the client for the dsh ACP profile (P0-06):
+// one resident dsh process, JSON-RPC over stdio, a fresh session
+// per sub-task (context destroyed with the session).
+//
+// Spike findings baked in (dsh-P1尖峰实测.md):
+//   - ACP sessions do NOT inherit agent-default-model; every
+//     session must session/set_config_option model to
+//     ["<provider>","<model-id>"] before prompting.
+//   - initialize -> session/new -> set_config_option ->
+//     session/prompt; stopReason and usage come back on the
+//     prompt result; text arrives as session/update notifications.
+package acp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"private-agent/internal/config"
+	"private-agent/internal/obs"
+)
+
+// Error is a structured ACP failure. Code is machine-readable:
+// dsh_not_found, dsh_exit, rpc_error, timeout, cancelled,
+// not_started, bad_response.
+type Error struct {
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string { return "acp: " + e.Code + ": " + e.Message }
+
+func errCode(code, format string, args ...any) *Error {
+	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+type Options struct {
+	Command  []string // full argv; overrides Path/Profile discovery
+	Path     string   // dsh executable ("" = discover)
+	Profile  string   // default "acp"
+	Home     string   // DSH_HOME ("" = inherit)
+	Dir      string   // working directory for dsh + sessions
+	Env      []string // extra env KEY=VALUE (api key env placeholder…)
+	Provider string   // provider id for set_config_option
+	Model    string   // model id for set_config_option
+	Logger   obs.Logger
+	// Stderr receives dsh stderr (bounded by caller); nil discards
+	// into a small ring kept for error messages.
+	Stderr io.Writer
+}
+
+type Usage struct {
+	InputTokens  int64  `json:"input_tokens,omitempty"`
+	OutputTokens int64  `json:"output_tokens,omitempty"`
+	TotalTokens  int64  `json:"total_tokens,omitempty"`
+	ContextSize  int64  `json:"context_size,omitempty"`
+	Raw          string `json:"-"`
+}
+
+type Result struct {
+	SessionID  string
+	Text       string
+	StopReason string
+	Usage      Usage
+}
+
+type Client struct {
+	opts Options
+	log  obs.Logger
+
+	mu       sync.Mutex
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	nextID   int64
+	pending  map[int64]chan rpcMessage
+	sessions map[string]*strings.Builder
+	usage    map[string]Usage
+	closed   bool
+	stderr   *ringBuffer
+	done     chan struct{}
+	pid      int
+	exited   bool
+}
+
+type rpcMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      *int64          `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data,omitempty"`
+	} `json:"error,omitempty"`
+}
+
+func New(opts Options) *Client {
+	if opts.Profile == "" {
+		opts.Profile = "acp"
+	}
+	return &Client{opts: opts, log: obs.OrNop(opts.Logger),
+		pending: map[int64]chan rpcMessage{}, sessions: map[string]*strings.Builder{},
+		usage: map[string]Usage{}}
+}
+
+// SetPath updates the explicit dsh path (manual entry in the
+// UI); takes effect on next Start.
+func (c *Client) SetPath(path string) {
+	c.mu.Lock()
+	c.opts.Path = path
+	c.mu.Unlock()
+}
+
+// Version runs `dsh --version` (bounded) for diagnostics.
+func Version(ctx context.Context, path string) (string, error) {
+	if path == "" {
+		path = DiscoverPath("")
+	}
+	if path == "" {
+		return "", errCode("dsh_not_found", "dsh executable not found (install @deepseek-ai/dsh@%s or set dsh.path)", config.PinnedDSHVersion)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	argv := wrapArgv(path, []string{"--version"})
+	out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).Output()
+	if err != nil {
+		return "", errCode("dsh_exit", "dsh --version failed: %v", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// Start spawns the resident dsh ACP process and initializes it.
+// A missing binary is a structured dsh_not_found error, never a
+// panic or a silent fallback.
+func (c *Client) Start(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cmd != nil && !c.exited {
+		return nil
+	}
+	c.cmd, c.stdin, c.exited, c.closed = nil, nil, false, false
+	argv := c.opts.Command
+	if len(argv) == 0 {
+		path := DiscoverPath(c.opts.Path)
+		if path == "" {
+			return errCode("dsh_not_found",
+				"dsh executable not found (install @deepseek-ai/dsh@%s or set dsh.path in config)",
+				config.PinnedDSHVersion)
+		}
+		argv = []string{path, "--profile", c.opts.Profile}
+	}
+	argv = wrapArgv(argv[0], argv[1:])
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if c.opts.Dir != "" {
+		cmd.Dir = c.opts.Dir
+	}
+	env := os.Environ()
+	if c.opts.Home != "" {
+		env = append(env, "DSH_HOME="+c.opts.Home)
+	}
+	env = append(env, c.opts.Env...)
+	cmd.Env = env
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return errCode("dsh_exit", "stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return errCode("dsh_exit", "stdout pipe: %v", err)
+	}
+	c.stderr = newRingBuffer(8192)
+	if c.opts.Stderr != nil {
+		cmd.Stderr = io.MultiWriter(c.stderr, c.opts.Stderr)
+	} else {
+		cmd.Stderr = c.stderr
+	}
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, exec.ErrNotFound) || os.IsNotExist(err) {
+			return errCode("dsh_not_found", "cannot start %s: %v", argv[0], err)
+		}
+		return errCode("dsh_exit", "cannot start %s: %v", argv[0], err)
+	}
+	c.cmd, c.stdin, c.closed, c.exited = cmd, stdin, false, false
+	c.pid = cmd.Process.Pid
+	c.done = make(chan struct{})
+	done := c.done
+	go c.readLoop(stdout)
+	go func() {
+		_ = cmd.Wait()
+		c.mu.Lock()
+		if c.cmd == cmd {
+			c.exited = true
+		}
+		c.mu.Unlock()
+		close(done)
+		c.failPending(errCode("dsh_exit", "dsh process exited; stderr tail: %s", c.stderr.String()))
+	}()
+	c.log.Info("acp_started", "argv0", argv[0], "profile", c.opts.Profile)
+
+	// initialize (spike-proven params).
+	_, err = c.callLocked(ctx, "initialize", map[string]any{
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
+			"terminal": false,
+		},
+	})
+	if err != nil {
+		c.killLocked()
+		return err
+	}
+	return nil
+}
+
+func (c *Client) Running() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cmd != nil && !c.closed && !c.exited
+}
+
+// PID returns the resident dsh pid (0 when not running).
+func (c *Client) PID() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cmd == nil || c.exited {
+		return 0
+	}
+	return c.pid
+}
+
+// Done closes when the current dsh process exits. A nil channel
+// (never started) blocks forever, which is what supervisors want
+// before the first launch.
+func (c *Client) Done() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.done
+}
+
+// NewSession creates a session and explicitly sets provider+model
+// (ACP does not inherit agent-default-model — spike pitfall).
+func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
+	if cwd == "" {
+		cwd = c.opts.Dir
+	}
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	raw, err := c.Call(ctx, "session/new", map[string]any{
+		"cwd": cwd, "mcpServers": []any{},
+	})
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil || res.SessionID == "" {
+		return "", errCode("bad_response", "session/new returned no sessionId: %s", truncate(string(raw), 200))
+	}
+	c.mu.Lock()
+	c.sessions[res.SessionID] = &strings.Builder{}
+	c.mu.Unlock()
+	if c.opts.Provider != "" && c.opts.Model != "" {
+		value, _ := json.Marshal([]string{c.opts.Provider, c.opts.Model})
+		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": res.SessionID, "configId": "model", "value": string(value),
+		}); err != nil {
+			return "", err
+		}
+	}
+	return res.SessionID, nil
+}
+
+// Prompt sends one prompt and waits for completion, collecting
+// streamed agent text. ctx cancellation sends session/cancel.
+func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*Result, error) {
+	type outcome struct {
+		raw json.RawMessage
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		raw, err := c.Call(context.Background(), "session/prompt", map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": text}},
+		})
+		done <- outcome{raw, err}
+	}()
+	var raw json.RawMessage
+	select {
+	case <-ctx.Done():
+		c.Cancel(sessionID)
+		// Give dsh a bounded moment to acknowledge the cancel so
+		// the next task does not race a still-running turn.
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+		return nil, errCode("cancelled", "prompt cancelled: %v", ctx.Err())
+	case out := <-done:
+		if out.err != nil {
+			return nil, out.err
+		}
+		raw = out.raw
+	}
+	var res struct {
+		StopReason string          `json:"stopReason"`
+		Usage      json.RawMessage `json:"usage"`
+	}
+	_ = json.Unmarshal(raw, &res)
+	c.mu.Lock()
+	textOut := ""
+	if b := c.sessions[sessionID]; b != nil {
+		textOut = b.String()
+	}
+	usage := parseUsage(res.Usage)
+	if u, ok := c.usage[sessionID]; ok {
+		// dsh reports context occupancy via usage_update
+		// notifications ({used, size}), not the prompt result.
+		if usage.TotalTokens == 0 {
+			usage.TotalTokens = u.TotalTokens
+		}
+		if usage.InputTokens == 0 {
+			usage.InputTokens = u.InputTokens
+		}
+		if usage.ContextSize == 0 {
+			usage.ContextSize = u.ContextSize
+		}
+	}
+	c.mu.Unlock()
+	return &Result{
+		SessionID: sessionID, Text: textOut,
+		StopReason: res.StopReason, Usage: usage,
+	}, nil
+}
+
+// RunTask is the one-shot path: new session, prompt, discard
+// session (context destroyed). Used by the task executor.
+func (c *Client) RunTask(ctx context.Context, cwd, prompt string) (*Result, error) {
+	if err := c.Start(ctx); err != nil {
+		return nil, err
+	}
+	sid, err := c.NewSession(ctx, cwd)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		c.mu.Lock()
+		delete(c.sessions, sid)
+		delete(c.usage, sid)
+		c.mu.Unlock()
+	}()
+	return c.Prompt(ctx, sid, prompt)
+}
+
+// Cancel sends session/cancel (notification, best effort).
+func (c *Client) Cancel(sessionID string) {
+	_ = c.notify("session/cancel", map[string]any{"sessionId": sessionID})
+}
+
+// Close gracefully terminates the resident process: close stdin
+// (ACP EOF), give it a bounded grace period, then kill. Safe to
+// call repeatedly and concurrently with a crash.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	cmd, stdin, done := c.cmd, c.stdin, c.done
+	c.closed = true
+	c.mu.Unlock()
+	if cmd == nil {
+		return nil
+	}
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if done != nil {
+		select {
+		case <-done:
+			return nil
+		case <-time.After(3 * time.Second):
+		}
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return nil
+}
+
+// killLocked is the immediate-kill path used when initialize
+// fails. Caller holds c.mu.
+func (c *Client) killLocked() {
+	if c.cmd == nil {
+		return
+	}
+	c.closed = true
+	if c.stdin != nil {
+		c.stdin.Close()
+	}
+	if c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+	c.cmd = nil
+	c.exited = true
+}
+
+// Call issues one JSON-RPC request.
+func (c *Client) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	c.mu.Lock()
+	raw, err := c.callLocked(ctx, method, params)
+	c.mu.Unlock()
+	return raw, err
+}
+
+// callLocked requires c.mu held on entry and returns with it held;
+// the lock is released while waiting for the response.
+func (c *Client) callLocked(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if c.cmd == nil || c.closed {
+		return nil, errCode("not_started", "acp client not started")
+	}
+	c.nextID++
+	id := c.nextID
+	ch := make(chan rpcMessage, 1)
+	c.pending[id] = ch
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": id, "method": method, "params": params,
+	})
+	_, werr := c.stdin.Write(append(payload, '\n'))
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+	}()
+	if werr != nil {
+		return nil, errCode("dsh_exit", "write to dsh stdin: %v (stderr: %s)", werr, c.stderr.String())
+	}
+	select {
+	case <-ctx.Done():
+		return nil, errCode("cancelled", "%s: %v", method, ctx.Err())
+	case msg := <-ch:
+		if msg.Error != nil {
+			return nil, errCode("rpc_error", "%s: [%d] %s", method, msg.Error.Code, msg.Error.Message)
+		}
+		return msg.Result, nil
+	}
+}
+
+func (c *Client) notify(method string, params any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cmd == nil || c.closed {
+		return errCode("not_started", "acp client not started")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": method, "params": params,
+	})
+	_, err := c.stdin.Write(append(payload, '\n'))
+	return err
+}
+
+func (c *Client) failPending(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, ch := range c.pending {
+		select {
+		case ch <- rpcMessage{ID: &id, Error: &struct {
+			Code    int             `json:"code"`
+			Message string          `json:"message"`
+			Data    json.RawMessage `json:"data,omitempty"`
+		}{Code: -32000, Message: err.Error()}}:
+		default:
+		}
+	}
+}
+
+func (c *Client) readLoop(stdout io.Reader) {
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64<<10), 16<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var msg rpcMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			c.log.Warn("acp_bad_line", "line", truncate(line, 200))
+			continue
+		}
+		if msg.ID != nil && msg.Method == "" {
+			c.mu.Lock()
+			ch := c.pending[*msg.ID]
+			c.mu.Unlock()
+			if ch != nil {
+				ch <- msg
+			}
+			continue
+		}
+		if msg.Method == "session/update" {
+			c.handleUpdate(msg.Params)
+		}
+		// Other notifications/requests from dsh are logged, not
+		// answered: clientCapabilities declare no fs/terminal.
+	}
+}
+
+func (c *Client) handleUpdate(params json.RawMessage) {
+	var u struct {
+		SessionID string `json:"sessionId"`
+		Update    struct {
+			SessionUpdate string `json:"sessionUpdate"`
+			Used          int64  `json:"used"`
+			Size          int64  `json:"size"`
+			Content       struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"update"`
+	}
+	if err := json.Unmarshal(params, &u); err != nil {
+		return
+	}
+	if u.Update.SessionUpdate == "usage_update" {
+		c.mu.Lock()
+		c.usage[u.SessionID] = Usage{
+			InputTokens: u.Update.Used, TotalTokens: u.Update.Used,
+			ContextSize: u.Update.Size,
+		}
+		c.mu.Unlock()
+		return
+	}
+	if u.Update.SessionUpdate != "agent_message_chunk" || u.Update.Content.Text == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b := c.sessions[u.SessionID]
+	if b == nil {
+		b = &strings.Builder{}
+		c.sessions[u.SessionID] = b
+	}
+	// Bound retained text (context economy); summaries are short.
+	if b.Len() < 256<<10 {
+		b.WriteString(u.Update.Content.Text)
+	}
+}
+
+func parseUsage(raw json.RawMessage) Usage {
+	u := Usage{Raw: string(raw)}
+	if len(raw) == 0 {
+		return u
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return u
+	}
+	get := func(keys ...string) int64 {
+		for _, k := range keys {
+			if v, ok := m[k].(float64); ok {
+				return int64(v)
+			}
+		}
+		return 0
+	}
+	u.InputTokens = get("inputTokens", "input_tokens", "promptTokens", "used")
+	u.OutputTokens = get("outputTokens", "output_tokens", "completionTokens")
+	u.TotalTokens = get("totalTokens", "total_tokens")
+	u.ContextSize = get("contextSize", "size", "contextWindow")
+	if u.TotalTokens == 0 {
+		u.TotalTokens = u.InputTokens + u.OutputTokens
+	}
+	return u
+}
+
+// truncate caps s at max runes (not bytes) so multi-byte UTF-8 is
+// never split into U+FFFD replacement characters.
+func truncate(s string, max int) string {
+	if max < 0 {
+		max = 0
+	}
+	s = strings.ToValidUTF8(s, "")
+	if r := []rune(s); len(r) > max {
+		return string(r[:max])
+	}
+	return s
+}
+
+type ringBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func newRingBuffer(max int) *ringBuffer { return &ringBuffer{max: max} }
+
+func (r *ringBuffer) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buf = append(r.buf, p...)
+	if len(r.buf) > r.max {
+		r.buf = r.buf[len(r.buf)-r.max:]
+	}
+	return len(p), nil
+}
+
+func (r *ringBuffer) String() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.TrimSpace(string(r.buf))
+}

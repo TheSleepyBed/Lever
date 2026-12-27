@@ -1,0 +1,77 @@
+{
+ "description": "遍历文件夹，模型给出分类移动计划，审批后才移动文件。",
+ "id": "folder-organize",
+ "keywords": [
+  "整理文件夹",
+  "整理文件",
+  "文件夹",
+  "归类",
+  "organize"
+ ],
+ "name": "文件夹整理",
+ "nodes": [
+  {
+   "goal": "遍历文件夹清单",
+   "id": "walk_folder",
+   "inputs": {
+    "path": "{{param.folder}}"
+   },
+   "preset": "file_walk",
+   "side_effect": "read_only",
+   "timeout_ms": 60000,
+   "type": "file"
+  },
+  {
+   "depends_on": [
+    "walk_folder"
+   ],
+   "goal": "按规则给出移动计划（只出计划不动文件）",
+   "id": "plan_moves",
+   "inputs": {
+    "entries": "{{walk_folder.output}}",
+    "rule": "{{param.rule}}"
+   },
+   "preset": "accurate",
+   "role": "analyst",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "plan_moves"
+   ],
+   "goal": "确认移动计划",
+   "id": "approve_moves",
+   "preset": "approve",
+   "type": "approval"
+  },
+  {
+   "depends_on": [
+    "approve_moves"
+   ],
+   "goal": "按批准的计划移动文件",
+   "id": "apply_moves",
+   "inputs": {
+    "plan": "{{plan_moves.data.moves}}"
+   },
+   "preset": "file_move",
+   "side_effect": "write",
+   "timeout_ms": 120000,
+   "type": "file"
+  }
+ ],
+ "params": [
+  {
+   "label": "文件夹路径",
+   "name": "folder",
+   "required": true,
+   "type": "path"
+  },
+  {
+   "default": "按文件类型和日期分类",
+   "label": "整理规则",
+   "name": "rule",
+   "type": "string"
+  }
+ ]
+}

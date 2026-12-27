@@ -1,0 +1,131 @@
+# private-agent default configuration (P0-02).
+# Unknown keys/sections are load errors (fail-closed).
+# Top-level keys must come before any [section].
+data_dir = "./data"
+workspace_dir = "./workspace"
+
+[model]
+# OpenAI-compatible endpoint handed to dsh as provider baseURL.
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:8080/v1"
+# Exact model id served by the endpoint (see /v1/models).
+name = ""
+request_timeout_ms = 300000
+max_input_tokens = 8192
+max_output_tokens = 2000
+
+[dsh]
+# dsh executable; empty = discover on PATH / spike install.
+path = ""
+# Pinned verified version; anything else refuses to start.
+version = "0.3.0-rc.5"
+# DSH_HOME; empty = <data_dir>/dsh-home
+home = ""
+profile = "acp"
+# Provider id inserted into cordis.patch.yml.
+provider = "strata"
+# NAME of the env var holding the API key (never the key itself).
+# The value may be a placeholder for keyless local endpoints.
+api_key_env = "STRATA_API_KEY"
+context_window = 131072
+# Collaboration MCP command; empty = this binary (collab-mcp mode).
+collab_command = ""
+# Auto-launch dsh at daemon startup (supervisor: health check,
+# bounded crash restart, graceful stop). Settings UI can toggle.
+auto_start = true
+max_restarts = 3
+
+[ui]
+# local | cf | both. cf/both require cf_origin + allow_remote.
+mode = "local"
+listen = "127.0.0.1:8787"
+cf_origin = ""
+
+[search]
+# off | local | vps
+mode = "off"
+local_url = "http://127.0.0.1:8888"
+vps_url = ""
+timeout_ms = 8000
+retries = 1
+max_results = 8
+# Optional SearXNG auth: env var NAMES only, never the secret itself.
+api_key_env = "SEARXNG_API_KEY"
+username = ""
+password_env = "SEARXNG_PASSWORD"
+
+[approval]
+# Operations at or below this level (L0-L3) run automatically.
+auto_max_level = 1
+# 0 = wait for a human indefinitely.
+timeout_ms = 0
+# reject | pause (auto-approve on timeout is forbidden)
+on_timeout = "reject"
+
+[limits]
+daemon_rss_hard_mb = 150
+normal_task_hard_mb = 512
+# Must be 1: single local model, strict serial.
+max_llm_jobs = 1
+max_browser_instances = 1
+max_tool_processes = 2
+lease_ttl_ms = 60000
+heartbeat_ms = 10000
+task_timeout_ms = 0
+max_queue_depth = 256
+# MCP toolCallTimeoutMs for the collaboration server (dispatch
+# blocks for the whole sub-task).
+tool_call_timeout_ms = 600000
+
+[security]
+default_deny = true
+allow_lan = false
+allow_remote = false
+
+[tools]
+# Comma-separated program allowlist for run_command (basename match).
+# Empty = run_command/shell fail-closed (default).
+allowed_programs = ""
+# none | powershell | pwsh | wsl | gitbash | bash | sh
+shell_kind = "none"
+shell_enabled = false
+
+[browser]
+# Headed minimal browser via CDP. Empty executable = auto-detect
+# Chrome/Chromium/Edge. No screencasting; screenshots on demand.
+executable = ""
+headless = false
+idle_timeout_ms = 300000
+profile_dir = ""
+download_dir = ""
+allow_private_hosts = ""
+allow_fake_ip = true
+no_sandbox = false
+proxy_url = ""
+extra_args = ""
+
+[notify]
+enabled = false
+# NAME of the env var holding the Telegram bot token.
+telegram_token_env = "TELEGRAM_BOT_TOKEN"
+telegram_chat_id = ""
+# Reserved: wake-on-message entry is not wired yet.
+telegram_wake = false
+
+[backup]
+enabled = true
+# Empty = <data_dir>/backups
+dir = ""
+
+[watchdog]
+enabled = true
+interval_ms = 60000
+heal = true
+
+[knowledge]
+# Optional OpenAI-compatible embedding endpoint for vector recall fused
+# with BM25. Both base_url and model must be set; empty = BM25 only.
+embedding_base_url = ""
+embedding_model = ""
+# NAME of the env var holding the embedding API key (never the key).
+embedding_api_key_env = "EMBEDDING_API_KEY"

@@ -1,0 +1,129 @@
+package approval
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestApprovalWaitApproveReject(t *testing.T) {
+	e := NewEngine(nil)
+	req, err := e.Create(Request{WorkflowID: "w1", NodeID: "gate", Title: "save file?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leaseReleased atomic.Bool
+	done := make(chan bool, 1)
+	go func() {
+		ok, err := e.Wait(context.Background(), req.ID, func() { leaseReleased.Store(true) })
+		if err != nil {
+			t.Error(err)
+		}
+		done <- ok
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if !leaseReleased.Load() {
+		t.Fatal("lease must be released before waiting")
+	}
+	if _, err := e.Decide(req.ID, true, "user", ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("approved wait returned false")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait did not wake")
+	}
+	// Second decision is an error; first stands.
+	if _, err := e.Decide(req.ID, false, "user", ""); err == nil {
+		t.Fatal("double decision accepted")
+	}
+	// Rejection is fail-closed.
+	req2, _ := e.Create(Request{WorkflowID: "w1", NodeID: "gate2", Title: "x"})
+	if _, err := e.Decide(req2.ID, false, "user", "no"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := e.Wait(context.Background(), req2.ID, nil); ok {
+		t.Fatal("rejected wait returned true")
+	}
+}
+
+func TestApprovalTimeoutFailClosed(t *testing.T) {
+	e := NewEngine(nil)
+	e.DefaultTimeout = 80 * time.Millisecond
+	req, err := e.Create(Request{WorkflowID: "w", NodeID: "n", Title: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := e.Wait(context.Background(), req.ID, nil)
+	if err != nil || ok {
+		t.Fatalf("timeout: ok=%v err=%v", ok, err)
+	}
+	got, _, _ := e.Get(req.ID)
+	if got.Status != StatusExpired {
+		t.Fatalf("status=%s want expired", got.Status)
+	}
+}
+
+func TestApprovalDoesNotBlockUnrelated(t *testing.T) {
+	e := NewEngine(nil)
+	reqA, _ := e.Create(Request{WorkflowID: "wA", NodeID: "gate", Title: "A"})
+	reqB, _ := e.Create(Request{WorkflowID: "wB", NodeID: "gate", Title: "B"})
+	var wg sync.WaitGroup
+	results := map[string]bool{}
+	var mu sync.Mutex
+	for _, req := range []*Request{reqA, reqB} {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			ok, _ := e.Wait(context.Background(), id, nil)
+			mu.Lock()
+			results[id] = ok
+			mu.Unlock()
+		}(req.ID)
+	}
+	// Decide B while A still pending: B must complete.
+	if _, err := e.Decide(reqB.ID, true, "user", ""); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		_, bDone := results[reqB.ID]
+		mu.Unlock()
+		if bDone {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if !results[reqB.ID] {
+		t.Fatal("unrelated approval B blocked by pending A")
+	}
+	mu.Unlock()
+	pending, _ := e.Pending()
+	if len(pending) != 1 || pending[0].ID != reqA.ID {
+		t.Fatalf("pending=%v", pending)
+	}
+	if _, err := e.Cancel(reqA.ID); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	if results[reqA.ID] {
+		t.Fatal("cancelled approval returned true")
+	}
+}
+
+func TestApprovalValidation(t *testing.T) {
+	e := NewEngine(nil)
+	if _, err := e.Create(Request{Title: "x"}); err == nil {
+		t.Fatal("missing workflow/node accepted")
+	}
+	if _, err := e.Wait(context.Background(), "nope", nil); err == nil {
+		t.Fatal("wait on unknown request accepted")
+	}
+}

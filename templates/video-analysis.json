@@ -1,0 +1,83 @@
+{
+ "description": "用视频理解技能抽帧转写，模型回答问题，审批后保存笔记。",
+ "id": "video-analysis",
+ "keywords": [
+  "视频分析",
+  "分析视频",
+  "看视频",
+  "video"
+ ],
+ "name": "视频分析",
+ "nodes": [
+  {
+   "goal": "抽帧并转写视频",
+   "id": "understand_video",
+   "inputs": {
+    "path": "{{param.path}}"
+   },
+   "preset": "video-understanding",
+   "side_effect": "read_only",
+   "timeout_ms": 900000,
+   "type": "skill"
+  },
+  {
+   "depends_on": [
+    "understand_video"
+   ],
+   "goal": "根据抽帧与转写回答问题",
+   "id": "answer_question",
+   "inputs": {
+    "evidence": "{{understand_video.output}}",
+    "question": "{{param.question}}"
+   },
+   "preset": "accurate",
+   "role": "analyst",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "answer_question"
+   ],
+   "goal": "确认笔记后保存",
+   "id": "approve_save",
+   "preset": "approve",
+   "type": "approval"
+  },
+  {
+   "depends_on": [
+    "approve_save"
+   ],
+   "goal": "保存视频笔记",
+   "id": "save_notes",
+   "inputs": {
+    "content": "{{answer_question.output}}",
+    "path": "{{param.output_path}}"
+   },
+   "preset": "file_write",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "file"
+  }
+ ],
+ "params": [
+  {
+   "label": "视频路径",
+   "name": "path",
+   "required": true,
+   "type": "path"
+  },
+  {
+   "default": "总结视频内容",
+   "label": "想问的问题",
+   "name": "question",
+   "type": "string"
+  },
+  {
+   "default": "reports/video-notes.md",
+   "label": "笔记路径",
+   "name": "output_path",
+   "type": "path"
+  }
+ ]
+}

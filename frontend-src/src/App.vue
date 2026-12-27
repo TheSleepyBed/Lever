@@ -1,0 +1,791 @@
+<script setup>
+import {ref,reactive,computed,onMounted} from 'vue'
+import Canvas from './components/Canvas.vue'
+import {api,asList,DEMO,TASK_ST} from './lib.js'
+import {lang,setLang,t} from './i18n.js'
+const params=new URLSearchParams(location.search)
+const theme=ref(params.get('theme')||localStorage.getItem('pa-theme')||
+ (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))
+function setTheme(t){theme.value=t;document.documentElement.dataset.theme=t;localStorage.setItem('pa-theme',t)}
+setTheme(theme.value)
+const font=ref(params.get('font')||localStorage.getItem('pa-font')||'default')
+const fontSize=ref(+(params.get('fs')||localStorage.getItem('pa-fs')||14))
+function setFont(f){font.value=f;document.documentElement.dataset.font=f;localStorage.setItem('pa-font',f)}
+function setFontSize(n){fontSize.value=n;document.documentElement.style.setProperty('--fs',n+'px');localStorage.setItem('pa-fs',n)}
+setFont(font.value);setFontSize(fontSize.value)
+const NAV=[['chat','对话中心','M4 5h16v11H9l-5 4z'],
+ ['canvas','工作流画布','M7 6h9M6 8l4 7M18 8l-4 7'],
+ ['tasks','任务中心','M4 6h16M4 12h16M4 18h10'],
+ ['approvals','审批中心','M12 3l7 3v6c0 4.4-3 7.4-7 9-4-1.6-7-4.6-7-9V6zM9 12l2 2 4-4'],
+ ['memory','记忆管理','M5 5v13c0 1.6 3 3 7 3s7-1.4 7-3V5M5 12c0 1.6 3 3 7 3s7-1.4 7-3'],
+ ['knowledge','知识库/Wiki','M5 3h13a1 1 0 011 1v17H6a2 2 0 01-2-2V4a1 1 0 011-1zM8 3v18M12 8h4M12 12h4'],
+ ['diag','诊断','M4 19V9M10 19V5M16 19v-8M2 19h20'],
+ ['settings','设置','M12 9a3 3 0 100 6 3 3 0 000-6zM12 3v3M12 18v3M3 12h3M18 12h3'],
+ ['skills','Skills-MCP','M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z'],
+ ['browser','极简浏览器','M3 12h18M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9z'],
+ ['env','环境检测','M12 3l7 3v6c0 4.4-3 7.4-7 9-4-1.6-7-4.6-7-9V6zM9 12l2 2 4-4'],
+ ['system','系统/备份','M3 4h18v7H3zM3 13h18v7H3z']]
+const S=reactive({demo:false,view:params.get('view')||'canvas',authed:false,setup:false,
+ nodes:structuredClone(DEMO.nodes),edges:structuredClone(DEMO.edges),
+ missing:structuredClone(DEMO.missing),models:structuredClone(DEMO.models),
+ tasks:structuredClone(DEMO.tasks),approvals:structuredClone(DEMO.approvals),
+ memory:structuredClone(DEMO.memory),skills:structuredClone(DEMO.skills),
+ settings:structuredClone(DEMO.settings),metrics:structuredClone(DEMO.metrics),
+ system:structuredClone(DEMO.system),logs:[...DEMO.logs],selected:'n4',
+ chat:[{who:'agent',text:'我是主 agent。对话在这里，工作流在画布那边，互不混入。你说目标，我拆任务、派子 agent 串行跑，结论回这里。'},
+  {who:'user',text:'帮我把 refreshToken 轮换改好，先探索再改码，改之前让我批一下。'},
+  {who:'agent',text:'已拆成 8 节点工作流（画布可见）：规划→查资料/浏览器核实→代码探索→你审批→改码→测试→报告。'}],
+ browserEls:structuredClone(DEMO.browserEls),browserLog:['打开文档页（演示）','快照完成：8 个可交互元素已编号'],
+ browserUrl:'',browserErr:'',browserStatus:null,
+ browserSettings:{allow_private_hosts_text:'',allow_fake_ip:true,profile_dir:''},
+ backups:[],candidates:[],cron:[],templates:[],workflows:[],twofa:null,
+ kbDocs:structuredClone(DEMO.knowledge.docs),kbWiki:structuredClone(DEMO.knowledge.wiki),
+ kbCandidates:structuredClone(DEMO.knowledge.candidates),env:null,dsh:null,envBusy:false,dshPathInput:'',
+ workflowName:DEMO.workflowName})
+const toastMsg=ref('');let toastT
+function toast(m){toastMsg.value=m;clearTimeout(toastT);toastT=setTimeout(()=>toastMsg.value='',3400)}
+const modal=ref(null)
+const lease=computed(()=>S.system.lease||S.tasks.find(t=>t.status==='running')?.id||'空闲')
+const queueN=computed(()=>S.tasks.filter(t=>['queued','planning'].includes(t.status)).length)
+const curNode=computed(()=>S.tasks.find(t=>t.status==='running')?.title||'无')
+async function loadLive(){
+ S.missing=[];S.logs=[];S.browserEls=[];S.browserLog=[];S.backups=[];S.candidates=[]
+ S.cron=[];S.templates=[];S.workflows=[];S.metrics={};S.system={};S.models=[]
+ S.kbDocs=[];S.kbWiki=[];S.kbCandidates=[]
+ S.chat=[{who:'agent',text:'我是主 agent。说目标，我建任务串行派发子 agent，结论回这里；工作流在画布。'}]
+ const jobs=[
+  ['/api/tasks',d=>{const l=asList(d,'tasks');if(l)S.tasks=l}],
+  ['/api/approvals',d=>{const l=asList(d,'approvals');if(l)S.approvals=l}],
+  ['/api/settings/model',d=>{if(d&&(d.model||d.base_url)){S.settings={...S.settings,...(d.model||d)}
+    S.models=[{name:S.settings.model_name||'未配置',where:S.settings.base_url||'',
+     available:!!S.settings.model_name,refs:S.nodes.filter(n=>n.type==='llm').length}]}}],
+  ['/api/capabilities',d=>{S.skills=[...(asList(d,'skills')||[]),...(asList(d,'mcp')||[])]}],
+  ['/api/settings/browser',d=>{if(d?.browser)S.browserSettings={...S.browserSettings,...d.browser}}],
+  ['/api/browser/status',d=>{if(d)S.browserStatus=d}],
+  ['/api/memory',d=>{const l=asList(d,'memory')||asList(d,'items');if(l)S.memory=l
+    if(d&&Array.isArray(d.candidates))S.candidates=d.candidates}],
+  ['/api/system',d=>{if(d)S.system={...S.system,...d}}],
+  ['/api/env',d=>{if(d){S.env=d;S.dsh=d.dsh;
+   if(d.needs_dsh_prompt&&!sessionStorage.getItem('pa-dsh-prompted'))modal.value={kind:'dsh-wizard'}}}],
+  ['/api/metrics',d=>{if(d)S.metrics={...S.metrics,...d}}],
+  ['/api/backup',d=>{const l=asList(d,'backups')||asList(d,'snapshots');if(l)S.backups=l}],
+  ['/api/cron',d=>{const l=asList(d,'jobs')||asList(d,'cron');if(l)S.cron=l}],
+  ['/api/templates',d=>{const l=asList(d,'templates');if(l)S.templates=l}],
+  ['/api/knowledge',d=>applyKnowledge(d)],
+  ['/api/auth/2fa',d=>{if(d)S.twofa=d}],
+  ['/api/workflows',d=>{const l=asList(d,'workflows');if(l){S.workflows=l
+    if(l[0]&&Array.isArray(l[0].nodes)&&l[0].nodes.length){
+     S.workflowName=l[0].title||l[0].name||S.workflowName
+     S.nodes=l[0].nodes.map((n,i)=>({id:n.id||'n'+i,type:n.type||'llm',
+      name:n.name||n.title||n.id||'节点'+(i+1),x:n.x||40+i*300,y:n.y||160,
+      status:({succeeded:'completed',awaiting_approval:'waiting_approval',needs_approval:'waiting_approval',
+       pending:'queued',ready:'queued'})[n.status]||n.status||'queued',
+      objective:n.objective||n.prompt||n.config?.prompt||'',preset:n.preset||n.role||'',config:n.config||{},exposed:!!n.exposed,meta:n.meta||''}))
+     if(Array.isArray(l[0].edges))S.edges=l[0].edges}}}]]
+ await Promise.allSettled(jobs.map(async([p,fn])=>{try{const r=await api(p);if(r.ok)fn(r.data)}catch(e){}}))
+ const known=new Set(S.skills.filter(x=>x.approval==='已批准').map(x=>String(x.id).toLowerCase()))
+ const miss={}
+ S.nodes.forEach(n=>{if((n.type==='skill'||n.type==='mcp')&&n.preset&&!known.has(String(n.preset).toLowerCase()))
+  miss[n.type+':'+n.preset]={name:n.type+': '+n.preset,kind:n.type,
+   refs:(miss[n.type+':'+n.preset]?.refs||0)+1,source:'',version:''}})
+ S.missing=Object.values(miss)
+ try{const es=new EventSource('/api/events')
+  es.onmessage=ev=>{let label=String(ev.data).slice(0,160)
+   try{const e=JSON.parse(ev.data);label=(e.type||'event')+(e.workflow_id?' '+e.workflow_id:'')+(e.node_id?'/'+e.node_id:'')}catch(_){}
+   S.logs.push(new Date().toLocaleTimeString()+' '+label)}
+  es.onerror=()=>es.close()}catch(e){}}
+/* auth */
+const authForm=reactive({code:'',password:'',totp:'',err:''})
+async function doAuth(){
+ const r=S.setup?await api('/api/setup',{method:'POST',body:JSON.stringify({code:authForm.code.trim(),password:authForm.password})})
+  :await api('/api/login',{method:'POST',body:JSON.stringify({password:authForm.password,totp:authForm.totp.trim()})})
+ if(r.ok){S.authed=true;await loadLive()}else authForm.err=r.data?.error?.message||'失败（'+r.status+'）'}
+async function logout(){if(!S.demo)try{await api('/api/logout',{method:'POST',body:'{}'})}catch(e){}
+ S.authed=false}
+/* canvas actions */
+async function runWorkflow(){
+ if(S.demo){S.nodes.forEach(n=>{if(n.status==='queued')n.status='running'})
+  setTimeout(()=>S.nodes.forEach(n=>{if(n.status==='running')n.status='completed'}),1600)
+  return toast('演示运行：节点状态已模拟推进')}
+ const r=await api('/api/workflows',{method:'POST',body:JSON.stringify(
+  {title:S.workflowName,nodes:S.nodes,edges:S.edges})})
+ toast(r.ok?'工作流已提交'+(r.data?.id?'：'+r.data.id:''):(r.data?.error?.message||'提交失败'))
+ if(r.ok)loadLive()}
+async function installMissing(m){if(S.demo)return toast('演示模式不真装')
+ const r=await api('/api/capabilities/install',{method:'POST',body:JSON.stringify(m)})
+ toast(r.ok?'已注册为待审批，去 Skills-MCP 批准锁定哈希':(r.data?.error?.message||'安装失败'));loadLive()}
+async function makeMissing(m){
+ if(S.demo)return toast('演示：子 agent 将按契约现做，沙箱自测后进审批中心')
+ const r=await api('/api/tasks',{method:'POST',body:JSON.stringify({title:'现做能力 '+m.name,role:'coder',
+  objective:'按节点契约生成 '+m.name+'，沙箱自测通过后提交审批，未批准不得启用'})})
+ toast(r.ok?'已派子 agent 现做，完成后进审批中心':(r.data?.error?.message||'派发失败'));loadLive()}
+function loadExample(){S.nodes=structuredClone(DEMO.nodes);S.edges=structuredClone(DEMO.edges)
+ S.workflowName=DEMO.workflowName;toast('示例工作流已载入')}
+async function showTemplates(){
+ if(!S.demo&&!S.templates.length){const r=await api('/api/templates')
+  S.templates=asList(r.data,'templates')||[]}
+ modal.value={kind:'templates'}}
+async function runTemplate(t){
+ if(S.demo)return toast('演示：模板将先出人话预览，确认才运行')
+ const d=await api('/api/templates/'+encodeURIComponent(t.id))
+ const preview=d.data?.preview||t.description||''
+ if(!confirm('人话预览：\n'+preview+'\n\n确认运行？'))return
+ const params={};(d.data?.template?.params||[]).forEach(p=>{params[p.name]=prompt('参数 '+p.name,'')||''})
+ const r=await api('/api/templates/'+encodeURIComponent(t.id)+'/run',
+  {method:'POST',body:JSON.stringify({params})})
+ toast(r.ok?'模板已运行：'+(r.data?.id||''):(r.data?.error?.message||'运行失败'))
+ modal.value=null;loadLive()}
+/* chat */
+const chatInput=ref('')
+async function pollTask(id){for(let i=0;i<120;i++){await new Promise(r=>setTimeout(r,3000))
+ let r;try{r=await api('/api/tasks/'+encodeURIComponent(id))}catch(e){return}
+ if(!r.ok)return;const st=r.data?.task?.status
+ if(st==='waiting_approval'){S.chat.push({who:'agent',text:'任务等你审批，去审批中心看一眼。'});return}
+ if(['completed','failed','cancelled','unknown'].includes(st)){
+  S.chat.push({who:'agent',text:r.data?.result?.summary||r.data?.task?.action||st});loadLive();return}}}
+async function sendChat(){const text=chatInput.value.trim();if(!text)return
+ chatInput.value='';S.chat.push({who:'user',text})
+ if(S.demo){setTimeout(()=>S.chat.push({who:'agent',text:'演示：已建任务串行派发，结论会回这里。'}),600);return}
+ const r=await api('/api/tasks',{method:'POST',body:JSON.stringify(
+  {title:text.slice(0,60),objective:text,source:'chat'})})
+ if(r.ok&&r.data?.id){S.chat.push({who:'agent',text:'已建任务 '+r.data.id+'，串行排队中…'});pollTask(r.data.id)}
+ else S.chat.push({who:'agent',text:r.data?.error?.message||'建任务失败'})}
+async function chatTemplate(goal){
+ if(S.demo)return toast('演示：一句话生成工作流 = 选模板+填槽+预览确认')
+ const r=await api('/api/workflows/text2workflow',{method:'POST',body:JSON.stringify({text:goal})})
+ if(!r.ok)return toast(r.data?.error?.message||'生成失败')
+ const d=r.data
+ if(d.missing?.length)return toast('还缺参数：'+d.missing.join('、'))
+ if(!confirm('模板 '+(d.template_id||'')+'（置信 '+(d.confidence??'')+'）\n'+(d.preview||'')+'\n\n确认运行？'))return
+ const rr=await api('/api/workflows/text2workflow',{method:'POST',
+  body:JSON.stringify({text:goal,confirm:true})})
+ toast(rr.ok?'已运行：'+(rr.data?.id||''):(rr.data?.error?.message||'运行失败'));loadLive()}
+/* tasks / approvals */
+async function cancelTask(t){t.status='cancelled'
+ if(!S.demo)await api(`/api/tasks/${encodeURIComponent(t.id)}/cancel`,{method:'POST',body:'{}'})}
+async function retryTask(t){if(S.demo)return toast('演示重试')
+ const r=await api(`/api/tasks/${encodeURIComponent(t.id)}/retry`,{method:'POST',body:'{}'})
+ toast(r.ok?'已缩小范围重试：'+(r.data?.id||''):'重试失败');loadLive()}
+async function decide(a,ok){
+ if(S.demo){S.approvals=S.approvals.filter(x=>x.id!==a.id);return toast(ok?'已批准（演示）':'已拒绝（演示）')}
+ let r=await api(`/api/approvals/${encodeURIComponent(a.id)}/${ok?'approve':'reject'}`,{method:'POST',body:'{}'})
+ if(!r.ok)r=await api('/api/approve',{method:'POST',body:JSON.stringify({approval_id:a.id,ok})})
+ toast(r.ok?(ok?'已批准':'已拒绝'):(r.data?.error?.message||'操作失败'));loadLive()}
+/* memory */
+const memQ=ref(''),memForm=reactive({key:'',value:''})
+async function addMemory(){if(!memForm.key.trim())return
+ const item={id:'m'+Date.now().toString(36),key:memForm.key,value:memForm.value,updated:'刚刚',source:'手动'}
+ S.memory.unshift(item);memForm.key='';memForm.value=''
+ if(!S.demo)await api('/api/memory',{method:'POST',body:JSON.stringify(item)})}
+async function delMemory(m){S.memory=S.memory.filter(x=>x.id!==m.id)
+ if(!S.demo){await api('/api/memory/'+encodeURIComponent(m.id),{method:'DELETE'});loadLive()}}
+async function candDecide(c,ok){
+ let r=await api(`/api/memory/candidates/${encodeURIComponent(c.id)}/${ok?'confirm':'reject'}`,
+  {method:'POST',body:'{}'})
+ if(!r.ok&&ok&&confirm('与旧记忆冲突，强制覆盖？'))
+  r=await api(`/api/memory/candidates/${encodeURIComponent(c.id)}/confirm`,
+   {method:'POST',body:JSON.stringify({force:true})})
+ toast(r.ok?'已处理':(r.data?.error?.message||'失败'));loadLive()}
+/* knowledge / wiki */
+function applyKnowledge(d){if(!d)return
+ if(Array.isArray(d.docs))S.kbDocs=d.docs
+ if(Array.isArray(d.wiki))S.kbWiki=d.wiki
+ if(Array.isArray(d.candidates))S.kbCandidates=d.candidates}
+async function refreshKnowledge(){if(S.demo)return
+ const r=await api('/api/knowledge');if(r.ok)applyKnowledge(r.data)}
+const tagList=t=>Array.isArray(t)?t:(t?String(t).split(/[,，]/).map(x=>x.trim()).filter(Boolean):[])
+const splitTags=s=>String(s||'').split(/[,，]/).map(x=>x.trim()).filter(Boolean)
+const chunkCount=d=>Array.isArray(d.chunks)?d.chunks.length:(d.chunks??d.chunk_count??d.chunks_count??'—')
+const kbQ=ref(''),kbHits=ref([]),kbSearching=ref(false)
+const kbImport=reactive({title:'',source:'',category:'',tags:'',content:'',content_base64:'',fileName:''})
+const wikiForm=reactive({id:'',title:'',category:'',tags:'',content:''})
+const wikiCat=ref(''),wikiTag=ref('')
+const wikiCats=computed(()=>[...new Set(S.kbWiki.map(w=>w.category).filter(Boolean))])
+const wikiTags=computed(()=>[...new Set(S.kbWiki.flatMap(w=>tagList(w.tags)))])
+const wikiShown=computed(()=>S.kbWiki.filter(w=>
+ (!wikiCat.value||w.category===wikiCat.value)&&(!wikiTag.value||tagList(w.tags).includes(wikiTag.value))))
+async function kbFile(ev){const f=ev.target.files[0];if(!f)return
+ kbImport.fileName=f.name;kbImport.source=f.name
+ if(!kbImport.title)kbImport.title=f.name.replace(/\.[^.]+$/,'')
+ if(/\.pdf$/i.test(f.name)){const buf=new Uint8Array(await f.arrayBuffer());let bin=''
+  for(let i=0;i<buf.length;i+=0x8000)bin+=String.fromCharCode(...buf.subarray(i,i+0x8000))
+  kbImport.content_base64=btoa(bin);kbImport.content=''}
+ else{kbImport.content=await f.text();kbImport.content_base64=''}
+ toast('已读取文件 '+f.name)}
+async function kbDoImport(){
+ if(!kbImport.title.trim())return toast('先填标题')
+ if(!kbImport.content.trim()&&!kbImport.content_base64)return toast('粘贴文本或选择 txt/md/pdf 文件')
+ const payload={title:kbImport.title.trim(),source:kbImport.source||kbImport.fileName||'手动导入',
+  category:kbImport.category.trim(),tags:splitTags(kbImport.tags)}
+ if(kbImport.content_base64)payload.content_base64=kbImport.content_base64
+ else payload.content=kbImport.content
+ if(S.demo){S.kbDocs.unshift({id:'kb'+Date.now().toString(36),...payload,
+   chunks:Math.max(1,Math.ceil((payload.content||'').length/500)),content:payload.content||''})
+  toast('已导入（演示）')}
+ else{const r=await api('/api/knowledge/import',{method:'POST',body:JSON.stringify(payload)})
+  if(!r.ok)return toast(r.data?.error?.message||'导入失败')
+  toast('已导入并切块');await refreshKnowledge()}
+ Object.assign(kbImport,{title:'',source:'',category:'',tags:'',content:'',content_base64:'',fileName:''})}
+async function kbDelDoc(d){if(!confirm('删除文档「'+d.title+'」及其全部块？'))return
+ if(S.demo){S.kbDocs=S.kbDocs.filter(x=>x.id!==d.id);return toast('已删除（演示）')}
+ const r=await api('/api/knowledge/'+encodeURIComponent(d.id),{method:'DELETE'})
+ toast(r.ok?'已删除':(r.data?.error?.message||'删除失败'));if(r.ok)refreshKnowledge()}
+async function kbSearch(){const q=kbQ.value.trim();if(!q)return kbHits.value=[]
+ kbSearching.value=true
+ try{
+  if(S.demo){const pool=[...S.kbDocs.map(d=>({doc_id:d.id,title:d.title,source:d.source,chunk:0,text:d.content||''})),
+    ...S.kbWiki.map(w=>({doc_id:w.id,title:w.title,source:'Wiki',chunk:0,text:w.content||''}))]
+   kbHits.value=pool.filter(h=>(h.title+h.text).includes(q))
+    .map(h=>({...h,score:1,text:h.text.slice(0,220)}))}
+  else{const r=await api('/api/knowledge/search?q='+encodeURIComponent(q)+'&top_k=10')
+   kbHits.value=r.ok?(r.data?.hits||[]):[]
+   if(!r.ok)toast(r.data?.error?.message||'搜索失败')}
+ }finally{kbSearching.value=false}}
+function wikiEdit(w){Object.assign(wikiForm,{id:w.id,title:w.title||'',category:w.category||'',
+ tags:tagList(w.tags).join(','),content:w.content||''})}
+function wikiReset(){Object.assign(wikiForm,{id:'',title:'',category:'',tags:'',content:''})}
+async function wikiSave(){if(!wikiForm.title.trim())return toast('先填 Wiki 标题')
+ const payload={title:wikiForm.title.trim(),category:wikiForm.category.trim(),
+  tags:splitTags(wikiForm.tags),content:wikiForm.content}
+ if(S.demo){if(wikiForm.id){const w=S.kbWiki.find(x=>x.id===wikiForm.id);if(w)Object.assign(w,payload)}
+  else S.kbWiki.unshift({id:'w'+Date.now().toString(36),...payload})
+  toast('已保存（演示）');return wikiReset()}
+ const r=wikiForm.id
+  ?await api('/api/wiki/'+encodeURIComponent(wikiForm.id),{method:'PUT',body:JSON.stringify(payload)})
+  :await api('/api/wiki',{method:'POST',body:JSON.stringify(payload)})
+ toast(r.ok?'已保存':(r.data?.error?.message||'保存失败'))
+ if(r.ok){wikiReset();refreshKnowledge()}}
+async function wikiDel(w){if(!confirm('删除 Wiki 条目「'+w.title+'」？'))return
+ if(S.demo){S.kbWiki=S.kbWiki.filter(x=>x.id!==w.id);return toast('已删除（演示）')}
+ const r=await api('/api/wiki/'+encodeURIComponent(w.id),{method:'DELETE'})
+ toast(r.ok?'已删除':(r.data?.error?.message||'删除失败'));if(r.ok)refreshKnowledge()}
+async function kbCandDecide(c,ok){
+ if(S.demo){S.kbCandidates=S.kbCandidates.filter(x=>x.id!==c.id)
+  if(ok)S.kbWiki.unshift({id:'w'+Date.now().toString(36),title:c.title,category:c.category||'',
+   tags:tagList(c.tags),content:c.content||''})
+  return toast(ok?'已确认写入 Wiki（演示）':'已丢弃（演示）')}
+ const r=await api(`/api/wiki/candidates/${encodeURIComponent(c.id)}/${ok?'confirm':'reject'}`,
+  {method:'POST',body:'{}'})
+ toast(r.ok?(ok?'已确认写入 Wiki':'已丢弃'):(r.data?.error?.message||'操作失败'))
+ if(r.ok)refreshKnowledge()}
+/* settings */
+const setForm=reactive({api_key:'',clear_api_key:false})
+const setPayload=()=>({base_url:S.settings.base_url,model_name:S.settings.model_name,
+ api_key:setForm.api_key,clear_api_key:setForm.clear_api_key,
+ temperature:+S.settings.temperature,max_input_tokens:+S.settings.max_input_tokens,
+ max_output_tokens:+S.settings.max_output_tokens,request_timeout_ms:+S.settings.request_timeout_ms})
+async function saveSettings(){if(S.demo)return toast('演示：保存后立即生效，不用重启')
+ const r=await api('/api/settings/model',{method:'PUT',body:JSON.stringify(setPayload())})
+ toast(r.ok?'已保存，立即生效':(r.data?.error?.message||'保存失败'))
+ if(r.ok){setForm.api_key='';loadLive()}}
+async function testSettings(){if(S.demo)return toast('演示：测试连接只查 /models，不生成')
+ const r=await api('/api/settings/model/test',{method:'POST',body:JSON.stringify(setPayload())})
+ const t=r.data?.test
+ toast(t?(t.ok?`连接正常 · ${t.latency_ms}ms · 模型${t.model_available?'可用':'不在列表'}`:(t.error||t.hint||'连接失败'))
+  :(r.data?.error?.message||'测试失败'))}
+/* skills */
+async function toggleSkill(s){if(s.enabled&&s.approval!=='已批准'){s.enabled=false;return toast('未批准不能启用，先批准锁定哈希')}
+ if(S.demo)return
+ const r=await api(`/api/capabilities/${encodeURIComponent(s.id)}/toggle`,
+  {method:'POST',body:JSON.stringify({enabled:s.enabled})})
+ if(!r.ok){s.enabled=!s.enabled;toast('切换失败')}}
+async function skillDecide(s,ok){if(S.demo){s.approval=ok?'已批准':'已拒绝';return}
+ const r=await api(`/api/capabilities/${encodeURIComponent(s.id)}/${ok?'approve':'reject'}`,{method:'POST',body:'{}'})
+ toast(r.ok?'已处理':'失败');loadLive()}
+/* browser */
+const shot=ref('')
+/* Mirror of backend NormalizeNavigationURL: bare domains get
+   https:// (localhost/private get http://), empty/garbage gets an
+   actionable hint instead of a bare browser_bad_url. */
+function normalizeBrowserUrl(raw){
+ let v=(raw||'').trim().replace(/^["'<>`]+|["'<>`]+$/g,'').trim()
+ if(!v)return{err:'URL 为空：请输入域名或完整地址，例如 example.com 或 https://example.com（无协议会自动补 https://）'}
+ if(v==='about:blank')return{url:v}
+ if(/\s/.test(v))return{err:'URL 含空格，不是有效地址：请输入域名或完整地址，例如 example.com'}
+ if(v.startsWith('//'))v='https:'+v
+ else{const m=v.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/)
+  if(m){const scheme=m[1].toLowerCase(),rest=m[2]
+   if(scheme!=='http'&&scheme!=='https'){
+    if(scheme.includes('.')||/^\d{1,5}([/?#]|$)/.test(rest))
+     v=(/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(scheme)?'http':'https')+'://'+v
+    else return{err:'不允许 '+scheme+': 协议（仅 http/https）：直接输入域名即可，例如 example.com'}}}
+  else{const host=v.split(/[/?#]/)[0].split(':')[0].toLowerCase()
+   v=((host==='localhost'||host.endsWith('.local')||/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host))?'http':'https')+'://'+v}}
+ let u;try{u=new URL(v)}catch(e){return{err:'无法解析 URL：请输入域名或完整地址，例如 example.com 或 https://example.com'}}
+ if(!u.hostname||(u.hostname!=='localhost'&&!u.hostname.includes('.')&&!/^\d+\.\d+\.\d+\.\d+$/.test(u.hostname)))
+  return{err:'缺少完整域名：请输入例如 example.com（本机服务可用 localhost:端口）'}
+ return{url:u.toString()}}
+async function navigate(){const n=normalizeBrowserUrl(S.browserUrl)
+ if(n.err){S.browserErr=n.err;toast(n.err);return}
+ S.browserErr='';S.browserUrl=n.url
+ if(S.demo){S.browserLog.push('打开 '+n.url+'（演示）');return}
+ const r=await api('/api/browser/navigate',{method:'POST',body:JSON.stringify({url:n.url})})
+ const els=r.data?.snapshot?.elements
+ if(els)S.browserEls=els
+ if(!r.ok){S.browserErr=r.data?.error?.message||'导航失败';toast(S.browserErr)}
+ S.browserLog.push(r.ok?'打开 '+n.url:(r.data?.error?.message||'导航失败'))
+ const st=await api('/api/browser/status');if(st.ok)S.browserStatus=st.data}
+async function saveBrowserSettings(){
+ if(S.demo)return toast('演示：保存后立即生效，不用重启')
+ const r=await api('/api/settings/browser',{method:'PUT',body:JSON.stringify({
+  allow_private_hosts:S.browserSettings.allow_private_hosts_text,
+  allow_fake_ip:!!S.browserSettings.allow_fake_ip})})
+ if(r.ok&&r.data?.browser)S.browserSettings={...S.browserSettings,...r.data.browser}
+ toast(r.ok?'浏览器设置已保存，立即生效':(r.data?.error?.message||'保存失败'))}
+async function clickEl(e){S.browserLog.push('点击 ['+e.n+'] '+e.text)
+ if(S.demo)return
+ const r=await api('/api/browser/action',{method:'POST',
+  body:JSON.stringify({tool:'click',args:{ref:e.n},approved:false})})
+ if(r.data?.snapshot?.elements)S.browserEls=r.data.snapshot.elements
+ if(!r.ok)S.browserLog.push(r.data?.error?.message||'动作失败（可能需审批）')}
+const shotCoord=ref('')
+async function screenshot(grid){if(S.demo)return toast('演示截图：真机点此抓一张，不推流')
+ const r=await fetch('/api/browser/screenshot'+(grid?'?grid=1':''))
+ if(r.ok){shot.value=URL.createObjectURL(await r.blob());shotCoord.value=grid?'网格截图：每 100px 一格，坐标为视口 CSS 像素，悬停图片看坐标':''}
+ else toast('截图失败')}
+function shotMove(ev){const img=ev.currentTarget,r=img.getBoundingClientRect()
+ const x=Math.round((ev.clientX-r.left)/r.width*img.naturalWidth)
+ const y=Math.round((ev.clientY-r.top)/r.height*img.naturalHeight)
+ shotCoord.value='坐标 x='+x+' y='+y+'（图片 '+img.naturalWidth+'×'+img.naturalHeight+'）'}
+/* system */
+async function backupNow(kind){if(S.demo)return toast('演示备份')
+ const r=await api('/api/backup',{method:'POST',body:JSON.stringify({kind})})
+ toast(r.ok?'快照已建：'+(r.data?.backup?.id||''):'备份失败');loadLive()}
+async function restore(b){if(!confirm('恢复到此快照？恢复前会自动快照当前状态，恢复后需重启。'))return
+ if(S.demo)return toast('演示恢复')
+ const r=await api('/api/backup/'+encodeURIComponent(b.id||b)+'/restore',
+  {method:'POST',body:JSON.stringify({confirm:true})})
+ toast(r.ok?'已恢复，请重启服务':'恢复失败');loadLive()}
+const cronForm=reactive({expr:'0 9 * * *',objective:''})
+async function addCron(){if(S.demo)return toast('演示定时任务')
+ const r=await api('/api/cron',{method:'POST',body:JSON.stringify({...cronForm,enabled:true})})
+ toast(r.ok?'已添加':'添加失败');loadLive()}
+async function cronToggle(c){c.enabled=!c.enabled
+ if(!S.demo){await api('/api/cron/'+encodeURIComponent(c.id)+'/toggle',
+  {method:'POST',body:JSON.stringify({enabled:c.enabled})});loadLive()}}
+async function cronDel(c){if(!S.demo)await api('/api/cron/'+encodeURIComponent(c.id),{method:'DELETE'});loadLive()}
+async function enroll2fa(){if(S.demo)return toast('演示 2FA')
+ const r=await api('/api/auth/2fa/enroll',{method:'POST',body:'{}'})
+ if(r.data?.secret){const code=prompt('把密钥加入验证器后输入 6 位码确认：\n'+r.data.secret)
+  if(code){const rr=await api('/api/auth/2fa/confirm',{method:'POST',body:JSON.stringify({code})})
+   alert('恢复码（只显示一次）：\n'+(rr.data?.recovery_codes||[]).join('\n'));loadLive()}}}
+async function revokeRemote(){if(S.demo)return toast('演示撤销')
+ const r=await api('/api/auth/sessions/revoke-remote',{method:'POST',body:'{}'})
+ toast('已撤销远程会话 '+(r.data?.revoked??0)+' 个')}
+/* env wizard + dsh supervision */
+const DSH_ST={running:'运行中',starting:'启动中',restarting:'重启中',not_found:'未找到',
+ failed:'失败',disabled:'已关闭自动拉起',stopped:'已停止',direct:'降级直连模式'}
+const ENV_ST={ok:'正常',warn:'警告',missing:'缺失',error:'异常'}
+async function loadEnv(){if(S.demo)return
+ const r=await api('/api/env');if(r.ok){S.env=r.data;S.dsh=r.data.dsh;if(document.activeElement?.id!=='dsh-path-input')S.dshPathInput=r.data.dsh?.manual_path||''}}
+async function envFix(it){if(S.demo)return toast('演示模式不真修')
+ S.envBusy=true
+ const r=await api('/api/env/fix',{method:'POST',body:JSON.stringify({id:it.id})})
+ toast(r.ok?(r.data?.message||'已补全'):(r.data?.error?.message||'补全失败'))
+ S.envBusy=false;loadEnv()}
+async function dshDownload(){sessionStorage.setItem('pa-dsh-prompted','1');modal.value=null
+ if(S.demo)return toast('演示模式不真下载')
+ const r=await api('/api/dsh/install',{method:'POST',body:JSON.stringify({confirm:true})})
+ toast(r.ok?'开始下载 dsh 固定版，校验哈希后装到 data/tools/dsh':'启动下载失败')
+ S.view='env';pollInstall()}
+async function dshDecline(){sessionStorage.setItem('pa-dsh-prompted','1');modal.value=null
+ if(S.demo)return toast('演示：降级直连模式')
+ const r=await api('/api/dsh/decline',{method:'POST',body:'{}'})
+ toast(r.ok?'已进入降级直连模式（子 agent 不可用）':'操作失败');loadEnv()}
+async function pollInstall(){for(let i=0;i<120;i++){await new Promise(r=>setTimeout(r,3000))
+  await loadEnv();const ins=S.env?.install
+  if(ins&&!ins.running){toast(ins.done?'dsh 已安装并自动拉起':('dsh 下载失败：'+(ins.error||'')));return}}}
+async function dshAutoStart(on){if(S.demo){if(S.dsh)S.dsh.auto_start=on;return toast('演示开关')}
+ const r=await api('/api/dsh/auto-start',{method:'POST',body:JSON.stringify({enabled:on})})
+ toast(r.ok?(on?'已开启自动拉起':'已关闭自动拉起，dsh 已停止'):'设置失败');loadEnv()}
+async function dshSavePath(){if(S.demo)return toast('演示模式不真保存')
+ S.envBusy=true
+ const r=await api('/api/dsh/path',{method:'POST',body:JSON.stringify({path:S.dshPathInput.trim()})})
+ S.envBusy=false
+ if(r.ok){toast(S.dshPathInput.trim()?('dsh 路径已验证并保存：'+r.data.path+' · '+(r.data.version||'')):'已清除手动路径，恢复自动检测');sessionStorage.setItem('pa-dsh-prompted','1')}
+ else toast(r.data?.error?.message||'路径验证失败')
+ loadEnv()}
+onMounted(async()=>{
+ if(params.get('view')==='login'||params.get('view')==='setup'){
+  S.setup=params.get('view')==='setup';return}
+ if(params.get('demo')==='1'||location.protocol==='file:'){S.demo=true;S.authed=true;return}
+ try{const me=await api('/api/me')
+  if(me.ok){S.authed=true;await loadLive()}
+  else if(me.data?.error?.code==='setup_required')S.setup=true
+ }catch(e){S.demo=true;S.authed=true}})
+const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
+</script>
+<template>
+<div v-if="!S.authed" class="authwrap">
+ <div class="card authcard">
+  <div class="logo" style="text-align:left">Private<small>AGENT</small></div>
+  <h2 style="margin:6px 0 4px">{{S.setup?'首次初始化':'登录'}}</h2>
+  <p class="muted small">{{S.setup?'输入数据目录 setup-code.txt 里的一次性码，设置你的密码。':'本地控制台，密码只在本机校验。'}}</p>
+  <div v-if="S.setup" class="field"><label>{{t('一次性码')}}</label><input class="inp" v-model="authForm.code"></div>
+  <div class="field"><label>{{t('密码')}}</label><input class="inp" type="password" v-model="authForm.password" @keyup.enter="doAuth"></div>
+  <div v-if="!S.setup" class="field"><label>TOTP（已启用 2FA 时填）</label><input class="inp num" v-model="authForm.totp"></div>
+  <p v-if="authForm.err" style="color:var(--err)">{{authForm.err}}</p>
+  <button class="btn primary" style="width:100%" @click="doAuth">{{S.setup?'设置密码并进入':'登录'}}</button>
+ </div>
+</div>
+<div v-else class="shell">
+ <nav class="rail">
+  <div class="logo">Private<small>AGENT</small></div>
+  <button v-for="[id,label,icon] in NAV" :key="id" class="navbtn" :class="{on:S.view===id}" @click="S.view=id">
+   <svg viewBox="0 0 24 24"><path :d="icon"/></svg>{{t(label)}}
+   <span v-if="id==='approvals'&&S.approvals.length" class="badge-n num">{{S.approvals.length}}</span>
+   <span v-if="id==='knowledge'&&S.kbCandidates.length" class="badge-n num">{{S.kbCandidates.length}}</span>
+  </button>
+ </nav>
+ <div class="main">
+  <header class="topbar"><h1>{{t(NAV.find(n=>n[0]===S.view)?.[1]||'')}}</h1>
+   <span v-if="S.demo" class="chip warn">{{t('演示数据模式')}}</span><div class="sp"></div>
+   <button class="btn sm" @click="setTheme(theme==='dark'?'light':'dark')">{{t(theme==='dark'?'浅色模式':'深色模式')}}</button>
+   <button class="btn sm" @click="logout">{{t('退出登录')}}</button></header>
+
+  <Canvas v-if="S.view==='canvas'" :nodes="S.nodes" :edges="S.edges" :selected="S.selected"
+   :missing="S.missing" :models="S.models" :demo="S.demo"
+   @update:nodes="v=>S.nodes=v" @update:edges="v=>S.edges=v" @select="id=>S.selected=id"
+   @run="runWorkflow" @toast="toast" @install="installMissing" @make="makeMissing"
+   @templates="showTemplates" @example="loadExample"/>
+
+  <div v-else class="content">
+   <!-- chat -->
+   <div v-if="S.view==='chat'" class="chatwrap">
+    <div class="msgs">
+     <div v-for="(m,i) in S.chat" :key="i" class="msg" :class="m.who">
+      <div class="who">{{m.who==='agent'?'主 agent':'你'}}</div><div class="bubble">{{m.text}}</div></div>
+    </div>
+    <div class="composer card">
+     <textarea class="inp" v-model="chatInput" placeholder="说目标即可，例如：调研 X 并写报告 / 探索→改码→验证…（Enter 发送）"
+      @keyup.enter.exact.prevent="sendChat"></textarea>
+     <div class="row" style="margin-top:10px">
+      <button v-for="g in ['调研并汇总','探索→改码→验证','浏览器采集→整理','审查→修复→复验']" :key="g"
+       class="btn sm" @click="chatTemplate(g)">模板：{{g}}</button>
+      <div style="flex:1"></div><button class="btn primary" @click="sendChat">{{t('发送')}}</button></div>
+     <p class="muted small">{{t('一句话生成工作流 = 选模板 + 填槽 + 人话预览，你确认后才运行。')}}</p>
+    </div>
+   </div>
+   <!-- tasks -->
+   <div v-else-if="S.view==='tasks'" class="grid">
+    <div v-for="tk in S.tasks" :key="tk.id" class="card row">
+     <div style="flex:1;min-width:220px"><b>{{tk.title}}</b>
+      <div class="muted small num">{{tk.id}} · {{tk.role}} · {{tk.elapsed}} · {{tk.tokens}} tok</div>
+      <div class="small">{{tk.action}}</div></div>
+     <span class="chip" :class="stChip(tk.status)[1]">{{stChip(tk.status)[0]}}</span>
+     <button v-if="['queued','running','planning'].includes(tk.status)" class="btn sm" @click="cancelTask(tk)">{{t('取消')}}</button>
+     <button v-if="tk.status==='failed'" class="btn sm" @click="retryTask(tk)">{{t('缩小范围重试')}}</button>
+    </div>
+    <p v-if="!S.tasks.length" class="muted">{{t('暂无任务，去对话中心说个目标。')}}</p>
+   </div>
+   <!-- approvals -->
+   <div v-else-if="S.view==='approvals'" class="grid c2">
+    <div v-for="a in S.approvals" :key="a.id" class="card">
+     <h3>{{a.title}}</h3><div class="muted small num">{{a.id}} · {{a.task}} · {{a.role}}</div>
+     <p class="small"><b>{{t('范围')}}</b> {{a.scope}}<br><b>{{t('预算')}}</b> {{a.budget}}</p><p class="small">{{a.detail}}</p>
+     <div class="row"><button class="btn primary" @click="decide(a,true)">{{t('批准一次')}}</button>
+      <button class="btn" @click="decide(a,false)">{{t('拒绝')}}</button></div>
+    </div>
+    <p v-if="!S.approvals.length" class="muted">{{t('没有待审批。审批挂起不占模型租约、不堵队列。')}}</p>
+   </div>
+   <!-- memory -->
+   <div v-else-if="S.view==='memory'">
+    <div class="card" style="margin-bottom:14px"><h3>{{t('新增记忆')}}</h3>
+     <div class="row"><input class="inp" style="flex:1" v-model="memForm.key" placeholder="键">
+      <input class="inp" style="flex:2" v-model="memForm.value" placeholder="值">
+      <button class="btn primary" @click="addMemory">{{t('记住')}}</button></div></div>
+    <div v-if="S.candidates.length" class="card" style="margin-bottom:14px"><h3>{{t('候选记忆（确认才写入）')}}</h3>
+     <div v-for="c in S.candidates" :key="c.id" class="row" style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <div style="flex:1"><b>{{c.key}}</b><div class="small">{{c.value}}</div></div>
+      <button class="btn sm primary" @click="candDecide(c,true)">{{t('确认')}}</button>
+      <button class="btn sm" @click="candDecide(c,false)">{{t('丢弃')}}</button></div></div>
+    <input class="inp" v-model="memQ" placeholder="搜索记忆…" style="margin-bottom:14px">
+    <div class="grid c2">
+     <div v-for="m in S.memory.filter(m=>!memQ||(m.key+m.value).includes(memQ))" :key="m.id" class="card">
+      <div class="row"><b style="flex:1">{{m.key}}</b><span class="muted small">{{m.updated}} · {{m.source}}</span></div>
+      <p class="small">{{m.value}}</p>
+      <button class="btn sm" @click="delMemory(m)">{{t('删除')}}</button></div>
+    </div>
+   </div>
+   <!-- knowledge / wiki -->
+   <div v-else-if="S.view==='knowledge'">
+    <div class="card" style="margin-bottom:14px"><h3>{{t('全文搜索')}}</h3>
+     <div class="row"><input class="inp" style="flex:1" v-model="kbQ"
+       placeholder="搜文档块与 Wiki 条目…" @keyup.enter="kbSearch">
+      <button class="btn primary" :disabled="kbSearching" @click="kbSearch">{{kbSearching?'搜索中…':'搜索'}}</button></div>
+     <div v-for="(h,i) in kbHits" :key="i" style="padding:10px 0;border-bottom:1px solid var(--line)">
+      <div class="row"><b>{{h.title}}</b><span class="chip">{{h.source||'—'}}</span>
+       <span class="muted small num">块 {{h.chunk??'—'}}<span v-if="h.score!=null"> · 分 {{(+h.score).toFixed(3)}}</span></span></div>
+      <p class="small" style="margin:6px 0 0;white-space:pre-wrap">{{h.text}}</p></div>
+     <p v-if="kbQ&&!kbHits.length&&!kbSearching" class="muted small">{{t('无命中（或尚未搜索）。')}}</p></div>
+    <div class="grid" style="margin-bottom:14px;grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">
+     <div class="card"><h3>{{t('导入文档')}}</h3>
+      <div class="field"><label>{{t('标题')}}</label><input class="inp" v-model="kbImport.title" placeholder="文档标题"></div>
+      <div class="row">
+       <div class="field" style="flex:1"><label>{{t('分类')}}</label><input class="inp" v-model="kbImport.category" placeholder="如 产品 / 运维"></div>
+       <div class="field" style="flex:1"><label>标签（逗号分隔）</label><input class="inp" v-model="kbImport.tags" placeholder="手册,入门"></div>
+       <div class="field" style="flex:1"><label>{{t('来源')}}</label><input class="inp" v-model="kbImport.source" placeholder="文件名 / URL / 手动"></div>
+      </div>
+      <div class="field"><label>{{t('文件（txt / md / pdf）')}}</label>
+       <input class="inp" type="file" accept=".txt,.md,.pdf,text/plain,text/markdown,application/pdf" @change="kbFile">
+       <p v-if="kbImport.fileName" class="muted small">已选 {{kbImport.fileName}}{{kbImport.content_base64?'（PDF 将以 base64 上传，后端提取文本）':'（文本已读入下方，可编辑）'}}</p></div>
+      <div class="field"><label>{{t('或粘贴文本')}}</label>
+       <textarea class="inp" rows="6" v-model="kbImport.content" placeholder="粘贴要入库的文本，导入后自动切块…"></textarea></div>
+      <button class="btn primary" @click="kbDoImport">{{t('导入并切块')}}</button></div>
+     <div class="card"><h3>{{t('候选区（确认才写入 Wiki）')}}</h3>
+      <div v-for="c in S.kbCandidates" :key="c.id" style="padding:10px 0;border-bottom:1px solid var(--line)">
+       <div class="row"><b style="flex:1">{{c.title}}</b>
+        <span v-if="c.category" class="chip info">{{c.category}}</span>
+        <span v-for="tag in tagList(c.tags)" :key="tag" class="chip">{{tag}}</span></div>
+       <div v-if="c.source" class="muted small">来源：{{c.source}}</div>
+       <p class="small" style="white-space:pre-wrap">{{c.content}}</p>
+       <div class="row"><button class="btn sm primary" @click="kbCandDecide(c,true)">{{t('确认写入')}}</button>
+        <button class="btn sm" @click="kbCandDecide(c,false)">{{t('丢弃')}}</button></div></div>
+      <p v-if="!S.kbCandidates.length" class="muted small">{{t('暂无候选。对话/任务沉淀出的条目会先到这里，你确认后才进 Wiki。')}}</p></div>
+    </div>
+    <div class="card" style="margin-bottom:14px"><h3>文档库（{{S.kbDocs.length}}）</h3>
+     <div v-for="d in S.kbDocs" :key="d.id" class="row" style="padding:10px 0;border-bottom:1px solid var(--line)">
+      <div style="flex:1;min-width:200px"><b>{{d.title}}</b>
+       <div class="muted small">来源：{{d.source||'—'}}<span v-if="d.category"> · {{d.category}}</span></div></div>
+      <span v-for="tag in tagList(d.tags)" :key="tag" class="chip">{{tag}}</span>
+      <span class="chip num">{{chunkCount(d)}} 块</span>
+      <button class="btn sm" @click="kbDelDoc(d)">{{t('删除')}}</button></div>
+     <p v-if="!S.kbDocs.length" class="muted small">{{t('还没有文档，在上方导入 txt/md/pdf 或粘贴文本。')}}</p></div>
+    <div class="card" style="margin-bottom:14px"><h3>{{wikiForm.id?'编辑 Wiki 条目':'新建 Wiki 条目'}}</h3>
+     <div class="row">
+      <div class="field" style="flex:2"><label>{{t('标题')}}</label><input class="inp" v-model="wikiForm.title"></div>
+      <div class="field" style="flex:1"><label>{{t('分类')}}</label><input class="inp" v-model="wikiForm.category"></div>
+      <div class="field" style="flex:1"><label>标签（逗号分隔）</label><input class="inp" v-model="wikiForm.tags"></div>
+     </div>
+     <div class="field"><label>{{t('内容')}}</label><textarea class="inp" rows="5" v-model="wikiForm.content"></textarea></div>
+     <div class="row"><button class="btn primary" @click="wikiSave">{{wikiForm.id?'保存修改':'新建条目'}}</button>
+      <button v-if="wikiForm.id" class="btn" @click="wikiReset">{{t('取消编辑')}}</button></div></div>
+    <div class="row" style="margin-bottom:14px">
+     <b>Wiki 条目（{{wikiShown.length}}/{{S.kbWiki.length}}）</b><div style="flex:1"></div>
+     <select class="inp" style="width:170px" v-model="wikiCat">
+      <option value="">{{t('全部分类')}}</option><option v-for="c in wikiCats" :key="c" :value="c">{{c}}</option></select>
+     <select class="inp" style="width:170px" v-model="wikiTag">
+      <option value="">{{t('全部标签')}}</option><option v-for="tag in wikiTags" :key="tag" :value="tag">{{tag}}</option></select>
+    </div>
+    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))">
+     <div v-for="w in wikiShown" :key="w.id" class="card">
+      <div class="row"><b style="flex:1">{{w.title}}</b>
+       <span v-if="w.category" class="chip info">{{w.category}}</span>
+       <span v-for="tag in tagList(w.tags)" :key="tag" class="chip">{{tag}}</span></div>
+      <p class="small" style="white-space:pre-wrap">{{w.content}}</p>
+      <div class="row"><button class="btn sm" @click="wikiEdit(w)">{{t('编辑')}}</button>
+       <button class="btn sm" @click="wikiDel(w)">{{t('删除')}}</button></div></div>
+    </div>
+    <p v-if="!wikiShown.length" class="muted">{{t('没有符合筛选的 Wiki 条目。')}}</p>
+   </div>
+   <!-- diag -->
+   <div v-else-if="S.view==='diag'">
+    <div class="grid c3" style="margin-bottom:14px">
+     <div class="card"><div class="muted small">{{t('常驻内存')}}</div><div class="big num">{{S.metrics.rss_mb??S.metrics.rss??'—'}} MiB</div></div>
+     <div class="card"><div class="muted small">{{t('队列深度')}}</div><div class="big num">{{S.metrics.queue_depth??queueN}}</div></div>
+     <div class="card"><div class="muted small">{{t('待审批')}}</div><div class="big num">{{S.approvals.length}}</div></div>
+     <div class="card"><div class="muted small">{{t('运行时间')}}</div><div class="big num">{{S.metrics.uptime||'—'}}</div></div>
+     <div class="card"><div class="muted small">{{t('今日 token')}}</div><div class="big num">{{S.metrics.tokens_today||'—'}}</div></div>
+     <div class="card"><div class="muted small">{{t('平均时延')}}</div><div class="big num">{{S.metrics.avg_latency||'—'}}</div></div>
+    </div>
+    <div class="card"><div class="row"><h3 style="flex:1">{{t('事件日志')}}</h3>
+     <button class="btn sm" @click="S.demo?toast('演示刷新'):loadLive().then(()=>toast('指标已刷新'))">{{t('刷新')}}</button>
+     <a v-if="!S.demo" class="btn sm" href="/api/diagnostics">{{t('下载诊断包（脱敏）')}}</a></div>
+     <div class="logbox">{{S.logs.join('\n')||'暂无事件'}}</div></div>
+   </div>
+   <!-- settings -->
+   <div v-else-if="S.view==='settings'" class="card" style="max-width:640px">
+    <h3>{{t('界面')}}</h3>
+    <div class="field"><label>{{t('语言')}} / Language</label>
+     <select class="inp" :value="lang" @change="setLang($event.target.value)" style="max-width:220px">
+      <option value="zh">中文</option><option value="en">English</option></select></div>
+    <div class="field"><label>{{t('字体')}}</label>
+     <div class="fontswitch" :class="{pixel:font==='pixel'}" role="switch" :aria-checked="font==='pixel'"
+      @click="setFont(font==='pixel'?'default':'pixel')">
+      <div class="knob"></div>
+      <span :class="{on:font!=='pixel'}">{{t('默认字体')}}</span>
+      <span class="px" :class="{on:font==='pixel'}">MINECRAFT</span></div>
+     <p class="muted small">{{t('像素字体为开源 Press Start 2P（OFL），中文回退系统字体。')}}</p></div>
+    <div class="field"><label>{{t('字号')}} · <span class="num">{{fontSize}}px</span></label>
+     <input type="range" min="12" max="18" step="1" :value="fontSize"
+      @input="setFontSize(+$event.target.value)" style="width:220px"></div>
+    <h3 style="margin-top:22px">{{t('模型 API')}}</h3><p class="muted small">{{t('保存后立即生效，不用重启。api_key 只写不读，留空=保持原 key。')}}</p>
+    <div class="field"><label>base_url</label><input class="inp num" v-model="S.settings.base_url"></div>
+    <div class="field"><label>model_name</label><input class="inp num" v-model="S.settings.model_name"></div>
+    <div class="field"><label>api_key（{{S.settings.api_key_set?'已设置':'未设置'}}）</label>
+     <input class="inp" type="password" v-model="setForm.api_key" placeholder="留空保持不变"></div>
+    <label class="row small" style="margin-bottom:14px"><input type="checkbox" v-model="setForm.clear_api_key">{{t('清除已存 api_key')}}</label>
+    <div class="field"><label>temperature（-1 = 服务端默认）· <span class="num">{{S.settings.temperature}}</span></label>
+     <input type="range" min="-1" max="2" step="0.05" v-model.number="S.settings.temperature" style="width:100%"></div>
+    <div class="row">
+     <div class="field" style="flex:1"><label>max_input_tokens</label><input class="inp num" type="number" v-model.number="S.settings.max_input_tokens"></div>
+     <div class="field" style="flex:1"><label>{{t('max_output_tokens（0 = 不限）')}}</label><input class="inp num" type="number" v-model.number="S.settings.max_output_tokens"></div>
+     <div class="field" style="flex:1"><label>{{t('超时 ms')}}</label><input class="inp num" type="number" v-model.number="S.settings.request_timeout_ms"></div>
+    </div>
+    <div class="row"><button class="btn primary" @click="saveSettings">{{t('保存（立即生效）')}}</button>
+     <button class="btn" @click="testSettings">{{t('测试连接')}}</button></div>
+    <h3 style="margin-top:22px">DeepSeek Harness</h3>
+    <label class="row small" style="margin-bottom:8px">
+     <span class="switch"><input type="checkbox" :checked="S.dsh?.auto_start!==false"
+      @change="dshAutoStart($event.target.checked)"><i></i></span>
+     {{t('启动时自动拉起 dsh')}}</label>
+    <p class="muted small">{{t('状态')}}：{{DSH_ST[S.dsh?.state]||S.dsh?.state||'—'}}
+     <span v-if="S.dsh?.mode==='direct'"> · {{S.dsh.mode_label}}</span></p>
+    <button class="btn sm" @click="S.view='env'">{{t('环境检测')}}</button>
+    <h3 style="margin-top:22px">{{t('极简浏览器')}}</h3>
+    <p class="muted small">独立 profile 有头窗口，不接管日常 Edge/Chrome<span v-if="S.browserSettings.profile_dir">（<span class="num">{{S.browserSettings.profile_dir}}</span>）</span>。保存后立即生效。</p>
+    <label class="row small" style="margin-bottom:8px">
+     <span class="switch"><input type="checkbox" v-model="S.browserSettings.allow_fake_ip"><i></i></span>
+     放行 Clash fake-IP DNS（198.18.0.0/15，默认开）</label>
+    <p class="muted small">开 fake-IP 时公网域名会解析到 198.18.x.x，由代理核心拦截转发，不是局域网地址；关掉则这类域名会被私网防护拦截。真私网（192.168/10/127 等）无论开关都拦截，除非加入下面白名单。</p>
+    <div class="field"><label>allow_private_hosts（允许访问的本机/局域网 host，逗号分隔，精确匹配）</label>
+     <input class="inp num" v-model="S.browserSettings.allow_private_hosts_text" placeholder="如 192.168.1.1, router.local:8080（空=全部拦截）"></div>
+    <div class="row"><button class="btn primary" @click="saveBrowserSettings">{{t('保存（立即生效）')}}</button></div>
+   </div>
+   <!-- skills -->
+   <div v-else-if="S.view==='skills'">
+    <div class="row" style="margin-bottom:14px">
+     <button class="btn" @click="backupNow('extensions-snapshot')">{{t('环境快照')}}</button>
+     <span class="muted small">{{t('注册后必须批准并锁定哈希才能启用；更新哈希变化自动待复审。')}}</span></div>
+    <div class="grid c2">
+     <div v-for="s in S.skills" :key="s.id" class="card">
+      <div class="row"><b style="flex:1">{{s.name}}</b>
+       <span v-if="s.generated" class="chip info">{{t('模型生成')}}</span>
+       <span class="chip" :class="s.approval==='已批准'?'ok':'warn'">{{s.approval}}</span>
+       <span class="switch"><input type="checkbox" v-model="s.enabled" @change="toggleSkill(s)"><i></i></span></div>
+      <div class="muted small">{{s.kind}} · {{s.version}} · {{s.source}}</div>
+      <div class="small">权限：{{s.perm}}</div><div class="small num muted">{{s.hash}}</div>
+      <div v-if="s.approval!=='已批准'" class="row" style="margin-top:10px">
+       <button class="btn sm primary" @click="skillDecide(s,true)">{{t('批准锁定')}}</button>
+       <button class="btn sm" @click="skillDecide(s,false)">{{t('拒绝')}}</button></div>
+     </div>
+    </div>
+   </div>
+   <!-- browser -->
+   <div v-else-if="S.view==='browser'">
+    <div class="card" style="margin-bottom:14px"><h3>{{t('极简浏览器')}}</h3>
+     <p class="muted small">有头窗口 + 编号元素 + 源码定位 + 坐标鼠标，不推流；截图/网格截图只在你点按钮时抓一张，网格每 100px 标坐标供模型报点。登录/验证码在有头窗口处理。</p>
+     <div class="row"><input class="inp num" style="flex:1" v-model="S.browserUrl" placeholder="example.com 或 https://…（无协议自动补 https://）" @keyup.enter="navigate">
+      <button class="btn primary" @click="navigate">{{t('打开')}}</button>
+      <button class="btn" @click="screenshot(false)">{{t('看一眼（截图）')}}</button>
+      <button class="btn" @click="screenshot(true)">{{t('网格截图（坐标）')}}</button></div>
+     <p v-if="S.browserErr" class="small" style="margin-top:8px;color:var(--danger,#c0392b)">{{S.browserErr}}</p>
+     <p class="muted small" style="margin-top:8px">独立窗口：使用独立 profile<span v-if="S.browserStatus?.profile_dir"> <span class="num">{{S.browserStatus.profile_dir}}</span></span><span v-if="S.browserStatus?.executable_path"> · <span class="num">{{S.browserStatus.executable_path}}</span></span>，不复用日常 Chrome/Edge 的登录态。局域网地址被拦时去「设置 → 极简浏览器」加 allow_private_hosts。</p>
+     <p v-if="shotCoord" class="muted small num" style="margin-top:8px">{{shotCoord}}</p>
+     <img v-if="shot" :src="shot" @mousemove="shotMove" style="max-width:100%;border-radius:12px;margin-top:12px;cursor:crosshair"></div>
+    <div class="grid c2">
+     <div class="card"><h3>{{t('编号元素')}}</h3>
+      <div v-for="e in S.browserEls" :key="e.n" class="row" style="padding:7px 0;border-bottom:1px solid var(--line)">
+       <span class="chip num">[{{e.n}}]</span><span class="muted small">{{e.role||e.tag}}</span>
+       <span style="flex:1">{{e.text||e.label||e.href}}</span>
+       <button class="btn sm" @click="clickEl(e)">{{t('点击')}}</button></div>
+      <p v-if="!S.browserEls.length" class="muted">{{t('打开页面后这里出现编号元素。')}}</p></div>
+     <div class="card"><h3>{{t('动作日志')}}</h3><div class="logbox">{{S.browserLog.join('\n')}}</div></div>
+    </div>
+   </div>
+   <!-- env -->
+   <div v-else-if="S.view==='env'">
+    <div class="card" style="margin-bottom:14px"><h3>{{t('环境检测')}}</h3>
+     <p class="muted small">{{t('检测 dsh / Node / 浏览器 / 模型端点 / 目录权限。能自动补全的一键补全；dsh 缺失会询问是否下载，拒绝则降级直连。')}}</p>
+     <div class="row"><button class="btn primary" :disabled="S.envBusy" @click="loadEnv">{{t('重新检测')}}</button>
+      <span v-if="S.env" class="chip" :class="S.env.all_ok?'ok':'warn'">{{S.env.all_ok?t('环境完整'):t('有缺失项')}}</span>
+      <span v-if="S.env?.install?.running" class="chip info">dsh {{S.env.install.stage}}…</span></div>
+     <p v-if="S.env?.install?.error" class="small" style="color:var(--danger,#c0392b)">{{S.env.install.error}}</p>
+    </div>
+    <div class="grid c2">
+     <div v-for="it in (S.env?.items||[])" :key="it.id" class="card">
+      <div class="row"><b style="flex:1">{{it.name}}</b>
+       <span class="chip" :class="it.status==='ok'?'ok':it.status==='warn'?'warn':''">{{ENV_ST[it.status]||it.status}}</span></div>
+      <p class="small">{{it.detail}}</p>
+      <p v-if="it.path" class="muted small num" style="word-break:break-all">{{it.path}}<span v-if="it.version"> · {{it.version}}</span></p>
+      <p v-if="it.hint" class="muted small">{{it.hint}}</p>
+      <div v-if="it.id==='dsh'" style="margin-top:8px">
+       <p class="muted small">{{t('已有 dsh？手动填路径（优先于自动检测，保存后持久化）：')}}</p>
+       <div class="row"><input id="dsh-path-input" class="inp num" style="flex:1" v-model="S.dshPathInput"
+        :placeholder="t('如 C:\\Users\\你\\AppData\\Roaming\\npm\\dsh.cmd 或所在目录')">
+       <button class="btn sm primary" :disabled="S.envBusy" @click="dshSavePath">{{t('验证并保存')}}</button></div>
+       <p v-if="S.dsh?.searched&&it.status==='missing'" class="muted small">{{S.dsh.searched}}</p></div>
+      <div class="row" v-if="it.id==='dsh'&&it.status==='missing'">
+       <button class="btn sm primary" @click="dshDownload">{{t('下载 dsh 固定版')}}</button>
+       <button class="btn sm" @click="dshDecline">{{t('不下载，用直连模式')}}</button></div>
+      <button v-else-if="it.fixable" class="btn sm" :disabled="S.envBusy" @click="envFix(it)">{{it.fix_label||t('一键补全')}}</button>
+     </div>
+    </div>
+    <p v-if="!S.env" class="muted">{{t('尚未检测，点重新检测。')}}</p>
+   </div>
+   <!-- system -->
+   <div v-else-if="S.view==='system'" class="grid c2">
+    <div class="card"><h3>{{t('系统')}}</h3>
+     <p class="small">版本 <span class="num">{{S.system.version||'—'}}</span><br>{{S.system.os||''}}<br>
+     模型租约：<span class="num">{{lease}}</span></p>
+     <div class="row"><button class="btn" @click="enroll2fa">{{S.twofa?.enrolled?'2FA 已启用':'注册 TOTP 2FA'}}</button>
+      <button class="btn" @click="revokeRemote">{{t('踢远程会话')}}</button></div>
+     <p class="muted small">{{t('远程默认关闭；开 CF Tunnel 前必须先注册 TOTP。')}}</p></div>
+    <div class="card"><h3>DeepSeek Harness</h3>
+     <p class="small">{{t('状态')}}：<b>{{DSH_ST[S.dsh?.state]||S.dsh?.state||'—'}}</b>
+      <span v-if="S.dsh?.pid" class="num"> · PID {{S.dsh.pid}}</span>
+      <span v-if="S.dsh?.version" class="num"> · {{S.dsh.version}}</span><br>
+      <span v-if="S.dsh?.path" class="num muted" style="word-break:break-all">{{S.dsh.path}}</span><br>
+      {{t('自动拉起')}}：{{S.dsh?.auto_start?t('开'):t('关')}}
+      <span v-if="S.dsh?.restarts"> · {{t('已重启')}} {{S.dsh.restarts}}/{{S.dsh.max_restarts}}</span></p>
+     <p v-if="S.dsh?.mode==='direct'" class="small">{{S.dsh.mode_label}}</p>
+     <p v-if="S.dsh?.last_error" class="muted small">{{S.dsh.last_error}}</p>
+     <p v-if="S.dsh?.log_path" class="muted small num">{{t('日志')}}：{{S.dsh.log_path}}</p>
+     <div class="row">
+      <label class="row small"><span class="switch"><input type="checkbox"
+       :checked="S.dsh?.auto_start!==false" @change="dshAutoStart($event.target.checked)"><i></i></span>{{t('自动拉起')}}</label>
+      <button class="btn sm" @click="S.view='env'">{{t('环境检测')}}</button></div></div>
+    <div class="card"><h3>{{t('备份')}}</h3>
+     <button class="btn primary" @click="backupNow('manual')">{{t('立即快照')}}</button>
+     <div v-for="b in S.backups" :key="b.id||b" class="row" style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <span class="num small" style="flex:1">{{b.id||b}} {{b.created_at||''}}</span>
+      <button class="btn sm" @click="restore(b)">{{t('恢复')}}</button></div>
+     <p v-if="!S.backups.length" class="muted small">{{t('每日+每周+修改前自动快照。')}}</p></div>
+    <div class="card"><h3>{{t('定时任务')}}</h3>
+     <div class="row"><input class="inp num" style="width:150px" v-model="cronForm.expr">
+      <input class="inp" style="flex:1" v-model="cronForm.objective" placeholder="目标">
+      <button class="btn primary" @click="addCron">{{t('添加')}}</button></div>
+     <div v-for="c in S.cron" :key="c.id" class="row" style="padding:8px 0;border-bottom:1px solid var(--line)">
+      <span class="num small">{{c.expr}}</span><span style="flex:1" class="small">{{c.objective}}</span>
+      <button class="btn sm" @click="cronToggle(c)">{{c.enabled?'停用':'启用'}}</button>
+      <button class="btn sm" @click="cronDel(c)">删</button></div></div>
+   </div>
+  </div>
+  <footer class="statusbar">
+   <span><span class="dot"></span>{{t(S.demo?'演示模式':'已连接后端')}}</span>
+   <span>{{t('模型租约：')}}<b class="num">{{lease}}</b></span>
+   <span>{{t('队列：')}}<b class="num">{{queueN}}</b> {{t('个排队/等审批')}}</span>
+   <span>当前节点：{{curNode}}</span>
+   <span>{{t('待审批：')}}<b class="num">{{S.approvals.length}}</b></span>
+   <span>{{t('模型：')}}<span class="num">{{S.settings.model_name||'未配置'}}</span></span>
+  </footer>
+ </div>
+</div>
+<div v-if="modal?.kind==='dsh-wizard'" class="modal-bg">
+ <div class="modal"><h3 style="margin-top:0">{{t('未找到 DeepSeek Harness')}}</h3>
+  <p class="small">{{t('子 agent / dispatch 需要 dsh。是否下载固定版 0.3.0-rc.5 并安装到 data/tools/dsh？下载会校验 sha512 哈希。')}}</p>
+  <p class="muted small">{{t('不下载也可以：进入降级直连模式，llm 节点直连模型，子 agent 不可用。之后可在环境检测页再装。')}}</p>
+  <div class="row"><button class="btn primary" @click="dshDownload">{{t('下载并安装')}}</button>
+   <button class="btn" @click="dshDecline">{{t('不下载，用直连模式')}}</button></div></div>
+</div>
+<div v-if="modal?.kind==='templates'" class="modal-bg" @click.self="modal=null">
+ <div class="modal"><h3 style="margin-top:0">{{t('模板库')}}</h3>
+  <div v-for="tpl in S.templates" :key="tpl.id" class="row" style="padding:10px 0;border-bottom:1px solid var(--line)">
+   <div style="flex:1"><b>{{tpl.title||tpl.id}}</b><div class="muted small">{{tpl.description}}</div></div>
+   <button class="btn sm primary" @click="runTemplate(tpl)">{{t('预览运行')}}</button></div>
+  <p v-if="!S.templates.length" class="muted">{{t('暂无模板（演示模式不拉取）。')}}</p>
+  <button class="btn" style="margin-top:12px" @click="modal=null">{{t('关闭')}}</button></div>
+</div>
+<div class="toast" :class="{show:toastMsg}">{{toastMsg}}</div>
+</template>
+<style scoped>
+.chatwrap{max-width:860px;margin:0 auto;display:flex;flex-direction:column;min-height:100%}
+.msgs{flex:1;display:flex;flex-direction:column;gap:14px;padding-bottom:18px}
+.msg{max-width:78%}.msg.user{align-self:flex-end;text-align:right}
+.who{font-size:11px;color:var(--muted);font-weight:700;margin-bottom:4px}
+.bubble{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px 16px;
+ box-shadow:var(--shadow);text-align:left;white-space:pre-wrap}
+.msg.user .bubble{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.composer{position:sticky;bottom:0}
+.big{font-size:26px;font-weight:750;letter-spacing:-.02em;margin-top:4px}
+</style>

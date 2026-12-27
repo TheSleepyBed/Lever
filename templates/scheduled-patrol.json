@@ -1,0 +1,71 @@
+{
+ "description": "按间隔抓取目标并判断健康状态，结果记入记忆候选；调度由定时器触发本模板。",
+ "id": "scheduled-patrol",
+ "keywords": [
+  "巡检",
+  "定时检查",
+  "定时巡检",
+  "健康检查",
+  "patrol"
+ ],
+ "name": "定时巡检",
+ "nodes": [
+  {
+   "config": {
+    "interval_minutes": "{{param.interval_minutes}}"
+   },
+   "goal": "抓取巡检目标",
+   "id": "fetch_target",
+   "inputs": {
+    "url": "{{param.url}}"
+   },
+   "preset": "fetch_url",
+   "side_effect": "read_only",
+   "timeout_ms": 60000,
+   "type": "fetch"
+  },
+  {
+   "depends_on": [
+    "fetch_target"
+   ],
+   "goal": "判断目标是否健康，异常时说明原因",
+   "id": "judge_health",
+   "inputs": {
+    "page": "{{fetch_target.output}}"
+   },
+   "preset": "fast",
+   "role": "operator",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "judge_health"
+   ],
+   "goal": "记录巡检结果",
+   "id": "record_result",
+   "inputs": {
+    "key": "patrol:{{param.url}}",
+    "value": "{{judge_health.output}}"
+   },
+   "preset": "memory_propose",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "memory"
+  }
+ ],
+ "params": [
+  {
+   "label": "巡检网址",
+   "name": "url",
+   "required": true,
+   "type": "url"
+  },
+  {
+   "default": 60,
+   "label": "间隔分钟",
+   "name": "interval_minutes",
+   "type": "int"
+  }
+ ]
+}

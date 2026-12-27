@@ -1,0 +1,119 @@
+{
+ "description": "搜索并抓取资料，模型汇总成带来源的报告，审批后落盘。",
+ "id": "research",
+ "keywords": [
+  "研究",
+  "调研",
+  "资料",
+  "查一下",
+  "research",
+  "搜集"
+ ],
+ "name": "资料研究",
+ "nodes": [
+  {
+   "goal": "搜索主题相关资料",
+   "id": "search_web",
+   "inputs": {
+    "depth": "{{param.depth}}",
+    "query": "{{param.topic}}"
+   },
+   "preset": "web_search",
+   "side_effect": "read_only",
+   "timeout_ms": 30000,
+   "type": "search"
+  },
+  {
+   "depends_on": [
+    "search_web"
+   ],
+   "goal": "抓取搜索结果正文",
+   "id": "fetch_pages",
+   "inputs": {
+    "urls": "{{search_web.data.urls}}"
+   },
+   "preset": "fetch_url",
+   "side_effect": "read_only",
+   "timeout_ms": 60000,
+   "type": "fetch"
+  },
+  {
+   "depends_on": [
+    "fetch_pages"
+   ],
+   "goal": "汇总资料并标注来源链接",
+   "id": "summarize",
+   "inputs": {
+    "pages": "{{fetch_pages.output}}",
+    "topic": "{{param.topic}}"
+   },
+   "preset": "accurate",
+   "role": "researcher",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "summarize"
+   ],
+   "goal": "把汇总写成结构化报告",
+   "id": "write_report",
+   "inputs": {
+    "summary": "{{summarize.output}}"
+   },
+   "preset": "accurate",
+   "role": "writer",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "write_report"
+   ],
+   "goal": "确认报告内容后保存",
+   "id": "approve_save",
+   "preset": "approve",
+   "type": "approval"
+  },
+  {
+   "depends_on": [
+    "approve_save"
+   ],
+   "goal": "保存研究报告",
+   "id": "save_report",
+   "inputs": {
+    "content": "{{write_report.output}}",
+    "path": "{{param.output_path}}"
+   },
+   "preset": "file_write",
+   "side_effect": "write",
+   "timeout_ms": 30000,
+   "type": "file"
+  }
+ ],
+ "params": [
+  {
+   "label": "研究主题",
+   "name": "topic",
+   "required": true,
+   "type": "string"
+  },
+  {
+   "default": "standard",
+   "enum": [
+    "quick",
+    "standard",
+    "deep"
+   ],
+   "label": "深度",
+   "name": "depth",
+   "type": "enum"
+  },
+  {
+   "default": "reports/research.md",
+   "label": "报告路径",
+   "name": "output_path",
+   "type": "path"
+  }
+ ]
+}

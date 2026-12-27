@@ -1,0 +1,94 @@
+# 顶层键必须写在任何 [section] 之前
+data_dir = "./data"
+workspace_dir = "./workspace"
+
+[model]
+provider = "openai_compatible"
+base_url = "http://127.0.0.1:8080/v1"
+name = ""
+request_timeout_ms = 0 # 0 = no deadline, generate until done
+max_input_tokens = 6000
+max_output_tokens = 0 # 0 = unlimited (omit max_tokens); set >0 only to cap
+
+[dsh]
+# DeepSeek Harness（子 agent 执行体，固定版 0.3.0-rc.5）
+path = "" # 空=自动发现（PATH / data/tools/dsh / dsh/node_modules/.bin）
+auto_start = true # 启动时自动拉起（设置页开关可改，持久化）
+max_restarts = 3 # 崩溃有限重启次数（退避 2/4/8…秒）
+# 缺失时首跑向导会询问是否下载固定版到 data/tools/dsh（校验 sha512）；
+# 拒绝则降级直连模式。环境检测页可随时检测/补全/再装。
+
+[ui]
+mode = "local"
+listen = "127.0.0.1:8787"
+cf_origin = ""
+
+[search]
+# off | local | vps (SearXNG)
+mode = "off"
+local_url = "http://127.0.0.1:8888"
+vps_url = ""
+timeout_ms = 8000
+retries = 1
+max_results = 8
+# env var NAMES only (never the secret itself)
+api_key_env = "SEARXNG_API_KEY"
+username = ""
+password_env = "SEARXNG_PASSWORD"
+
+[tools]
+# run_command 程序白名单（逗号分隔，空=禁用，fail-closed）
+allowed_programs = ""
+shell_kind = "none"
+shell_enabled = false
+
+[browser]
+executable = ""
+headless = false
+idle_timeout_ms = 300000
+profile_dir = ""
+download_dir = ""
+# 允许解析到私网地址的精确 host[:port]（逗号分隔，空=全部拦截）
+# 也可在 Web UI「设置 → 极简浏览器」改（持久化、立即生效，保存后以 UI 为准）
+allow_private_hosts = ""
+# 放行 Clash/Surge fake-IP DNS（198.18.0.0/15，默认 true；真私网仍拦截）
+allow_fake_ip = true
+# 容器/root 环境才开（Chrome 沙箱起不来时）
+no_sandbox = false
+# 浏览器代理（空=直连），如 http://127.0.0.1:7890
+proxy_url = ""
+
+[knowledge]
+# 知识库/Wiki 检索：默认纯 BM25（中文二元分词）；两个 embedding 键都填才启用
+# OpenAI 兼容 /embeddings 向量召回并与 BM25 融合。只填一个会报错（fail-closed）。
+embedding_base_url = ""
+embedding_model = ""
+# env var NAME only (never the secret itself)
+embedding_api_key_env = "EMBEDDING_API_KEY"
+
+[notify]
+enabled = false
+telegram_token_env = "TELEGRAM_BOT_TOKEN"
+telegram_chat_id = ""
+telegram_wake = false
+
+[backup]
+enabled = true
+dir = ""
+
+[watchdog]
+enabled = true
+interval_ms = 60000
+heal = true
+
+[limits]
+daemon_rss_hard_mb = 150
+normal_task_hard_mb = 400
+max_llm_jobs = 1
+max_browser_instances = 1
+max_tool_processes = 2
+
+[security]
+default_deny = true
+allow_lan = false
+allow_remote = false

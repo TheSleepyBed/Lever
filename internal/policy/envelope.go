@@ -1,0 +1,252 @@
+package policy
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"private-agent/internal/state"
+)
+
+// MaxSummaryRunes caps Envelope.Summary (contract: truncate to 200 runes).
+const MaxSummaryRunes = 200
+
+// statusAliases maps near-miss status spellings from small models to the
+// canonical envelope statuses: ok / failed / needs_approval (partial is
+// kept as a legacy success-with-caveats marker the scheduler accepts).
+// Legacy awaiting_approval/error are read-compatible, never emitted.
+var statusAliases = map[string]string{
+	"ok": "ok", "success": "ok", "succeeded": "ok", "done": "ok",
+	"completed": "ok", "complete": "ok", "pass": "ok", "passed": "ok",
+	"error": "failed", "fail": "failed", "failed": "failed",
+	"failure": "failed", "err": "failed",
+	"partial": "partial", "partially_done": "partial", "incomplete": "partial",
+	"awaiting_approval": "needs_approval", "need_approval": "needs_approval",
+	"needs_approval": "needs_approval", "pending_approval": "needs_approval",
+	"approval_required": "needs_approval",
+}
+
+var trailingComma = regexp.MustCompile(`,(\s*[}\]])`)
+
+// ParseEnvelope extracts and normalizes a node output envelope from raw
+// model text, program-side first (scheme 16.6):
+//
+//   - the first JSON object is extracted from surrounding prose / code
+//     fences; a truncated object is closed and retried once;
+//   - trailing commas are removed;
+//   - keys are matched case-insensitively;
+//   - status spellings are alias-matched (success->ok, failed->error...);
+//     a missing status is inferred from the presence of an error;
+//   - missing optional fields are filled (artifacts=[], data={});
+//     a bare-string artifacts/error and a non-object data are wrapped;
+//   - summary is truncated to 200 runes.
+//
+// It returns an error only when no JSON object can be recovered or the
+// status is unrecognizable — the caller may then spend its single model
+// repair round, or hand the node to a human.
+func ParseEnvelope(raw string) (*state.Envelope, error) {
+	obj, err := extractJSONObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(obj), &fields); err != nil {
+		// One program-side repair: trailing commas.
+		repaired := trailingComma.ReplaceAllString(obj, "$1")
+		if err2 := json.Unmarshal([]byte(repaired), &fields); err2 != nil {
+			return nil, fmt.Errorf("policy: envelope is not valid JSON: %w", err)
+		}
+	}
+	// Case-insensitive keys.
+	lower := make(map[string]json.RawMessage, len(fields))
+	for k, v := range fields {
+		lower[strings.ToLower(k)] = v
+	}
+
+	env := &state.Envelope{
+		Artifacts: []string{},
+		Data:      map[string]any{},
+	}
+	env.Summary = truncateRunes(asString(lower["summary"]), MaxSummaryRunes)
+	env.NextHint = asString(lower["next_hint"])
+	if env.NextHint == "" {
+		env.NextHint = asString(lower["nexthint"])
+	}
+	env.Artifacts = asStringSlice(lower["artifacts"])
+	if rawData, ok := lower["data"]; ok && string(rawData) != "null" {
+		var data map[string]any
+		if err := json.Unmarshal(rawData, &data); err == nil && data != nil {
+			env.Data = data
+		} else {
+			var v any
+			if err := json.Unmarshal(rawData, &v); err == nil {
+				env.Data = map[string]any{"value": v}
+			}
+		}
+	}
+	env.Error = asErrInfo(lower["error"])
+
+	rawStatus := strings.ToLower(strings.TrimSpace(asString(lower["status"])))
+	switch {
+	case rawStatus == "":
+		if env.Error != nil {
+			env.Status = "failed"
+		} else {
+			env.Status = "ok"
+		}
+	default:
+		canonical, ok := statusAliases[rawStatus]
+		if !ok {
+			return nil, fmt.Errorf("policy: unrecognized envelope status %q", rawStatus)
+		}
+		env.Status = canonical
+	}
+	if env.Status == "failed" && env.Error == nil {
+		msg := env.Summary
+		if msg == "" {
+			msg = "unknown error"
+		}
+		env.Error = &state.ErrInfo{Code: "unknown_error", Message: msg}
+	}
+	if env.Status == "ok" {
+		env.Error = nil // an ok envelope carrying a stale error is normalized
+	}
+	return env, nil
+}
+
+// extractJSONObject returns the first balanced {...} block in raw,
+// respecting JSON strings and escapes. If the text ends mid-object
+// (model truncated), the open string/brackets are closed so the caller
+// can still try to parse what arrived.
+func extractJSONObject(raw string) (string, error) {
+	start := strings.IndexByte(raw, '{')
+	if start < 0 {
+		return "", fmt.Errorf("policy: no JSON object in model output")
+	}
+	var stack []byte
+	inString := false
+	escaped := false
+	for i := start; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			stack = append(stack, c)
+		case '}', ']':
+			if len(stack) == 0 {
+				return "", fmt.Errorf("policy: unbalanced JSON in model output")
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return raw[start : i+1], nil
+			}
+		}
+	}
+	// Truncated: close the string (if any) and every open bracket.
+	var b strings.Builder
+	b.WriteString(raw[start:])
+	if inString {
+		b.WriteByte('"')
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i] == '{' {
+			b.WriteByte('}')
+		} else {
+			b.WriteByte(']')
+		}
+	}
+	return b.String(), nil
+}
+
+func asString(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err == nil && v != nil {
+		return fmt.Sprint(v)
+	}
+	return ""
+}
+
+func asStringSlice(raw json.RawMessage) []string {
+	out := []string{}
+	if len(raw) == 0 || string(raw) == "null" {
+		return out
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		if single != "" {
+			out = append(out, single)
+		}
+		return out
+	}
+	var items []any
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return out
+	}
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func asErrInfo(raw json.RawMessage) *state.ErrInfo {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if strings.TrimSpace(s) == "" {
+			return nil
+		}
+		return &state.ErrInfo{Code: "error", Message: s}
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	lower := make(map[string]json.RawMessage, len(m))
+	for k, v := range m {
+		lower[strings.ToLower(k)] = v
+	}
+	code := asString(lower["code"])
+	msg := asString(lower["message"])
+	if msg == "" {
+		msg = asString(lower["msg"])
+	}
+	if code == "" && msg == "" {
+		return nil
+	}
+	if code == "" {
+		code = "error"
+	}
+	return &state.ErrInfo{Code: code, Message: msg}
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}

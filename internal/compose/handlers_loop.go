@@ -1,0 +1,471 @@
+package compose
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"private-agent/internal/policy"
+	"private-agent/internal/state"
+	"private-agent/internal/workflow"
+)
+
+// Loop container nodes: a whole subgraph packaged as one node.
+// Outside it is a normal DAG node (inputs in, envelope out); inside
+// the subgraph runs once per iteration, strictly serially (the
+// executor's model gate + task queue keep the single-model lease
+// discipline per round). Canvas double-click edits the subgraph;
+// config.subgraph = {nodes:[...], edges:[{from,to}]} in canvas or
+// contract shape, so it round-trips through recipes/templates.
+//
+//   - loop/count: config.count rounds (cap 100).
+//   - loop/each: one round per config.items / inputs.items entry
+//     (or objective lines); each round sees _item and _iteration.
+//   - condition_loop/until|while: repeat until (or while) the
+//     condition over the last round's output holds; max_iterations
+//     (default 10, cap 100) prevents infinite loops.
+//
+// Subgraph nodes are policy-checked before running: if any inner
+// node needs approval and the container was not approved, the
+// container returns needs_approval instead of bypassing the gate.
+
+const (
+	maxLoopIterations = 100
+	maxLoopDepth      = 3
+)
+
+var loopDefaultPresets = map[string]string{
+	"llm": "accurate", "tool": "file_list", "file": "file_list",
+	"search": "web_search", "fetch": "fetch_url", "browser": "open_page",
+	"approval": "approve", "memory": "memory_read", "timer": "delay",
+	"schedule": "cron", "prompt": "prompt", "loop": "count",
+	"condition_loop": "until", "knowledge": "search",
+	"condition": "if_else", "classifier": "classify", "code": "python",
+	"template": "render", "aggregator": "aggregate", "assigner": "assign",
+	"extractor": "extract", "doc_extract": "extract", "http": "request",
+	"start": "start", "end": "end", "dispatch": "dispatch",
+}
+
+// subgraphWorkflow converts config.subgraph (canvas or contract
+// shape) into a validated workflow.
+func subgraphWorkflow(node workflow.Node) (*workflow.Workflow, error) {
+	raw, ok := node.Config["subgraph"]
+	if !ok || raw == nil {
+		return nil, fmt.Errorf("容器节点 %s 没有子图（双击节点进子图编辑）", node.ID)
+	}
+	blob, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var sg struct {
+		Nodes []map[string]any `json:"nodes"`
+		Edges []struct {
+			From string `json:"from"`
+			To   string `json:"to"`
+		} `json:"edges"`
+	}
+	if err := json.Unmarshal(blob, &sg); err != nil {
+		return nil, fmt.Errorf("子图格式无效: %w", err)
+	}
+	if len(sg.Nodes) == 0 {
+		return nil, fmt.Errorf("容器节点 %s 的子图是空的", node.ID)
+	}
+	nodes := make([]workflow.Node, 0, len(sg.Nodes))
+	byID := map[string]int{}
+	for i, m := range sg.Nodes {
+		str := func(k string) string { s, _ := m[k].(string); return s }
+		typ := str("type")
+		preset := str("preset")
+		role := str("role")
+		if policy.Roles[preset] {
+			if role == "" {
+				role = preset
+			}
+			preset = ""
+		}
+		if preset == "" {
+			preset = loopDefaultPresets[typ]
+		}
+		if (typ == "llm" || typ == "dispatch") && role == "" {
+			role = "researcher"
+		}
+		inputs, _ := m["inputs"].(map[string]any)
+		if inputs == nil {
+			inputs = map[string]any{}
+		}
+		config, _ := m["config"].(map[string]any)
+		if config == nil {
+			config = map[string]any{}
+		}
+		objective := firstNonEmpty(str("objective"), str("prompt"))
+		goal := str("goal")
+		if typ == "prompt" && objective != "" {
+			if _, ok := config["prompt"]; !ok {
+				config["prompt"] = objective
+			}
+			if goal == "" {
+				goal = str("name")
+			}
+		}
+		if goal == "" {
+			goal = objective
+		}
+		if r := []rune(goal); len(r) > 500 {
+			goal = string(r[:500])
+		}
+		if objective != "" {
+			if _, ok := inputs["objective"]; !ok {
+				inputs["objective"] = objective
+			}
+			if typ == "dispatch" {
+				if _, ok := config["objective"]; !ok {
+					config["objective"] = objective
+				}
+				if role != "" {
+					if _, ok := config["role"]; !ok {
+						config["role"] = role
+					}
+				}
+			}
+		}
+		id := str("id")
+		if id == "" {
+			id = fmt.Sprintf("n%d", i+1)
+		}
+		var depends []string
+		if arr, ok := m["depends_on"].([]any); ok {
+			for _, d := range arr {
+				if s, ok := d.(string); ok {
+					depends = append(depends, s)
+				}
+			}
+		}
+		sideEffect := str("side_effect")
+		if sideEffect == "" {
+			sideEffect = "read_only"
+			switch typ {
+			case "browser", "mcp", "skill", "code", "http":
+				sideEffect = "external"
+			case "file", "tool":
+				if preset != "file_list" && preset != "file_read" && preset != "file_walk" {
+					sideEffect = "write"
+				}
+			}
+		}
+		timeout := 0
+		if v, ok := m["timeout_ms"].(float64); ok {
+			timeout = int(v)
+		}
+		byID[id] = len(nodes)
+		nodes = append(nodes, workflow.Node{
+			ID: id, Type: workflow.NodeType(typ), Preset: preset,
+			Role: workflow.Role(role), Goal: goal, Inputs: inputs,
+			Config: config, TimeoutMs: timeout,
+			SideEffect: workflow.SideEffect(sideEffect), DependsOn: depends,
+		})
+	}
+	for _, e := range sg.Edges {
+		to, ok := byID[e.To]
+		if !ok || e.From == e.To {
+			continue
+		}
+		if _, ok := byID[e.From]; !ok {
+			continue
+		}
+		found := false
+		for _, d := range nodes[to].DependsOn {
+			if d == e.From {
+				found = true
+			}
+		}
+		if !found {
+			nodes[to].DependsOn = append(nodes[to].DependsOn, e.From)
+		}
+	}
+	wf := &workflow.Workflow{ID: "subgraph_" + node.ID, Title: node.ID, Nodes: nodes}
+	if err := wf.Validate(); err != nil {
+		return nil, err
+	}
+	return wf, nil
+}
+
+// checkSubgraphPolicy refuses to run inner nodes that need approval
+// unless the container itself was approved.
+func checkSubgraphPolicy(wf *workflow.Workflow, approved bool) *workflow.Envelope {
+	for _, n := range wf.Nodes {
+		dec := policy.Decide(state.Node{
+			ID: n.ID, Type: state.NodeType(n.Type), Preset: n.Preset,
+			Role: string(n.Role), Goal: n.Goal, Inputs: n.Inputs,
+			Config: n.Config, SideEffect: state.SideEffect(n.EffectiveSideEffect()),
+		})
+		if dec.Level >= policy.L4 {
+			return failedWF("policy_denied", "子图节点 "+n.ID+" 是 L4 破坏性操作，禁止执行", "")
+		}
+		if dec.NeedApproval && !approved {
+			env := workflow.ApprovalEnvelope(
+				"子图节点 "+n.ID+" 需要审批："+dec.Reason, "在审批中心批准容器节点后重跑")
+			env.Data = map[string]any{"error_code": "needs_approval", "inner_node": n.ID}
+			return env
+		}
+	}
+	return nil
+}
+
+func cloneSubgraph(wf *workflow.Workflow, inject map[string]any) *workflow.Workflow {
+	nodes := make([]workflow.Node, len(wf.Nodes))
+	for i, n := range wf.Nodes {
+		inputs := map[string]any{}
+		for k, v := range n.Inputs {
+			inputs[k] = v
+		}
+		delete(inputs, "_approved")
+		delete(inputs, "_loop_depth")
+		for k, v := range inject {
+			inputs[k] = v // runtime injection always wins
+		}
+		n.Inputs = inputs
+		nodes[i] = n
+	}
+	return &workflow.Workflow{ID: wf.ID, Title: wf.Title, Nodes: nodes}
+}
+
+// iterationSummary is the text a loop round is judged and reported
+// by: each node's summary PLUS its data.output/text/result/content
+// (truncated). Template/code/aggregator nodes put their real output
+// in data, not summary — without it, each-round summaries show
+// nothing per item and condition_loop contains: can never match
+// template/code output. Node ids sorted for deterministic text.
+func iterationSummary(res *workflow.RunResult) (string, string) {
+	ids := make([]string, 0, len(res.Results))
+	for id, env := range res.Results {
+		if env != nil {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	var parts []string
+	for _, id := range ids {
+		env := res.Results[id]
+		part := id + ": " + env.Summary
+		for _, k := range []string{"output", "text", "result", "content"} {
+			v, ok := env.Data[k]
+			if !ok || v == nil {
+				continue
+			}
+			out := strings.TrimSpace(difyStringify(v))
+			if out == "" || strings.Contains(env.Summary, out) {
+				break
+			}
+			part += " | " + truncateStr(out, 500)
+			break
+		}
+		parts = append(parts, part)
+	}
+	return string(res.Status), strings.Join(parts, "\n")
+}
+
+// evalLoopCondition: forms "contains:X", "not_contains:X",
+// "status_ok", "status_failed". Bare text means contains.
+func evalLoopCondition(cond, status, text string) bool {
+	cond = strings.TrimSpace(cond)
+	switch {
+	case cond == "":
+		return false
+	case cond == "status_ok":
+		return status == string(workflow.RunCompleted)
+	case cond == "status_failed":
+		return status == string(workflow.RunFailed)
+	case strings.HasPrefix(cond, "contains:"):
+		return strings.Contains(text, strings.TrimSpace(cond[len("contains:"):]))
+	case strings.HasPrefix(cond, "not_contains:"):
+		return !strings.Contains(text, strings.TrimSpace(cond[len("not_contains:"):]))
+	default:
+		return strings.Contains(text, cond)
+	}
+}
+
+func (h *handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[string]any,
+	rounds int, items []any, condMode, cond string) (*workflow.Envelope, error) {
+	a := h.app
+	depth := 0
+	if v, ok := numIn(inputs, "_loop_depth"); ok {
+		depth = int(v)
+	}
+	if depth >= maxLoopDepth {
+		return failedWF("loop_too_deep", fmt.Sprintf("循环嵌套超过 %d 层", maxLoopDepth), ""), nil
+	}
+	sub, err := subgraphWorkflow(node)
+	if err != nil {
+		return failedWF("bad_subgraph", err.Error(), "双击容器节点编辑子图"), nil
+	}
+	approved := boolIn(node.Config, "approved") || boolIn(inputs, "_approved")
+	if env := checkSubgraphPolicy(sub, approved); env != nil {
+		return env, nil
+	}
+	if a == nil || a.executor == nil {
+		return failedWF("executor_unavailable", "执行器未就绪", ""), nil
+	}
+	var summaries []string
+	stopped := "rounds_done"
+	ran := 0
+	for i := 0; i < rounds; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		inject := map[string]any{
+			"_iteration":  i + 1,
+			"iteration":   i + 1, // plain alias: template {{iteration}}
+			"_loop_depth": depth + 1,
+			"_loop_input": inputs["objective"],
+		}
+		if items != nil && i < len(items) {
+			inject["_item"] = items[i]
+			inject["item"] = items[i]
+		}
+		if stack := promptStackIn(inputs); len(stack) > 0 {
+			inject["_prompt_stack"] = stack
+		}
+		for _, k := range []string{"_workflow_id", "_parent_task_id"} {
+			if v, ok := inputs[k]; ok {
+				inject[k] = v // dispatch/llm inside attribute tasks to the workflow
+			}
+		}
+		cloned := cloneSubgraph(sub, inject)
+		opts := workflow.RunOptions{}
+		if approved {
+			opts.ApprovedNodes = map[string]bool{}
+			for i := range cloned.Nodes {
+				if cloned.Nodes[i].Config == nil {
+					cloned.Nodes[i].Config = map[string]any{}
+				}
+				cloned.Nodes[i].Config["approved"] = true
+				if cloned.Nodes[i].Type == workflow.NodeApproval {
+					opts.ApprovedNodes[cloned.Nodes[i].ID] = true
+				}
+			}
+		} else {
+			for i := range cloned.Nodes {
+				delete(cloned.Nodes[i].Config, "approved")
+			}
+		}
+		res, err := a.executor.Run(ctx, cloned, opts)
+		if err != nil {
+			return failedWF("loop_failed", fmt.Sprintf("第 %d 轮子图失败：%s", i+1, err), ""), nil
+		}
+		ran++
+		status, text := iterationSummary(res)
+		summaries = append(summaries, fmt.Sprintf("第%d轮[%s] %s", i+1, status, truncateStr(text, 1000)))
+		if res.Status == workflow.RunWaitingApproval {
+			env := workflow.ApprovalEnvelope(
+				fmt.Sprintf("循环第 %d 轮子图等待审批（节点 %s）", i+1, res.WaitingNode),
+				"在审批中心处理后重跑容器")
+			env.Data = map[string]any{"iterations": ran, "summaries": summaries}
+			return env, nil
+		}
+		if condMode != "" {
+			hit := evalLoopCondition(cond, status, text)
+			if condMode == "until" && hit {
+				stopped = "condition_met"
+				break
+			}
+			if condMode == "while" && !hit {
+				stopped = "condition_lost"
+				break
+			}
+		}
+		if res.Status == workflow.RunFailed && condMode == "" {
+			stopped = "subgraph_failed"
+			break
+		}
+	}
+	if ran == rounds && condMode != "" {
+		stopped = "max_iterations"
+	}
+	summary := fmt.Sprintf("循环容器完成 %d 轮（%s）", ran, stopped)
+	if len(summaries) > 0 {
+		summary += "：" + truncateStr(summaries[len(summaries)-1], 200)
+	}
+	data := map[string]any{
+		"iterations": ran, "stopped_reason": stopped, "summaries": summaries,
+		"prompt_stack": promptStackIn(inputs),
+	}
+	if stopped == "subgraph_failed" {
+		// A failed round must not read as a completed workflow
+		// (dispatch trial: model 530 -> task failed -> loop ok).
+		data["error_code"] = "subgraph_failed"
+		env := workflow.FailedEnvelope(summary, "看 summaries 里失败轮次的原因，修复后重跑容器")
+		env.Data = data
+		return env, nil
+	}
+	return workflow.OKEnvelope(summary, data, nil), nil
+}
+
+func (h *handlers) loop(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
+	if node.Preset == "each" {
+		var items []any
+		if arr, ok := node.Config["items"].([]any); ok {
+			items = arr
+		} else if arr, ok := inputs["items"].([]any); ok {
+			items = arr
+		} else {
+			obj := firstNonEmpty(strIn(node.Config, "items"), strIn(inputs, "objective"), node.Goal)
+			for _, line := range strings.Split(obj, "\n") {
+				if line = strings.TrimSpace(line); line != "" {
+					items = append(items, line)
+				}
+			}
+		}
+		if len(items) == 0 {
+			return failedWF("empty_items", "遍历循环没有列表（config.items 或每行一项）", ""), nil
+		}
+		if len(items) > maxLoopIterations {
+			return failedWF("too_many_items", fmt.Sprintf("列表 %d 项超过上限 %d", len(items), maxLoopIterations), ""), nil
+		}
+		return h.runLoop(ctx, node, inputs, len(items), items, "", "")
+	}
+	count := 0
+	if v, ok := numIn(node.Config, "count", "iterations"); ok {
+		count = int(v)
+	} else if v, ok := numIn(inputs, "count", "iterations"); ok {
+		count = int(v)
+	} else if v, err := strconv.Atoi(strings.TrimSpace(firstNonEmpty(strIn(inputs, "objective"), node.Goal))); err == nil {
+		count = v
+	}
+	if count <= 0 || count > maxLoopIterations {
+		return failedWF("bad_count", fmt.Sprintf("循环次数 %d 超出范围 [1,%d]", count, maxLoopIterations), "在节点参数里填次数"), nil
+	}
+	return h.runLoop(ctx, node, inputs, count, nil, "", "")
+}
+
+func (h *handlers) conditionLoop(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
+	mode := node.Preset
+	if mode != "while" {
+		mode = "until"
+	}
+	cond := firstNonEmpty(strIn(node.Config, "condition"), strIn(inputs, "condition"))
+	if cond == "" {
+		if v := strIn(node.Config, "until_contains"); v != "" {
+			cond, mode = "contains:"+v, "until"
+		} else if v := strIn(node.Config, "while_contains"); v != "" {
+			cond, mode = "contains:"+v, "while"
+		} else {
+			cond = strings.TrimSpace(firstNonEmpty(strIn(inputs, "objective"), node.Goal))
+		}
+	}
+	if cond == "" {
+		return failedWF("missing_condition", "条件循环缺条件（contains:文本 / status_ok 等）", ""), nil
+	}
+	maxRounds := 10
+	if v, ok := numIn(node.Config, "max_iterations", "max_rounds"); ok {
+		maxRounds = int(v)
+	} else if v, ok := numIn(inputs, "max_iterations", "max_rounds"); ok {
+		maxRounds = int(v)
+	}
+	if maxRounds <= 0 || maxRounds > maxLoopIterations {
+		return failedWF("bad_max_iterations", fmt.Sprintf("最大轮次 %d 超出范围 [1,%d]", maxRounds, maxLoopIterations), ""), nil
+	}
+	return h.runLoop(ctx, node, inputs, maxRounds, nil, mode, cond)
+}

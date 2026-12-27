@@ -1,0 +1,119 @@
+{
+ "description": "模型先根据问题主动给出检索关键词，知识库节点用关键词做 BM25 模糊搜索（不把知识库全量塞进上下文），再由模型只根据召回片段总结输出并标注来源。",
+ "id": "knowledge-search",
+ "keywords": [
+  "知识库检索",
+  "查知识库",
+  "检索问答",
+  "wiki 搜索",
+  "knowledge search"
+ ],
+ "name": "知识库主动检索问答",
+ "nodes": [
+  {
+   "goal": "接收问题",
+   "id": "start_q",
+   "inputs": {
+    "question": "{{param.question}}"
+   },
+   "preset": "start",
+   "side_effect": "read_only",
+   "timeout_ms": 10000,
+   "type": "start"
+  },
+  {
+   "depends_on": [
+    "start_q"
+   ],
+   "goal": "根据问题主动给出知识库检索关键词",
+   "id": "make_keywords",
+   "inputs": {
+    "objective": "问题：{{param.question}}\n请给出 3-6 个用于知识库模糊搜索的关键词（空格分隔，优先具体名词与术语，不要整句）。关键词串同时放进 summary 和 data.output，两处只写关键词串本身。"
+   },
+   "preset": "fast",
+   "role": "researcher",
+   "side_effect": "read_only",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "config": {
+    "top_k": "{{param.top_k}}"
+   },
+   "depends_on": [
+    "make_keywords"
+   ],
+   "goal": "用模型给的关键词模糊搜索知识库",
+   "id": "search_kb",
+   "inputs": {
+    "query": "{{make_keywords.output}}"
+   },
+   "preset": "search",
+   "side_effect": "read_only",
+   "timeout_ms": 30000,
+   "type": "knowledge"
+  },
+  {
+   "config": {
+    "template": "检索关键词：{{keywords}}\n\n召回内容：\n{{context}}"
+   },
+   "depends_on": [
+    "search_kb"
+   ],
+   "goal": "组装检索词与召回片段",
+   "id": "assemble",
+   "inputs": {
+    "context": "{{search_kb.data.context}}",
+    "keywords": "{{make_keywords.output}}"
+   },
+   "preset": "render",
+   "side_effect": "read_only",
+   "timeout_ms": 10000,
+   "type": "template"
+  },
+  {
+   "depends_on": [
+    "assemble"
+   ],
+   "goal": "只根据召回内容总结回答并标注来源",
+   "id": "answer",
+   "inputs": {
+    "objective": "问题：{{param.question}}\n只根据下面检索到的内容总结回答，简短直接，每条结论后标注来源标题；检索内容没提到的不要编造，明确说未检索到。回答正文同时放进 summary 和 data.output，两处写同一内容。\n\n{{assemble.output}}"
+   },
+   "preset": "fast",
+   "role": "writer",
+   "side_effect": "read_only",
+   "timeout_ms": 0,
+   "type": "llm"
+  },
+  {
+   "depends_on": [
+    "answer"
+   ],
+   "goal": "输出关键词与回答",
+   "id": "finish",
+   "inputs": {
+    "answer": "{{answer.output}}",
+    "keywords": "{{make_keywords.output}}"
+   },
+   "preset": "end",
+   "side_effect": "read_only",
+   "timeout_ms": 10000,
+   "type": "end"
+  }
+ ],
+ "params": [
+  {
+   "label": "要查的问题",
+   "name": "question",
+   "required": true,
+   "type": "string"
+  },
+  {
+   "default": 5,
+   "label": "召回条数",
+   "name": "top_k",
+   "type": "int"
+  }
+ ]
+}

@@ -1,0 +1,2 @@
+- Skills-MCP: 导入按钮、预览 skill/mcp 的框、手动开关启用/关闭（用户 2026-12-27，等跑通 dsh 基础功能再执行）
+- 项目名 LEVER / Lever, slogan: Small agents. Big tasks. One coordinated system. (2026-12-27)

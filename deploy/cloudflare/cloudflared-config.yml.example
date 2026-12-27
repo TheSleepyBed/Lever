@@ -1,0 +1,23 @@
+# cloudflared tunnel config example (P4-02).
+# Copy to ~/.cloudflared/config.yml and replace every <placeholder>.
+# The credentials file is a bearer secret: keep it 0600, never commit.
+tunnel: <tunnel-id>
+credentials-file: /home/<user>/.cloudflared/<tunnel-id>.json
+
+# Optional: metrics/health endpoint for local monitoring only.
+# metrics: 127.0.0.1:2000
+
+ingress:
+  # API hostname -> local Go daemon. The daemon stays bound to
+  # 127.0.0.1; only the tunnel exposes it, and the daemon still
+  # enforces password + TOTP for remote sessions.
+  - hostname: api.example.com
+    service: http://127.0.0.1:8787
+    originRequest:
+      # SSE event stream (/api/events) must not be buffered/timeout-killed.
+      noTLSVerify: false
+      connectTimeout: 10s
+      # Long-lived approval waits happen over SSE/polling, not one request.
+      httpHostHeader: api.example.com
+  # Mandatory catch-all.
+  - service: http_status:404
