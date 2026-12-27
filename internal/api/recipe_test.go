@@ -92,3 +92,19 @@ func TestValidateRecipeWrappersAndDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRecipeTemplateDependsOnEdges(t *testing.T) {
+	raw := `{"name":"tpl","nodes":[
+		{"id":"a","type":"file","goal":"in"},
+		{"id":"b","type":"aggregator","goal":"merge","depends_on":["a"]}]}`
+	p, err := validateRecipe([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Edges) != 1 || p.Edges[0]["from"] != "a" || p.Edges[0]["to"] != "b" {
+		t.Errorf("depends_on edges = %v", p.Edges)
+	}
+	if p.Nodes[1]["name"] != "b" {
+		t.Errorf("name fallback = %v", p.Nodes[1]["name"])
+	}
+}

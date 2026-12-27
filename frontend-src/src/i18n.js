@@ -14,7 +14,7 @@ export const EN={
  '退出登录':'Log out','演示数据模式':'Demo data','登录':'Log in','首次初始化':'First-time setup',
  '密码':'Password','一次性码':'One-time code','发送':'Send','取消':'Cancel','删除':'Delete',
  '拒绝':'Reject','丢弃':'Discard','标题':'Title','分类':'Category','确认':'Confirm','编辑':'Edit',
- '刷新':'Refresh','打开':'Open','关闭':'Close','添加':'Add','恢复':'Restore','系统':'System',
+ '刷新':'Refresh','打开':'Open','关闭':'Close','工作流工具栏大小':'Workflow toolbar size','画布右侧悬浮工具栏的缩放倍数，默认 1.30×，立即生效。':'Scale of the floating canvas toolbar, default 1.30x, applies immediately.','缺失':'Missing','均已加载':'All loaded','添加':'Add','恢复':'Restore','系统':'System',
  '备份':'Backup','定时任务':'Scheduled tasks','事件日志':'Event log','模型 API':'Model API',
  '保存（立即生效）':'Save (applies now)','测试连接':'Test connection','超时 ms':'Timeout ms (0 = none)',
  '清除已存 api_key':'Clear stored api_key','新增记忆':'Add memory','记住':'Remember',

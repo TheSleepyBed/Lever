@@ -177,7 +177,7 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 			name, _ = node["title"].(string)
 		}
 		if name == "" {
-			name = typ
+			name = id
 		}
 		objective, _ := node["objective"].(string)
 		if objective == "" {
@@ -215,7 +215,23 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 		From string `json:"from"`
 		To   string `json:"to"`
 	}
-	if rawEdges, ok := root["edges"].([]any); ok {
+	// Template files carry depends_on instead of edges: derive links
+	// so importing a template keeps its wiring.
+	rawEdgeList, _ := root["edges"].([]any)
+	if len(rawEdgeList) == 0 {
+		for _, rn := range rawNodes {
+			node, _ := rn.(map[string]any)
+			to, _ := node["id"].(string)
+			if deps, ok := node["depends_on"].([]any); ok {
+				for _, d := range deps {
+					if from, ok := d.(string); ok {
+						rawEdgeList = append(rawEdgeList, map[string]any{"from": from, "to": to})
+					}
+				}
+			}
+		}
+	}
+	if rawEdges, ok := rawEdgeList, true; ok {
 		for i, re := range rawEdges {
 			edge, ok := re.(map[string]any)
 			if !ok {

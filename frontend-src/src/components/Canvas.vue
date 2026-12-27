@@ -7,14 +7,23 @@ import '@xyflow/vue/dist/style.css'
 import NodeCard from './NodeCard.vue'
 import {NODE_TYPES,NODE_CATEGORIES,PORT_COLOR,PORT_LABEL,api,parseRecipeLocal} from '../lib.js'
 import {t} from '../i18n.js'
-const props=defineProps({nodes:Array,edges:Array,selected:String,missing:Array,models:Array,demo:Boolean,sideOpen:{type:Boolean,default:true}})
+/* JSON clone: structuredClone throws DataCloneError on Vue reactive
+   proxies (import preview, props) — that silently killed confirm. */
+const clone=v=>v===undefined?undefined:JSON.parse(JSON.stringify(v))
+const props=defineProps({nodes:Array,edges:Array,selected:String,missing:Array,models:Array,demo:Boolean,sideOpen:{type:Boolean,default:false}})
 const emit=defineEmits(['update:nodes','update:edges','select','run','toast','install','make','templates','example','update:sideOpen'])
 const mode=ref(new URLSearchParams(location.search).get('mode')==='form'?'form':'graph')
 const tab=ref(new URLSearchParams(location.search).get('tab')||'missing')
 const search=ref('')
 const pickerOpen=ref(false),pickerCat=ref(NODE_CATEGORIES[0].id)
-/* Capability panel toggled from the dock icon; minimizing hides it entirely. */
+/* Capability panel: same liquid-glass pop-out as saved recipes —
+   hugs the dock's inner side with a 5px gap, same height as the dock.
+   recipesOpen is declared below; toggleCap only runs on click. */
 function setSideCollapsed(v){emit('update:sideOpen',!v)}
+async function toggleCap(){const open=!props.sideOpen
+ if(open){recipesOpen.value=false;menuFor.value=null}
+ emit('update:sideOpen',open)
+ if(open){await nextTick();measureDock()}}
 const legendOpen=ref(localStorage.getItem('pa-legend')!=='0')
 function setLegend(v){legendOpen.value=v;localStorage.setItem('pa-legend',v?'1':'0')}
 /* Floating liquid-glass dock: drag by the grip, snaps to the nearest
@@ -28,23 +37,25 @@ const dragging=ref(null)
 const dockVertical=computed(()=>dock.value.edge==='left'||dock.value.edge==='right')
 const expandBack=computed(()=>dockVertical.value
  ?dock.value.along>wrapSize.value.h*.55:dock.value.along>wrapSize.value.w*.55)
-/* Grip centre offset from the dock's leading edge at the halved dock
-   size (padding 5 + grip 15/2 ≈ 14). */
-const GRIP_OFF=14
+/* Grip centre offset from the dock's leading edge (padding 7 + grip 20/2). */
+/* Dock scale: settings slider (default 1.3), live via window event. */
+const dockScale=ref(Math.min(2,Math.max(.7,parseFloat(localStorage.getItem('pa-dock-scale'))||1.3)))
+addEventListener('pa-dock-scale',e=>{dockScale.value=e.detail;nextTick(measureDock)})
+const GRIP_OFF=17
 const dockStyle=computed(()=>{
  if(dragging.value)return{left:dragging.value.x+'px',top:dragging.value.y+'px',
-  transform:'translate(-50%,-'+GRIP_OFF+'px)'}
+  transform:'translate(-50%,-'+(17*dockScale.value/1.3)+'px)'}
  const lim=(dockVertical.value?wrapSize.value.h:wrapSize.value.w)-24
  const a=Math.max(24,Math.min(dock.value.along,lim)),s={[dock.value.edge]:'12px'}
- if(dockVertical.value){if(expandBack.value)s.bottom=(wrapSize.value.h-a-GRIP_OFF)+'px';else s.top=(a-GRIP_OFF)+'px'}
- else if(expandBack.value)s.right=(wrapSize.value.w-a-GRIP_OFF)+'px';else s.left=(a-GRIP_OFF)+'px'
+ if(dockVertical.value){if(expandBack.value)s.bottom=(wrapSize.value.h-a-17*dockScale.value/1.3)+'px';else s.top=(a-17*dockScale.value/1.3)+'px'}
+ else if(expandBack.value)s.right=(wrapSize.value.w-a-17*dockScale.value/1.3)+'px';else s.left=(a-17*dockScale.value/1.3)+'px'
  return s})
 function persistDock(){localStorage.setItem('pa-dock',JSON.stringify(dock.value))}
 function toggleDock(){dock.value.collapsed=!dock.value.collapsed;persistDock();
- if(recipesOpen.value){nextTick(measureDock);setTimeout(measureDock,600)}}
+ if(recipesOpen.value||props.sideOpen){nextTick(measureDock);setTimeout(measureDock,600)}}
 function dockDragStart(e){
  if(e.button!==undefined&&e.button!==0)return
- e.preventDefault();recipesOpen.value=false;menuFor.value=null
+ e.preventDefault();recipesOpen.value=false;menuFor.value=null;emit('update:sideOpen',false)
  const r=wrapRef.value.getBoundingClientRect()
  const move=ev=>{dragging.value={
   x:Math.max(20,Math.min(r.width-20,ev.clientX-r.left)),
@@ -127,7 +138,7 @@ function addNode(type){const id='n'+Date.now().toString(36);const d=NODE_DEFAULT
  pickerOpen.value=false
  emit('update:nodes',[...props.nodes,{id,type,name:NODE_TYPES[type].label,x:120+Math.random()*260,
   y:120+Math.random()*220,status:'queued',objective:d.objective||'',preset:d.preset||'',
-  config:structuredClone(d.config||{}),exposed:true,meta:''}])
+  config:clone(d.config||{}),exposed:true,meta:''}])
  emit('select',id)}
 function syncConfig(n){n.config=n.config||{}
  if(n.type==='prompt')n.config.prompt=n.objective
@@ -163,11 +174,11 @@ const stack=ref([])
 function enterSubgraph(n){if(!['loop','condition_loop'].includes(n.type))return
  stack.value.push({nodes:props.nodes,edges:props.edges,id:n.id,name:n.name})
  const sg=n.config?.subgraph||{nodes:[],edges:[]}
- emit('update:nodes',structuredClone(sg.nodes||[]));emit('update:edges',structuredClone(sg.edges||[]))
+ emit('update:nodes',clone(sg.nodes||[]));emit('update:edges',clone(sg.edges||[]))
  emit('toast','已进入子图「'+n.name+'」，编辑完点返回上层保存')}
 function exitSubgraph(){const top=stack.value.pop();if(!top)return
  const parent=top.nodes.map(n=>n.id===top.id?{...n,config:{...(n.config||{}),
-   subgraph:{nodes:structuredClone(props.nodes),edges:structuredClone(props.edges)}}}:n)
+   subgraph:{nodes:clone(props.nodes),edges:clone(props.edges)}}}:n)
  emit('update:nodes',parent);emit('update:edges',top.edges);emit('select',top.id)
  emit('toast','子图已保存回容器节点')}
 function exportSubgraph(n){const a=document.createElement('a')
@@ -241,20 +252,20 @@ async function recipesCall(method,path,body){
   const list=demoStore(),id=path.split('/')[3]
   const find=()=>list.find(r=>String(r.id)===String(id))
   if(method==='GET'&&!id)return{ok:true,data:{recipes:list.map(recipeMeta)}}
-  if(method==='GET'){const r=find();return r?{ok:true,data:{recipe:{...recipeMeta(r),preview:structuredClone(r.preview)}}}:{ok:false,err:'配方不存在'}}
+  if(method==='GET'){const r=find();return r?{ok:true,data:{recipe:{...recipeMeta(r),preview:clone(r.preview)}}}:{ok:false,err:'配方不存在'}}
   if(method==='POST'&&!id){const now=Date.now()
    const r={id:'demo-'+now.toString(36),name:body.name,created_at:now,updated_at:now,
-    preview:structuredClone(body.recipe)}
+    preview:clone(body.recipe)}
    list.unshift(r);demoWrite(list);return{ok:true,data:{recipe:{...recipeMeta(r),preview:r.preview}}}}
   if(method==='POST'){const src=find();if(!src)return{ok:false,err:'配方不存在'}
-   const now=Date.now(),copy=structuredClone(src)
+   const now=Date.now(),copy=clone(src)
    copy.id='demo-'+now.toString(36);copy.name=src.name+' 副本'
    copy.created_at=now;copy.updated_at=now
    if(copy.preview)copy.preview.name=copy.name
    list.unshift(copy);demoWrite(list);return{ok:true,data:{recipe:recipeMeta(copy)}}}
   const r=find();if(!r)return{ok:false,err:'配方不存在'}
   if(method==='PATCH'){r.name=body.name;if(r.preview)r.preview.name=body.name}
-  if(method==='PUT'){if(body.name)r.name=body.name;r.preview=structuredClone(body.recipe)}
+  if(method==='PUT'){if(body.name)r.name=body.name;r.preview=clone(body.recipe)}
   if(method==='DELETE'){demoWrite(list.filter(x=>x!==r));return{ok:true,data:{}}}
   r.updated_at=Date.now();demoWrite(list);return{ok:true,data:{recipe:recipeMeta(r)}}}
  const r=await api(path,{method,body:body?JSON.stringify(body):undefined})
@@ -270,8 +281,9 @@ function measureDock(){
  if(!dockRef.value||!wrapRef.value)return
  const d=dockRef.value.getBoundingClientRect(),w=wrapRef.value.getBoundingClientRect()
  dockRect.value={left:d.left-w.left,top:d.top-w.top,width:d.width,height:d.height}}
-watch(wrapSize,()=>{if(recipesOpen.value)measureDock()})
-watch(()=>dock.value.edge,()=>{if(recipesOpen.value)nextTick(measureDock)})
+watch(wrapSize,()=>{if(recipesOpen.value||props.sideOpen)measureDock()})
+watch(()=>dock.value.edge,()=>{if(recipesOpen.value||props.sideOpen)nextTick(measureDock)})
+watch(()=>props.sideOpen,v=>{if(v)nextTick(measureDock)})
 /* Panel hugs the dock's inner side with a 5px gap; vertical dock ->
    same height as the dock, horizontal dock -> below/above it with a
    capped height. Width ~260px, shrunk so it never leaves the wrap. */
@@ -295,7 +307,16 @@ const panelStyle=computed(()=>{
    s.height=Math.min(380,Math.max(160,d.top-17))+'px';s.transformOrigin='center bottom'}
  }
  return s})
+/* Capability panel shares the recipes geometry (5px gap, dock height)
+   but runs a little wider for the install/make actions. */
+const capPanelStyle=computed(()=>{const s={...panelStyle.value}
+ const w=wrapSize.value.w,d=dockRect.value
+ if(d&&(dock.value.edge==='left'||dock.value.edge==='right'))
+  s.width=Math.max(170,Math.min(320,w-d.width-27))+'px'
+ else if(d)s.width=Math.max(190,Math.min(320,w-16))+'px'
+ return s})
 async function toggleRecipes(){
+ if(!recipesOpen.value)emit('update:sideOpen',false)
  recipesOpen.value=!recipesOpen.value;menuFor.value=null
  if(recipesOpen.value){await nextTick();measureDock();loadRecipes()}}
 function fmtWhen(ts){
@@ -307,8 +328,8 @@ function fmtWhen(ts){
  if(mins<10080)return Math.floor(mins/1440)+' 天前'
  return d.toLocaleDateString()}
 function applyPreview(p){
- const nodes=structuredClone(p.nodes||[]).map(n=>({config:{},exposed:false,meta:'',preset:'',objective:'',...n,status:'queued'}))
- emit('update:nodes',nodes);emit('update:edges',structuredClone(p.edges||[]))
+ const nodes=clone(p.nodes||[]).map(n=>({config:{},exposed:false,meta:'',preset:'',objective:'',...n,status:'queued'}))
+ emit('update:nodes',nodes);emit('update:edges',clone(p.edges||[]))
  if(nodes[0])emit('select',nodes[0].id)}
 async function useRecipe(r){
  if(recipeBusyId.value)return
@@ -406,7 +427,8 @@ function onImportFile(ev){const f=ev.target.files?.[0];ev.target.value=''
  if(f.size>1024*1024){importErr.value='配方文件超过 1MB 上限，已拒绝';return}
  f.text().then(txt=>{importText.value=txt;previewRecipe(txt)})}
 async function confirmImport(){const p=importPreview.value;if(!p)return
- emit('update:nodes',structuredClone(p.nodes));emit('update:edges',structuredClone(p.edges||[]))
+ try{emit('update:nodes',clone(p.nodes));emit('update:edges',clone(p.edges||[]))}
+ catch(e){importErr.value='导入失败：'+e.message;return}
  if(p.nodes[0])emit('select',p.nodes[0].id)
  importOpen.value=false;importPreview.value=null;importText.value=''
  /* Imported recipes join the library automatically and become the
@@ -432,7 +454,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
  else emit('toast','没找到节点')}
 </script>
 <template>
-<div class="canvaswrap" ref="wrapRef" :class="'dock-'+dock.edge">
+<div class="canvaswrap" ref="wrapRef" :class="'dock-'+dock.edge" :style="{'--dockscale':dockScale}">
  <div class="titlepill"><b>{{nodes.length?'工作流':''}}</b><span class="muted small num">{{stats}}</span>
   <span class="chip" :class="missing.length?'err':'ok'">{{missing.length?`缺失 ${missing.length}`:'所需能力均已加载'}}</span></div>
  <nav class="dock" ref="dockRef" :class="{vert:dockVertical,rev:expandBack,collapsed:dock.collapsed,dragging:!!dragging}"
@@ -448,7 +470,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3.5h11a1 1 0 0 1 1 1v11"/><rect x="3.5" y="8.5" width="13" height="12" rx="2.5"/><path d="M7 12.5h6M7 16h4"/></svg>
    <span class="tip">{{t('模板库')}}</span></button>
   <button class="dockbtn cap" :class="{on:sideOpen}" :aria-label="sideOpen?t('最小化能力面板'):t('打开能力面板')"
-   @click="emit('update:sideOpen',!sideOpen)">
+   @click="toggleCap">
    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M15 4.5v15"/></svg>
    <span v-if="missing.length" class="dockbadge num">{{missing.length}}</span>
    <span class="tip">{{sideOpen?t('最小化能力面板'):t('打开能力面板')}}</span></button>
@@ -544,42 +566,20 @@ function doSearch(){const q=search.value.trim();if(!q)return
    </div>
   </template>
  </section>
- <div v-if="pickerOpen" class="pickerbg" @click="pickerOpen=false"></div>
- <div v-if="pickerOpen" class="picker card" :style="pickerStyle">
-  <div class="pickercats">
-   <button v-for="c in NODE_CATEGORIES" :key="c.id" :class="{on:pickerCat===c.id}"
-    @click="pickerCat=c.id">{{t(c.label)}}<span class="muted num"> {{c.types.length}}</span></button>
-  </div>
-  <div class="pickergrid">
-   <button v-for="k in pickerTypes" :key="k" class="pickernode" @click="addNode(k)">
-    <span class="dot" :style="{background:NODE_TYPES[k].color}"></span>{{t(NODE_TYPES[k].label)}}
-    <span class="muted small num">{{k}}</span></button>
-  </div>
-  <button class="pickerclose" title="关闭" @click="pickerOpen=false">×</button>
- </div>
- <div v-if="stack.length" class="crumb">
-  <button class="btn sm" @click="exitSubgraph">{{t('← 返回上层（保存子图）')}}</button>
-  <span class="muted small">子图编辑中：{{stack.map(x=>x.name).join(' / ')}}（对外只暴露容器接口，细节藏在里面）</span>
- </div>
- <div v-if="mode==='graph'" class="grapharea" @dragover.prevent @drop="onDrop">
-  <div class="palette">
-    <input class="inp search" v-model="search" placeholder="定位节点名称、类型…" @keyup.enter="doSearch">
-  </div>
-  <VueFlow v-model:nodes="flowNodes" v-model:edges="flowEdges" :node-types="{card:NodeCard}"
-    :default-viewport="{x:16,y:110,zoom:.64}" :min-zoom=".15" :max-zoom="2"
-    @init="onFlowInit" @connect="onConnect" @node-drag-stop="onDragStop" @node-click="e=>emit('select',e.node.id)"
-    @node-double-click="e=>enterSubgraph(props.nodes.find(n=>n.id===e.node.id))" @edge-click="e=>emit('update:edges',edges.filter((_,i)=>'e'+i!==e.edge.id))">
-   <Background :gap="24" :size="1.3" pattern-color="var(--line)"/>
-   <Controls position="bottom-right"/>
-   <MiniMap position="bottom-left" pannable zoomable/>
-  </VueFlow>
-  <aside v-if="sideOpen" class="side card">
-   <div class="tabs">
+ <div v-if="sideOpen" class="recipesbg" @click="setSideCollapsed(true)"></div>
+ <section v-if="sideOpen" class="recipes cappanel" :style="capPanelStyle"
+  :aria-label="t('能力面板')">
+  <header class="recipes-head">
+   <b>{{t('能力面板')}}</b>
+   <span class="chip num" :class="missing.length?'err':'ok'">{{missing.length?t('缺失')+' '+missing.length:t('均已加载')}}</span>
+   <button class="recipes-x" :aria-label="t('关闭')" @click="setSideCollapsed(true)">×</button>
+  </header>
+  <div class="captabs">
     <button :class="{on:tab==='missing'}" @click="tab='missing'">缺失能力({{missing.length}})</button>
     <button :class="{on:tab==='models'}" @click="tab='models'">引用模型({{models.length}})</button>
     <button :class="{on:tab==='params'}" @click="tab='params'">{{t('节点参数')}}</button>
-    <button class="sidemin" :title="t('折叠面板')" :aria-label="t('折叠面板')" @click="setSideCollapsed(true)">−</button>
-   </div>
+  </div>
+  <div class="cappane">
    <div v-if="tab==='missing'" class="pane">
     <p v-if="!missing.length"><span class="chip ok">{{t('所需节点均已加载')}}</span></p>
     <p v-if="!missing.length" class="muted small">{{t('图引用的 skill / MCP / preset / 模型与本机清单核对无缺失，运行已解锁。')}}</p>
@@ -697,7 +697,37 @@ function doSearch(){const q=search.value.trim();if(!q)return
      <div style="margin-top:14px"><button class="btn sm" @click="delNode">删除节点</button></div>
     </template><p v-else class="muted">点一个节点看参数。</p>
    </div>
-  </aside>
+  </div>
+ </section>
+ <div v-if="pickerOpen" class="pickerbg" @click="pickerOpen=false"></div>
+ <div v-if="pickerOpen" class="picker card" :style="pickerStyle">
+  <div class="pickercats">
+   <button v-for="c in NODE_CATEGORIES" :key="c.id" :class="{on:pickerCat===c.id}"
+    @click="pickerCat=c.id">{{t(c.label)}}<span class="muted num"> {{c.types.length}}</span></button>
+  </div>
+  <div class="pickergrid">
+   <button v-for="k in pickerTypes" :key="k" class="pickernode" @click="addNode(k)">
+    <span class="dot" :style="{background:NODE_TYPES[k].color}"></span>{{t(NODE_TYPES[k].label)}}
+    <span class="muted small num">{{k}}</span></button>
+  </div>
+  <button class="pickerclose" title="关闭" @click="pickerOpen=false">×</button>
+ </div>
+ <div v-if="stack.length" class="crumb">
+  <button class="btn sm" @click="exitSubgraph">{{t('← 返回上层（保存子图）')}}</button>
+  <span class="muted small">子图编辑中：{{stack.map(x=>x.name).join(' / ')}}（对外只暴露容器接口，细节藏在里面）</span>
+ </div>
+ <div v-if="mode==='graph'" class="grapharea" @dragover.prevent @drop="onDrop">
+  <div class="palette">
+    <input class="inp search" v-model="search" placeholder="定位节点名称、类型…" @keyup.enter="doSearch">
+  </div>
+  <VueFlow v-model:nodes="flowNodes" v-model:edges="flowEdges" :node-types="{card:NodeCard}"
+    :default-viewport="{x:16,y:110,zoom:.64}" :min-zoom=".15" :max-zoom="2"
+    @init="onFlowInit" @connect="onConnect" @node-drag-stop="onDragStop" @node-click="e=>emit('select',e.node.id)"
+    @node-double-click="e=>enterSubgraph(props.nodes.find(n=>n.id===e.node.id))" @edge-click="e=>emit('update:edges',edges.filter((_,i)=>'e'+i!==e.edge.id))">
+   <Background :gap="24" :size="1.3" pattern-color="var(--line)"/>
+   <Controls position="bottom-right"/>
+   <MiniMap position="bottom-left" pannable zoomable/>
+  </VueFlow>
   <div v-if="legendOpen" class="legend">连线颜色即数据类型：
    <span v-for="(c,k) in PORT_COLOR" :key="k" class="chip" :style="{color:c}">{{PORT_LABEL[k]}}</span>
    <span class="muted">拖端口连线 · 点连线删除 · 拖入配方 JSON 只预览不执行 · 串行执行</span>
@@ -780,8 +810,8 @@ function doSearch(){const q=search.value.trim();if(!q)return
 </template>
 <style scoped>
 .canvaswrap{display:flex;flex-direction:column;height:100%;min-height:0;flex:1;position:relative;
-/* halved dock metrics (was btn42/add57/tpl50/pad8/gap6/r27); mobile bumps touch targets below */
---db:23px;--da:31px;--dt:27px;--dpad:5px;--dgap:3px;--dr:16px;--dgrip:15px;--dockoff:62px}
+/* dock metrics: halved size scaled back up 1.3x per user; mobile bumps touch targets below */
+--db:calc(23px*var(--dockscale,1.3));--da:calc(31px*var(--dockscale,1.3));--dt:calc(27px*var(--dockscale,1.3));--dpad:calc(5px*var(--dockscale,1.3));--dgap:calc(3px*var(--dockscale,1.3));--dr:calc(16px*var(--dockscale,1.3));--dgrip:calc(15px*var(--dockscale,1.3));--dockoff:calc(62px*var(--dockscale,1.3))}
 /* floating title pill (toolbar row removed: canvas takes the full area) */
 .titlepill{position:absolute;top:12px;left:12px;z-index:12;display:flex;align-items:center;gap:10px;
 padding:8px 16px;border-radius:999px;background:var(--glass);backdrop-filter:blur(20px) saturate(1.6);
@@ -810,7 +840,7 @@ background:linear-gradient(180deg,color-mix(in srgb,#fff 26%,transparent),transp
 .dockbtn{position:relative;flex:none;width:var(--db);height:var(--db);border:1px solid transparent;border-radius:8px;
 background:transparent;color:var(--ink);display:grid;place-items:center;
 transition:background .28s,filter .28s,transform .38s cubic-bezier(.22,1.4,.36,1),box-shadow .28s,color .28s}
-.dockbtn svg{width:13px;height:13px;transition:transform .45s cubic-bezier(.22,1.3,.36,1)}
+.dockbtn svg{width:calc(13px*var(--dockscale,1.3));height:calc(13px*var(--dockscale,1.3));transition:transform .45s cubic-bezier(.22,1.3,.36,1)}
 .dockbtn:hover:not(:disabled){background:color-mix(in srgb,var(--ink) 10%,transparent);
 filter:brightness(.94);transform:scale(1.08)}
 .dockbtn:active:not(:disabled){transform:scale(.92);
@@ -829,7 +859,7 @@ box-shadow:inset 0 2px 7px rgba(0,0,0,.30),0 1px 2px rgba(0,0,0,.16)}
 .dockbtn.add{width:var(--da);height:var(--da);border-radius:11px;background:var(--ink);color:var(--bg);
 box-shadow:0 10px 24px color-mix(in srgb,var(--ink) 38%,transparent),
  inset 0 1px 0 color-mix(in srgb,var(--bg) 35%,transparent)}
-.dockbtn.add svg{width:16px;height:16px}
+.dockbtn.add svg{width:calc(16px*var(--dockscale,1.3));height:calc(16px*var(--dockscale,1.3))}
 .dockbtn.add:hover{background:var(--ink);filter:brightness(.86);transform:scale(1.09)}
 .dockbtn.add.on{outline:2px solid var(--accent);outline-offset:2px}
 .dockbtn.add.on svg{transform:rotate(45deg)}
@@ -838,7 +868,7 @@ box-shadow:0 10px 24px color-mix(in srgb,var(--ink) 38%,transparent),
 background:color-mix(in srgb,var(--surface) 62%,transparent);
 border-color:color-mix(in srgb,var(--ink) 14%,transparent);
 box-shadow:0 6px 16px rgba(10,10,25,.14),inset 0 1px 0 color-mix(in srgb,#fff 50%,transparent)}
-.dockbtn.tpl svg{width:15px;height:15px}
+.dockbtn.tpl svg{width:calc(15px*var(--dockscale,1.3));height:calc(15px*var(--dockscale,1.3))}
 .dockbtn.run{width:var(--dt);height:var(--dt);border-radius:10px;background:var(--accent);color:#fff;
 box-shadow:0 8px 20px color-mix(in srgb,var(--accent) 45%,transparent),
  inset 0 1px 0 rgba(255,255,255,.35)}
@@ -888,15 +918,6 @@ transition:left .45s cubic-bezier(.22,1,.36,1),top .45s cubic-bezier(.22,1,.36,1
 .dock-left .palette{left:var(--dockoff)}.dock-top .palette{top:calc(var(--dockoff) + 44px)}
 .palette .search{border-radius:999px;box-shadow:var(--shadow);
 background:color-mix(in srgb,var(--surface) 78%,transparent);backdrop-filter:blur(16px) saturate(1.5)}
-.side{position:absolute;top:12px;right:12px;width:min(330px,calc(100% - var(--dockoff) - 24px));max-height:calc(100% - 24px);
-overflow:auto;z-index:10;animation:sideIn .5s cubic-bezier(.22,1.2,.36,1) both;
-transition:right .45s cubic-bezier(.22,1,.36,1),top .45s cubic-bezier(.22,1,.36,1)}
-@keyframes sideIn{from{opacity:0;transform:translateX(18px) scale(.98)}}
-.dock-right .side{right:var(--dockoff)}.dock-top .side{top:var(--dockoff);max-height:calc(100% - var(--dockoff) - 12px)}
-.dock-bottom .side{max-height:calc(100% - var(--dockoff) - 12px)}
-.sidemin{margin-left:auto;flex:none;width:26px;height:26px;border-radius:8px;border:1px solid var(--line);
-background:var(--surface);color:var(--muted);font-size:16px;line-height:1;cursor:pointer}
-.sidemin:hover{color:var(--ink);border-color:var(--accent)}
 .pane{padding:14px 2px;animation:paneIn .4s cubic-bezier(.22,1.15,.36,1) both}
 @keyframes paneIn{from{opacity:0;transform:translateY(8px)}}
 .miss{border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px;
@@ -1033,14 +1054,22 @@ transition:background .22s,filter .22s,transform .3s cubic-bezier(.22,1.4,.36,1)
 .recipes-menu button:active{transform:scale(.96);box-shadow:inset 0 2px 6px rgba(0,0,0,.26)}
 .recipes-menu button.danger{color:var(--err)}
 .savemodal{max-width:400px}
+/* capability panel: identical liquid-glass shell to .recipes */
+.captabs{position:relative;display:flex;gap:4px;padding:8px 10px 0;flex:none}
+.captabs button{flex:1;border:0;background:transparent;color:var(--muted);font-size:12px;
+font-weight:650;padding:6px 2px;border-radius:9px;white-space:nowrap;
+transition:background .25s,color .25s,filter .25s,transform .35s cubic-bezier(.22,1.4,.36,1)}
+.captabs button:hover{filter:brightness(.94);color:var(--ink)}
+.captabs button.on{background:color-mix(in srgb,var(--ink) 10%,transparent);color:var(--ink)}
+.captabs button:active{transform:scale(.96)}
+.cappane{position:relative;flex:1;min-height:0;overflow-y:auto;padding:4px 12px 12px;scrollbar-width:thin}
+.cappanel .miss{background:color-mix(in srgb,var(--surface) 45%,transparent);
+border-color:color-mix(in srgb,var(--ink) 10%,transparent)}
 /* ===== small screens: dock touch targets grow back a little (still
    far below the original), panels shrink to the viewport ===== */
 @media(max-width:900px){
  .grapharea{overflow:auto;display:flex;flex-direction:column}
  .grapharea .vue-flow{position:relative;flex:none;height:55dvh;min-height:min(380px,60dvh);width:100%}
- .side{position:static;width:auto;max-width:none;margin:64px var(--dockoff) 12px 12px;max-height:42dvh}
- .dock-left .side{margin-left:var(--dockoff);margin-right:12px}
- .dock-top .side{margin-top:calc(var(--dockoff) + 52px)}
  .legend{position:static;transform:none;margin:0 var(--dockoff) 12px 12px;border-radius:14px;animation:none;max-width:none}
  .dock-left .legend{margin-left:var(--dockoff);margin-right:12px}
  .legendmini{position:static;transform:none;margin:0 auto 12px;animation:none}
@@ -1054,9 +1083,9 @@ transition:background .22s,filter .22s,transform .3s cubic-bezier(.22,1.4,.36,1)
  .formcol{max-width:none;width:100%}
 }
 @media(max-width:820px){
- .canvaswrap{--db:30px;--da:38px;--dt:34px;--dpad:6px;--dgap:4px;--dr:20px;--dgrip:19px;--dockoff:74px}
- .dockbtn svg{width:16px;height:16px}.dockbtn.add svg{width:19px;height:19px}
- .dockbtn.tpl svg{width:18px;height:18px}
+ .canvaswrap{--db:calc(30px*var(--dockscale,1.3));--da:calc(38px*var(--dockscale,1.3));--dt:calc(34px*var(--dockscale,1.3));--dpad:calc(6px*var(--dockscale,1.3));--dgap:calc(4px*var(--dockscale,1.3));--dr:calc(20px*var(--dockscale,1.3));--dgrip:calc(19px*var(--dockscale,1.3));--dockoff:calc(74px*var(--dockscale,1.3))}
+ .dockbtn svg{width:calc(16px*var(--dockscale,1.3));height:calc(16px*var(--dockscale,1.3))}.dockbtn.add svg{width:calc(19px*var(--dockscale,1.3));height:calc(19px*var(--dockscale,1.3))}
+ .dockbtn.tpl svg{width:calc(18px*var(--dockscale,1.3));height:calc(18px*var(--dockscale,1.3))}
  .titlepill{gap:7px;padding:6px 12px;font-size:13px}
  .palette{top:56px}
  .dock-top .palette{top:calc(var(--dockoff) + 44px)}

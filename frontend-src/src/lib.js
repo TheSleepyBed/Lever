@@ -169,11 +169,14 @@ export function parseRecipeLocal(text){
   if(!NODE_TYPES[n.type])return{err:'第 '+(i+1)+' 个节点 type='+JSON.stringify(n.type)+' 不是已知节点类型，已拒绝导入'}
   const id=n.id||('n'+(i+1));if(!n.id)warnings.push('第 '+(i+1)+' 个节点缺 id，已自动编号 '+id)
   if(ids.has(id))return{err:'节点 id '+JSON.stringify(id)+' 重复，已拒绝导入'};ids.add(id)
-  nodes.push({id,type:n.type,name:n.name||n.title||n.type,x:n.x??40+i*300,y:n.y??160,
+  nodes.push({id,type:n.type,name:n.name||n.title||id,x:n.x??40+i*300,y:n.y??160,
    status:'queued',objective:n.objective||n.goal||n.config?.prompt||'',preset:n.preset||'',
    config:n.config||{},exposed:!!n.exposed,meta:''})}
  const edges=[],seen=new Set()
- for(const e of(root.edges||[])){const from=e.from||e.source,to=e.to||e.target
+ /* Template files carry depends_on instead of edges: derive links. */
+ const rawEdges=(root.edges&&root.edges.length)?root.edges:
+  root.nodes.flatMap(n=>(n.depends_on||[]).map(d=>({from:d,to:n.id})))
+ for(const e of rawEdges){const from=e.from||e.source,to=e.to||e.target
   if(!ids.has(from)||!ids.has(to))return{err:'连线 '+from+' → '+to+' 指向不存在的节点，已拒绝导入'}
   if(from===to)return{err:'节点 '+from+' 不能连自己'}
   if(seen.has(from+'→'+to)){warnings.push('重复连线 '+from+'→'+to+' 已忽略');continue}
