@@ -35,7 +35,7 @@ func (s *Server) modelSettingsDTO() map[string]any {
 	}
 	cur := s.llm.Settings()
 	return map[string]any{
-		"configured":         cur.BaseURL != "",
+		"configured":         cur.BaseURL != "" && cur.Model != "",
 		"base_url":           cur.BaseURL,
 		"model_name":         cur.Model,
 		"api_key_set":        cur.APIKey != "",
