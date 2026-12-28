@@ -283,3 +283,26 @@ func TestParseEnvelopeErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestParseEnvelopeFoldsTopLevelMoves(t *testing.T) {
+	env, err := policy.ParseEnvelope(`{"status":"ok","summary":"plan","moves":[{"from":"/a/x.txt","to":"/a/docs/x.txt"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moves, ok := env.Data["moves"].([]any)
+	if !ok || len(moves) != 1 {
+		t.Fatalf("moves not folded into data: %+v", env.Data)
+	}
+}
+
+func TestParseEnvelopeExtractsMovesFromSummary(t *testing.T) {
+	raw := "```json\n{\"status\":\"ok\",\"summary\":\"done data.moves=[{\\\"from\\\":\\\"/a/x.txt\\\",\\\"to\\\":\\\"/a/docs/x.txt\\\"}]\",\"artifacts\":[]}\n```"
+	env, err := policy.ParseEnvelope(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moves, ok := env.Data["moves"].([]any)
+	if !ok || len(moves) != 1 {
+		t.Fatalf("moves not extracted: %+v", env.Data)
+	}
+}

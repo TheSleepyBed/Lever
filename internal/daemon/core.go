@@ -157,6 +157,14 @@ func OpenCoreWithMount(cfg *config.Config, dataDir, workspaceDir string, log obs
 	executor := &scheduler.ACPExecutor{
 		Client: client, WorkspaceDir: workspaceDir,
 		AutoMaxLevel: cfg.Approval.AutoMaxLevel,
+		// Sub-agent stream -> durable task events for the task
+		// centre live output box (coalesced upstream).
+		StreamSink: func(taskID, kind, text string) {
+			if len(text) > 16384 {
+				text = text[:16384]
+			}
+			_ = store.AppendEvent(taskID, "", "agent_"+kind, text)
+		},
 	}
 	tasks := task.NewService(store, lm, executor, roles, log, bus, task.Options{
 		HeartbeatInterval: time.Duration(cfg.Limits.HeartbeatMs) * time.Millisecond,

@@ -700,6 +700,10 @@ func (m *Manager) Screenshot(ctx context.Context) ([]byte, ScreenshotMeta, error
 // screenshotLocked captures one frame; caller holds mu and has
 // ensured the browser is started. No logging/touch here.
 func (m *Manager) screenshotLocked(ctx context.Context) ([]byte, ScreenshotMeta, error) {
+	// A frame of a private page is private content too (R04-02).
+	if err := m.enforceCurrentURLLocked(ctx, "screenshot"); err != nil {
+		return nil, ScreenshotMeta{}, err
+	}
 	raw, err := m.cdp.call(ctx, m.sessionID, "Page.captureScreenshot", map[string]any{
 		"format": "png", "captureBeyondViewport": false,
 	})

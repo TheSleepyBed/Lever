@@ -4,13 +4,13 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
-当前版本：**v0.16** — 见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
+当前版本：**v0.30** — 见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
 
 让能力有限的本地模型，在严格资源限制下，通过可靠的工具调用、任务拆解、状态管理和错误恢复，完成原本需要大模型才能完成的复杂工作。
 
 设计要点：主 agent 派单后休眠；子 agent 串行执行、独立上下文、结构化信封回收后销毁上下文；同一时刻只有一个会话调模型（租约）；写文件/联网/装扩展等动作先审批（fail-closed，挂起不占租约）；Go 单二进制 + Web UI，Linux/Windows 同一份代码，常驻约 20MiB。
 
-集成版 `2.0.0-vue`（整站 Vue 3 + Vue Flow 前端，构建产物 `frontend/dist` 静态嵌入 Go 二进制，运行时单二进制；前端源码在 `frontend-src/`，`npm run build` 重建）。73 项功能对照见 `docs/功能对照清单.md`，测试证据见 `docs/测试报告.md`，界面截图在 `screenshots/`。
+整站 Vue 3 + Vue Flow 前端，构建产物 `frontend/dist` 静态嵌入 Go 二进制，运行时单二进制；前端源码在 `frontend-src/`，`npm run build` 重建）。73 项功能对照见 `docs/功能对照清单.md`，测试证据见 `docs/测试报告.md`，界面截图在本地 `screenshots/`（不进交付包、不进 Git）。
 
 
 - **对话历史竖栏**：对话中心左侧悬浮竖栏，收起为窄 icon 列、悬浮展开标题，新建对话在栏最下面；贴左侧导航栏 10px，图标/文字蓝色；多会话本地存储。
@@ -46,7 +46,7 @@ lever-windows.exe -config config.toml    # Windows
 ## 使用
 
 - **对话中心**：DeepSeek 式输入框（圆角框、深度思考/智能搜索/任务模式胶囊、回形针附件、圆形发送、工作区/模式下拉、模型+思考档位显示）。任务模式关=与模型多轮讨论拍板（不建任务）；开=发送即建工作流任务串行派发，结论回对话，讨论背景与附件一并进任务上下文。拖放/选文件/粘贴上传图片、视频、文件（单文件 ≤200MB，存 `data/chat-uploads/`），模型拿到本机绝对路径，图片 ≤8MB 还以多模态附上。思考档位 low/medium/high/max（`reasoning_effort`+`thinking_budget`+提示词三重传达，严格服务端 400 时自动降级重试），深度思考胶囊可关。智能搜索需先启用 SearXNG（`[search] mode=local|vps`），未启用时胶囊禁用并说明，不假装联网。
-- **工作流画布**：28 类节点，按 触发/推理/控制流/数据处理/执行/存储 分类添加（点类别标签只显示该类）：start/schedule/timer、llm/dispatch/classifier/extractor/prompt、condition/loop/condition_loop/approval/end、template/aggregator/assigner/doc_extract、tool/code/http/browser/skill/mcp/search/fetch、knowledge/memory/file。拖拽连线，或表单模式只填关键参数；「导出配方/导入配方」对称：导入支持文件/粘贴 JSON/拖放，校验版本（v1）/节点类型/连线与 DAG，剥离密钥与 approved 等保留字段，预览确认后才载入画布（不自动执行）并自动存入「已保存配方」库（dock 图层 icon 旁 5px 等高展开面板，点击即用，… 菜单改名/删除/副本；保存 icon 首次命名、之后覆盖，存于 data/recipes.json，密钥剥离后落盘）；「一键示例工作流」可直接载入检查；「模板库」12 个模板预览后运行。缺失的 skill/mcp 会在右侧提示补齐，补齐前运行禁用。新增三类节点：**定时器**（延时指定秒数后放行下游，上限 24h）、**定时任务**（cron 表达式或指定时间 HH:MM/RFC3339，到点放行，复用 watchdog cron 引擎，上限 7 天，不占模型租约）、**Prompt**（节点框内写 prompt，执行流经过时按串联顺序叠加进下游模型输入，多 prompt 串联顺序明确，画布参数与表单模式均可编辑）。**循环容器**（固定次数/遍历列表）与**条件循环**（until/while 条件，最大轮次防死循环）：一整块子图打包成容器节点，对外只暴露输入/输出与循环参数，画布双击进子图编辑、返回上层保存，可导出子图配方复用；外层保持 DAG，每轮串行执行不占额外租约，子图内需审批的节点不会被容器绕过（声明 read_only 不能降级写操作，approved 等保留字段导入时剥离，容器批准才下传）。**Dify 式节点**：条件分支（config.branch 门控下游、未走分支自动跳过）/问题分类器（规则或模型）/代码执行（python/javascript 受控执行：审批+超时+无密钥环境，非强沙箱）/模板转换/变量聚合（容忍被跳分支）/变量赋值/参数提取器/文档提取器（txt/md/pdf）/HTTP 请求（审批+SSRF 防护）/开始/结束。**派发子 Agent（dispatch）**：每次执行向任务服务提交一个全新子任务（新 ACP 会话、独立上下文、串行模型租约）并同步等信封，目标可用 `{{_item}}`/`{{iteration}}` 模板、角色可选（默认 researcher）；放进循环/条件循环容器即每轮一个一次性子 agent、互不知情（模板库「循环派发子 Agent（演示）」；「文件夹视频逐个总结」即遍历文件夹视频、每视频派一个子 agent 用 video-understanding 技能看完总结、最后汇总报告，loop/each 的 `config.extensions` 按扩展名过滤 file_walk 条目）。节点本身 L1 自动执行，子 agent 内的危险动作仍在任务内挂起等审批；需要 dsh 执行体（无 dsh 时任务会失败信封，不走 provider 直连）。
+- **工作流画布**：28 类内置节点 + 自定义节点，按 触发/推理/控制流/数据处理/执行/存储 分类添加（点类别标签只显示该类）：start/schedule/timer、llm/dispatch/classifier/extractor/prompt、condition/loop/condition_loop/approval/end、template/aggregator/assigner/doc_extract、tool/code/http/browser/skill/mcp/search/fetch、knowledge/memory/file。拖拽连线，或表单模式只填关键参数；「导出配方/导入配方」对称：导入支持文件/粘贴 JSON/拖放，校验版本（v1）/节点类型/连线与 DAG，剥离密钥与 approved 等保留字段，预览确认后才载入画布（不自动执行）并自动存入「已保存配方」库（dock 图层 icon 旁 5px 等高展开面板，点击即用，… 菜单改名/删除/副本；保存 icon 首次命名、之后覆盖，存于 data/recipes.json，密钥剥离后落盘）；「一键示例工作流」可直接载入检查；「模板库」13 个模板预览后运行（需额外能力——dsh、未随包技能、SearXNG——的模板在描述首句声明需自备什么）。缺失的 skill/mcp 会在右侧提示补齐，补齐前运行禁用。新增三类节点：**定时器**（延时指定秒数后放行下游，上限 24h）、**定时任务**（cron 表达式或指定时间 HH:MM/RFC3339，到点放行，复用 watchdog cron 引擎，上限 7 天，不占模型租约）、**Prompt**（节点框内写 prompt，执行流经过时按串联顺序叠加进下游模型输入，多 prompt 串联顺序明确，画布参数与表单模式均可编辑）。**循环容器**（固定次数/遍历列表）与**条件循环**（until/while 条件，最大轮次防死循环）：一整块子图打包成容器节点，对外只暴露输入/输出与循环参数，画布双击进子图编辑、返回上层保存，可导出子图配方复用；外层保持 DAG，每轮串行执行不占额外租约，子图内需审批的节点不会被容器绕过（声明 read_only 不能降级写操作，approved 等保留字段导入时剥离，容器批准才下传）。**Dify 式节点**：条件分支（config.branch 门控下游、未走分支自动跳过）/问题分类器（规则或模型）/代码执行（python/javascript 受控执行：审批+超时+无密钥环境，非强沙箱）/模板转换/变量聚合（容忍被跳分支）/变量赋值/参数提取器/文档提取器（txt/md/pdf）/HTTP 请求（审批+SSRF 防护）/开始/结束。**派发子 Agent（dispatch）**：每次执行向任务服务提交一个全新子任务（新 ACP 会话、独立上下文、串行模型租约）并同步等信封，目标可用 `{{_item}}`/`{{iteration}}` 模板、角色可选（默认 researcher）；放进循环/条件循环容器即每轮一个一次性子 agent、互不知情（模板库「循环派发子 Agent（演示）」；「文件夹视频逐个总结」即遍历文件夹视频、每视频派一个子 agent 用 video-understanding 技能看完总结、最后汇总报告，loop/each 的 `config.extensions` 按扩展名过滤 file_walk 条目）。节点本身 L1 自动执行，子 agent 内的危险动作仍在任务内挂起等审批；需要 dsh 执行体（无 dsh 时任务会失败信封，不走 provider 直连）。
 - **任务中心**：队列、状态、耗时、token、人话动作；可取消、失败可重试。
 - **审批中心**：批准/拒绝；参数只读展示（改参执行未实现，要改范围请拒绝后重发）。
 - **记忆管理**：Markdown 记忆 + 模型候选（确认才写入，冲突需强制确认）。
@@ -202,8 +202,8 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o lever-windows.e
 go vet ./... && go test ./...
 ```
 
-依赖仅三项并锁版本：modernc.org/sqlite（纯 Go SQLite）、golang.org/x/crypto、golang.org/x/sys。
-PowerShell 脚本纯 ASCII（`tests/stress/windows-verify.ps1`，Windows 真机验证用）。
+直接依赖并锁版本：modernc.org/sqlite（纯 Go SQLite）、golang.org/x/crypto、golang.org/x/sys、golang.org/x/text（见 `go.mod`，Go 1.23+）。
+PowerShell 脚本纯 ASCII（`tests/stress/windows-verify.ps1` 为 Windows 真机验证用；打包用 `scripts/package.ps1` / `scripts/package.sh v0.30`，产出带版本号、顶层 `Lever/` 的双包并断言无 data/秘密/node_modules/截图混入）。
 
 ## 已知限制
 

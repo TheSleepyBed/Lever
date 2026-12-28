@@ -15,6 +15,15 @@ const multi=computed(()=>ports.value.outputs.length>1)
 const summary=computed(()=>summaryFor(p.data))
 const errors=computed(()=>validateNodeParams(p.data))
 const missing=computed(()=>[...(p.data.missingParams||[]).map(m=>'缺失：'+(m.label||m.name)),...errors.value])
+/* Failed: full reason + code live in the params panel; the card chip
+   carries them as a tooltip so hovering already tells why. */
+const failTitle=computed(()=>{const n=p.data
+ if(n.status!=='failed')return undefined
+ const err=n.error&&typeof n.error==='object'?n.error:(n.output?.error||{})
+ const code=err.code||n.error_code||n.output?.data?.error_code||''
+ const msg=err.message||(typeof n.error==='string'?n.error:'')||n.error_message
+  ||n.failure_reason||n.output?.summary||n.summary||''
+ return('失败'+(code?' ['+code+']':'')+(msg?'：'+msg:'（点节点在参数栏看详情）')).slice(0,500)})
 /* Handles spread evenly down the card edge; multi-output cards grow
    so each branch handle (condition 真/假, one per classifier
    category) keeps its own labelled row. */
@@ -23,8 +32,8 @@ const minHeight=computed(()=>{const n=Math.max(ports.value.inputs.length,ports.v
  return n>2?118+(n-2)*24+'px':undefined})
 </script>
 <template>
-<div class="node" :class="{sel:selected,run:data.status==='running',multi,missing:missing.length}"
- :style="{minHeight}">
+<div class="node" :class="{sel:selected,run:data.status==='running',done:['completed','succeeded','ok'].includes(data.status),failed:data.status==='failed',waiting:['waiting_approval','awaiting_approval','needs_approval'].includes(data.status),multi,missing:missing.length}"
+ :style="{minHeight,'--glow':headColor()}">
  <template v-for="(port,i) in ports.inputs" :key="'in-'+port.id">
   <span class="portlabel in" :style="{top:top(i,ports.inputs.length),color:PORT_COLOR[port.kind]}">{{portShort(port)}}</span>
   <Handle :id="port.id" type="target" :position="Position.Left" class="port"
@@ -40,9 +49,8 @@ const minHeight=computed(()=>{const n=Math.max(ports.value.inputs.length,ports.v
      子图 {{data.config?.subgraph?.nodes?.length||0}} 节点 · 双击进子图</div>
    <div v-if="missing.length" class="missingtext">{{missing.join('；')}}（点节点在参数里填）</div>
    <div class="foot">
-     <span class="chip" :class="(TASK_ST[data.status]||[])[1]">{{tr((TASK_ST[data.status]||[data.status])[0])}}</span>
+     <span class="chip" :class="(TASK_ST[data.status]||[])[1]" :title="failTitle">{{tr((TASK_ST[data.status]||[data.status])[0])}}</span>
      <span v-if="missing.length" class="chip err" :title="missing.join('；')">参数未填 {{missing.length}}</span>
-     <span class="meta num">{{data.meta}}</span>
    </div>
  </div>
  <template v-for="(port,i) in ports.outputs" :key="'out-'+port.id">
@@ -59,7 +67,42 @@ const minHeight=computed(()=>{const n=Math.max(ports.value.inputs.length,ports.v
 .node.missing{border:2px solid var(--err,#d92d20);box-shadow:0 0 0 2px color-mix(in srgb,var(--err,#d92d20) 35%,transparent),0 14px 34px rgba(20,20,30,.12)}
 .missingtext{color:var(--err,#d92d20);font-size:11px;line-height:1.45;margin:-4px 0 8px;word-break:break-all}
 .node.sel{outline:2px solid var(--accent);outline-offset:2px}
-.node.run{box-shadow:0 0 0 2px color-mix(in srgb,var(--warn) 55%,transparent),0 14px 34px rgba(20,20,30,.12)}
+/* Running: Siri-style rainbow halo — blue/violet/pink/orange
+   mixed with white, flowing around the card edge, hazy diffuse.
+   NOT the single node head colour. Done settles to a soft green
+   halo; failed pulses red. Elapsed time is NOT shown in the
+   card (params panel only). */
+@property --ga{syntax:'<angle>';initial-value:0deg;inherits:false}
+.node.run{border-color:rgba(255,255,255,.85);
+ animation:node-breathe 2.4s ease-in-out infinite}
+.node.run::before{content:"";position:absolute;inset:-13px;border-radius:27px;z-index:-1;
+ background:conic-gradient(from var(--ga),
+  #7dd3fc 0deg,#38bdf8 45deg,#ffffff 85deg,#a78bfa 125deg,
+  #e879f9 170deg,#ffffff 205deg,#f472b6 240deg,#fb923c 285deg,
+  #fde68a 320deg,#ffffff 345deg,#7dd3fc 360deg);
+ filter:blur(18px) saturate(1.45);opacity:1;
+ animation:node-orbit 3.6s linear infinite}
+.node.run::after{content:"";position:absolute;inset:0;border-radius:14px;pointer-events:none;
+ padding:2px;background:conic-gradient(from var(--ga),
+  #38bdf8,#ffffff,#a78bfa,#f472b6,#ffffff,#fb923c,#fde68a,#38bdf8);
+ -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+ -webkit-mask-composite:xor;mask-composite:exclude;opacity:.9;
+ animation:node-orbit 3.6s linear infinite}
+.node.done{border-color:color-mix(in srgb,#22a06b 55%,#fff);
+ box-shadow:0 0 0 2px color-mix(in srgb,#22a06b 28%,transparent),0 0 22px color-mix(in srgb,#22a06b 35%,#fff),0 14px 34px rgba(20,20,30,.10)}
+.node.failed{border-color:color-mix(in srgb,#d92d20 60%,#fff);
+ animation:node-fail 1.6s ease-in-out infinite}
+.node.waiting{border-color:color-mix(in srgb,#e8a13a 60%,#fff);
+ box-shadow:0 0 0 2px color-mix(in srgb,#e8a13a 30%,transparent),0 0 18px color-mix(in srgb,#e8a13a 32%,#fff),0 14px 34px rgba(20,20,30,.10)}
+@keyframes node-orbit{to{--ga:360deg}}
+@keyframes node-breathe{
+ 0%,100%{box-shadow:0 0 0 2px rgba(255,255,255,.75),-14px -8px 34px rgba(56,189,248,.45),14px -6px 34px rgba(167,139,250,.45),12px 12px 38px rgba(244,114,182,.42),-12px 12px 38px rgba(251,146,60,.40),0 14px 34px rgba(20,20,30,.12)}
+ 50%{box-shadow:0 0 0 3px rgba(255,255,255,.9),-20px -12px 52px rgba(56,189,248,.60),20px -10px 52px rgba(232,121,249,.55),18px 18px 56px rgba(244,114,182,.55),-18px 18px 56px rgba(251,191,36,.52),0 14px 34px rgba(20,20,30,.12)}}
+@keyframes node-fail{
+ 0%,100%{box-shadow:0 0 0 2px color-mix(in srgb,#d92d20 35%,transparent),0 0 14px color-mix(in srgb,#d92d20 30%,#fff),0 14px 34px rgba(20,20,30,.10)}
+ 50%{box-shadow:0 0 0 3px color-mix(in srgb,#d92d20 55%,transparent),0 0 28px color-mix(in srgb,#d92d20 50%,#fff),0 14px 34px rgba(20,20,30,.10)}}
+@media (prefers-reduced-motion:reduce){
+ .node.run,.node.failed,.node.run::before,.node.run::after{animation:none}}
 .head{display:flex;justify-content:space-between;align-items:center;color:#fff;padding:7px 13px;
  border-radius:13px 13px 0 0;font-size:11.5px;font-weight:700;letter-spacing:.03em}
 .preset{opacity:.85;font-weight:500;font-size:11px}

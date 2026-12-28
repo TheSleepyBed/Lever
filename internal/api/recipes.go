@@ -10,6 +10,8 @@ package api
 // itself is unchanged and still persists nothing.
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -623,4 +625,76 @@ func (s *Server) handleDuplicateRecipe(w http.ResponseWriter, r *http.Request) {
 	}
 	s.inc("recipes_saved_total", nil)
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "recipe": entry.full()})
+}
+
+// POST /api/recipes/export-zip {ids:[...]} — batch export selected
+// saved workflows as one zip of recipe JSON files.
+func (s *Server) handleExportRecipesZip(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeErr(w, 400, "no_selection", "请先勾选要导出的工作流")
+		return
+	}
+	recipesMu.Lock()
+	defer recipesMu.Unlock()
+	recipes, err := loadRecipes(s.dataDir)
+	if err != nil {
+		writeRecipeStoreErr(w, err)
+		return
+	}
+	byID := map[string]*savedRecipe{}
+	for _, e := range recipes {
+		byID[e.ID] = e
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	used := map[string]bool{}
+	count := 0
+	for _, id := range req.IDs {
+		e := byID[id]
+		if e == nil {
+			continue
+		}
+		name := strings.Map(func(r rune) rune {
+			if strings.ContainsRune(`\/:*?"<>|`, r) {
+				return '_'
+			}
+			return r
+		}, e.Name)
+		if name == "" {
+			name = "workflow"
+		}
+		fn := name + ".json"
+		for i := 2; used[fn]; i++ {
+			fn = fmt.Sprintf("%s-%d.json", name, i)
+		}
+		used[fn] = true
+		raw, _ := json.MarshalIndent(e.Preview, "", "  ")
+		fw, err := zw.Create(fn)
+		if err != nil {
+			writeRecipeStoreErr(w, err)
+			return
+		}
+		if _, err := fw.Write(append(raw, '\n')); err != nil {
+			writeRecipeStoreErr(w, err)
+			return
+		}
+		count++
+	}
+	if count == 0 {
+		writeErr(w, 404, "not_found", "所选配方不存在")
+		return
+	}
+	if err := zw.Close(); err != nil {
+		writeRecipeStoreErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="lever-workflows.zip"`)
+	_, _ = w.Write(buf.Bytes())
 }

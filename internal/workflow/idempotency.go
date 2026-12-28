@@ -5,6 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -137,7 +140,10 @@ func DecideRetry(n Node, rec *SideEffectRecord, inputHash string) RetryDecision 
 // same work collides with the original record instead of re-running.
 func IdempotencyKeyFor(workflowID string, n Node, inputHash string) string {
 	if n.IdempotencyKey != "" {
-		return n.IdempotencyKey
+		// Namespace declared keys by workflow+node: two workflows
+		// declaring the same key must not dedup against (or
+		// needs_human-block) each other.
+		return workflowID + ":" + n.ID + ":declared:" + n.IdempotencyKey
 	}
 	return workflowID + ":" + n.ID + ":" + inputHash
 }
@@ -150,7 +156,132 @@ func InputHash(inputs map[string]any) string {
 		raw = []byte(fmt.Sprint(inputs))
 	}
 	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:16])
+	return hex.EncodeToString(sum[:])
+}
+
+// FileSideEffectStore is a durable SideEffectStore backed by one
+// JSON file in the data directory, so idempotency records survive
+// restarts and loop-container re-runs (the in-memory default only
+// survives within one process). Writes are atomic (temp file +
+// rename) under a mutex; the record count is bounded by pruning
+// the oldest terminal (committed/failed) records past maxRecords —
+// started/unknown records are never pruned, they are exactly the
+// ones a human may still need to resolve.
+type FileSideEffectStore struct {
+	mu   sync.Mutex
+	path string
+	recs map[string]*SideEffectRecord
+}
+
+const fileEffectsMaxRecords = 5000
+
+func NewFileSideEffectStore(path string) (*FileSideEffectStore, error) {
+	s := &FileSideEffectStore{path: path, recs: map[string]*SideEffectRecord{}}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return s, nil
+		}
+		return nil, fmt.Errorf("workflow: read side-effect store: %w", err)
+	}
+	if len(raw) == 0 {
+		return s, nil
+	}
+	if err := json.Unmarshal(raw, &s.recs); err != nil {
+		// Corrupt store: fail closed. Silently starting empty
+		// would forget started/unknown effects and allow
+		// duplicate side effects.
+		return nil, fmt.Errorf("workflow: side-effect store %s is corrupt: %w", path, err)
+	}
+	if s.recs == nil {
+		s.recs = map[string]*SideEffectRecord{}
+	}
+	return s, nil
+}
+
+func (s *FileSideEffectStore) Get(key string) (*SideEffectRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.recs[key]
+	if !ok {
+		return nil, false, nil
+	}
+	cp := *rec
+	return &cp, true, nil
+}
+
+func (s *FileSideEffectStore) Put(rec *SideEffectRecord) error {
+	if rec == nil || rec.Key == "" {
+		return fmt.Errorf("workflow: side-effect record requires a key")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := *rec
+	cp.UpdatedAt = time.Now()
+	prev, hadPrev := s.recs[rec.Key]
+	s.recs[rec.Key] = &cp
+	s.pruneLocked()
+	if err := s.saveLocked(); err != nil {
+		// Roll back so memory and disk never diverge silently.
+		if hadPrev {
+			s.recs[rec.Key] = prev
+		} else {
+			delete(s.recs, rec.Key)
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *FileSideEffectStore) List(workflowID string) ([]*SideEffectRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*SideEffectRecord
+	for _, rec := range s.recs {
+		if workflowID == "" || rec.WorkflowID == workflowID {
+			cp := *rec
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+func (s *FileSideEffectStore) pruneLocked() {
+	if len(s.recs) <= fileEffectsMaxRecords {
+		return
+	}
+	var terminal []*SideEffectRecord
+	for _, rec := range s.recs {
+		if rec.State == EffectCommitted || rec.State == EffectFailed {
+			terminal = append(terminal, rec)
+		}
+	}
+	sort.Slice(terminal, func(i, j int) bool {
+		return terminal[i].UpdatedAt.Before(terminal[j].UpdatedAt)
+	})
+	for len(s.recs) > fileEffectsMaxRecords && len(terminal) > 0 {
+		delete(s.recs, terminal[0].Key)
+		terminal = terminal[1:]
+	}
+}
+
+func (s *FileSideEffectStore) saveLocked() error {
+	raw, err := json.Marshal(s.recs)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return fmt.Errorf("workflow: write side-effect store: %w", err)
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		return fmt.Errorf("workflow: commit side-effect store: %w", err)
+	}
+	return nil
 }
 
 // SubmissionRegistry deduplicates whole-workflow submissions (P1-09:

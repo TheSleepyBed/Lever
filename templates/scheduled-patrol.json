@@ -1,5 +1,5 @@
 {
- "description": "按间隔抓取目标并判断健康状态，结果记入记忆候选；调度由定时器触发本模板。",
+ "description": "单次巡检：抓取目标一次并判断健康状态，结果记入记忆候选。本模板只跑一次、不自带间隔重复执行；要周期巡检，请用定时任务（cron）按间隔触发本模板。",
  "id": "scheduled-patrol",
  "keywords": [
   "巡检",
@@ -8,12 +8,9 @@
   "健康检查",
   "patrol"
  ],
- "name": "定时巡检",
+ "name": "巡检（单次，定时触发）",
  "nodes": [
   {
-   "config": {
-    "interval_minutes": "{{param.interval_minutes}}"
-   },
    "goal": "抓取巡检目标",
    "id": "fetch_target",
    "inputs": {
@@ -60,12 +57,6 @@
    "name": "url",
    "required": true,
    "type": "url"
-  },
-  {
-   "default": 60,
-   "label": "间隔分钟",
-   "name": "interval_minutes",
-   "type": "int"
   }
  ],
  "edges": [

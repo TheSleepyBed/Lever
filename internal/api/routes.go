@@ -28,7 +28,8 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}", auth(s.handleGetTask))
 	mux.HandleFunc("PATCH /api/tasks/{id}", auth(s.handlePatchTask))
 	mux.HandleFunc("PUT /api/tasks/{id}", auth(s.handlePatchTask))
-	mux.HandleFunc("DELETE /api/tasks/{id}", auth(s.handleCancelTask))
+	mux.HandleFunc("DELETE /api/tasks/{id}", auth(s.handleDeleteTask))
+	mux.HandleFunc("POST /api/tasks/{id}/delete", auth(s.handleDeleteTask))
 	mux.HandleFunc("POST /api/tasks/{id}/cancel", auth(s.handleCancelTask))
 	mux.HandleFunc("POST /api/tasks/{id}/retry", auth(s.handleRetryTask))
 	mux.HandleFunc("POST /api/chat", auth(s.handleChatDispatch))
@@ -41,9 +42,11 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/workflows/text2workflow", auth(s.handleText2Workflow))
 	mux.HandleFunc("POST /api/workflows/import-recipe", auth(s.handleImportRecipe))
 	s.registerAgentUIRoutes(mux) // zip import + agent UI control (agent_ui.go)
+	s.registerCanvasRoutes(mux)  // canvas draft API (canvas_api.go)
 	// Saved recipe library (dataDir/recipes.json).
 	mux.HandleFunc("GET /api/recipes", auth(s.handleListRecipes))
 	mux.HandleFunc("POST /api/recipes", auth(s.handleCreateRecipe))
+	mux.HandleFunc("POST /api/recipes/export-zip", auth(s.handleExportRecipesZip))
 	mux.HandleFunc("GET /api/recipes/{id}", auth(s.handleGetRecipe))
 	mux.HandleFunc("PATCH /api/recipes/{id}", auth(s.handleRenameRecipe))
 	mux.HandleFunc("PUT /api/recipes/{id}", auth(s.handleUpdateRecipe))
@@ -60,6 +63,8 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/templates/{id}", auth(s.handleGetTemplate))
 	mux.HandleFunc("POST /api/templates/{id}/run", auth(s.handleRunTemplate))
 	// Approvals.
+	mux.HandleFunc("GET /api/settings/permissions", auth(s.handleGetPermissions))
+	mux.HandleFunc("PUT /api/settings/permissions", auth(s.handlePutPermissions))
 	mux.HandleFunc("GET /api/approvals", auth(s.handleListApprovals))
 	mux.HandleFunc("POST /api/approvals/{id}/approve", auth(s.handleDecideApproval(true)))
 	mux.HandleFunc("POST /api/approvals/{id}/reject", auth(s.handleDecideApproval(false)))
@@ -184,6 +189,7 @@ func taskDTO(t *storage.Task, queuePos int) map[string]any {
 		}
 	}
 	dto["action"] = action
+	enrichTaskDTO(dto, t, queuePos)
 	return dto
 }
 
@@ -213,7 +219,7 @@ func truncateRunes(s string, n int) string {
 
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	d := s.dep()
-	if d.Tasks == nil {
+	if d.Tasks == nil && s.store == nil {
 		unavailable(w, "任务服务")
 		return
 	}
@@ -223,22 +229,57 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	tasks, err := d.Tasks.List(r.URL.Query().Get("status"), limit)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
-		return
+	statusFilter := r.URL.Query().Get("status")
+	var tasks []*storage.Task
+	var queue []string
+	if d.Tasks != nil {
+		var err error
+		tasks, err = d.Tasks.List(statusFilter, limit)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+			return
+		}
+		queue = d.Tasks.QueueSnapshot()
 	}
-	queue := d.Tasks.QueueSnapshot()
+	if queue == nil {
+		queue = []string{}
+	}
 	pos := map[string]int{}
 	for i, id := range queue {
 		pos[id] = i + 1
 	}
-	out := make([]any, 0, len(tasks))
+	items := make([]map[string]any, 0, len(tasks))
 	for _, t := range tasks {
-		out = append(out, taskDTO(t, pos[t.ID]))
+		items = append(items, taskDTO(t, pos[t.ID]))
+	}
+	// Submitted workflows belong in the task center too
+	// (kind=workflow): progress/output/failure derive from node
+	// runs, so a workflow is visible from submit to terminal.
+	if s.store != nil {
+		if wfs, werr := s.store.ListWorkflows(limit); werr == nil {
+			for _, wf := range wfs {
+				if statusFilter != "" && workflowTaskStatus(wf.Status) != statusFilter {
+					continue
+				}
+				runs, _ := s.store.NodeRuns(wf.ID)
+				items = append(items, workflowTaskDTO(wf, runs))
+			}
+		}
+	}
+	sortTaskCenterItems(items)
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	out := make([]any, 0, len(items))
+	for _, it := range items {
+		out = append(out, it)
+	}
+	var leaseSnap any
+	if d.Tasks != nil {
+		leaseSnap = d.Tasks.Lease()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tasks": out, "queue": queue, "lease": d.Tasks.Lease(),
+		"tasks": out, "queue": queue, "lease": leaseSnap,
 	})
 }
 
@@ -301,6 +342,44 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	env, t, err := d.Tasks.Result(id)
 	if err != nil || t == nil {
+		// Workflow ids resolve here too: the task center lists
+		// workflows, so their detail must be reachable the same way.
+		if s.store != nil {
+			if wf, werr := s.store.GetWorkflow(id); werr == nil && wf != nil {
+				runs, _ := s.store.NodeRuns(id)
+				dto := workflowTaskDTO(wf, runs)
+				events, _ := s.store.Events(id, 200)
+				if events == nil {
+					events = []map[string]any{}
+				}
+				runDTOs := make([]any, 0, len(runs))
+				for _, run := range runs {
+					runDTOs = append(runDTOs, nodeRunDTO(run))
+				}
+				result := map[string]any{
+					"status":  map[string]string{"completed": "ok", "failed": "failed", "cancelled": "failed", "waiting_approval": "needs_approval"}[fmt.Sprint(dto["status"])],
+					"summary": dto["summary"], "artifacts": []string{},
+					"data": map[string]any{
+						"reasoning": dto["reasoning"], "content": dto["content"],
+						"output": dto["output"], "error": dto["error"],
+						"error_code": dto["error_code"],
+					},
+					"next_hint": dto["next_hint"],
+				}
+				if result["status"] == "" {
+					result["status"] = "failed"
+					result["summary"] = dto["progress_label"]
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"task": dto, "workflow": workflowDTOWithRuns(wf, runs),
+					"result": result, "runs": runDTOs, "events": events,
+					"reasoning": dto["reasoning"], "content": dto["content"],
+					"output": dto["output"], "error": dto["error"],
+					"error_code": dto["error_code"],
+				})
+				return
+			}
+		}
 		writeErr(w, http.StatusNotFound, "not_found", "任务不存在")
 		return
 	}
@@ -311,8 +390,29 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	if events == nil {
 		events = []storage.Event{}
 	}
+	dto := taskDTO(t, 0)
+	// Chronological sub-agent stream (message/thought/tool) for
+	// the task-centre live output box; events stay newest-first.
+	stream := map[string]string{"message": "", "thought": "", "tool": ""}
+	for i := len(events) - 1; i >= 0; i-- {
+		kind := strings.TrimPrefix(events[i].Kind, "agent_")
+		if _, ok := stream[kind]; ok {
+			stream[kind] += events[i].Detail
+		}
+	}
+	for k, v := range stream {
+		if len(v) > 120000 {
+			stream[k] = v[len(v)-120000:]
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"task": taskDTO(t, 0), "result": env.Normalize(), "events": events,
+		"task": dto, "result": env.Normalize(), "events": events,
+		"stream": stream,
+		// Thinking/body/output at top level for the detail view;
+		// empty string when the executor exposed none.
+		"reasoning": dto["reasoning"], "content": dto["content"],
+		"output": dto["output"], "error": dto["error"],
+		"error_code": dto["error_code"],
 	})
 }
 
@@ -360,9 +460,23 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := d.Tasks.Cancel(r.PathValue("id")); err != nil {
+		// Task-center workflow rows cancel the workflow.
+		if s.sched != nil && s.store != nil {
+			if wf, werr := s.store.GetWorkflow(r.PathValue("id")); werr == nil && wf != nil {
+				if cerr := s.sched.CancelWorkflow(wf.ID); cerr == nil {
+					s.cancelApprovalsFor(wf.ID)
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+					return
+				} else {
+					writeErr(w, http.StatusBadRequest, "cancel_failed", cerr.Error())
+					return
+				}
+			}
+		}
 		writeErr(w, http.StatusBadRequest, "cancel_failed", err.Error())
 		return
 	}
+	s.cancelApprovalsFor(r.PathValue("id"))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -442,6 +556,11 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		if title == "" {
 			title = "未命名工作流"
 		}
+		if missing := unresolvedParamPlaceholders(raw.Nodes); len(missing) > 0 {
+			writeErr(w, http.StatusBadRequest, "missing_params",
+				"还不能运行，缺失参数："+strings.Join(missing, "、")+"（点红框节点在参数里填）")
+			return
+		}
 		wf, err = buildWorkflow(title, raw.Template, raw.Nodes, raw.Edges)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_workflow", err.Error())
@@ -469,6 +588,7 @@ func (s *Server) handleCancelWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "cancel_failed", err.Error())
 		return
 	}
+	s.cancelApprovalsFor(r.PathValue("id"))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -616,7 +736,7 @@ func approvalDTO(id, title, detail, risk, wfID, nodeID, taskID, kind string) map
 		"budget":      "挂起不占模型租约、不堵队列",
 		"workflow_id": wfID, "node_id": nodeID,
 		"task": taskID, "task_id": taskID, "kind": kind, "status": "pending",
-		"files": []string{}, "commands": []string{}, "hash": "",
+		"files": []string{}, "commands": []string{}, "hash": "", "content_hash": "",
 		"role": "", "reversible": true,
 		"created_at": "", "expires_at": "", "decided_at": "",
 		"decided_by": "", "reason": "",
@@ -639,6 +759,13 @@ func enrichApprovalDTO(dto map[string]any, req *approval.Request) {
 		dto["commands"] = req.Commands
 	}
 	dto["hash"] = req.Hash
+	dto["content_hash"] = req.ContentHash
+	if dto["content_hash"] == "" {
+		dto["content_hash"] = req.Hash
+	}
+	if req.Detail != "" {
+		dto["detail"] = req.Detail
+	}
 	dto["role"] = req.Role
 	dto["reversible"] = req.Reversible
 	if req.Budget != "" {
@@ -654,6 +781,8 @@ func enrichApprovalDTO(dto map[string]any, req *approval.Request) {
 	if !req.DecidedAt.IsZero() {
 		dto["decided_at"] = req.DecidedAt.Format(time.RFC3339)
 	}
+	dto["action"] = req.Action
+	dto["path"] = req.Path
 	dto["decided_by"] = req.DecidedBy
 	dto["reason"] = req.Reason
 	dto["status"] = string(req.Status)
@@ -703,6 +832,10 @@ func (s *Server) mergedApprovals() []map[string]any {
 		dto := approvalDTO("ap_"+wfID+"_"+nodeID, title, detail,
 			fmt.Sprint(p["side_effect"]), wfID, nodeID, "", kind)
 		dto["workflow_title"] = p["workflow_title"]
+		if files, ok := p["files"].([]string); ok && len(files) > 0 {
+			dto["files"] = files
+			dto["scope"] = fmt.Sprintf("按计划移动 %d 个文件（含 workspace 外路径）", len(files))
+		}
 		dto["node_type"] = p["node_type"]
 		dto["since"] = p["since"]
 		if dto["created_at"] == "" {
@@ -712,9 +845,19 @@ func (s *Server) mergedApprovals() []map[string]any {
 		// commands/hash/expiry the scheduler summary lacks.
 		if d.Approvals != nil {
 			if req, found, _ := d.Approvals.Get("ap_" + wfID + "_" + nodeID); found {
+				if req.Status != approval.StatusPending {
+					// Expired/decided cards never reappear as
+					// pending (P1-6); they live in history.
+					continue
+				}
 				enrichApprovalDTO(dto, req)
 				dto["status"] = "pending"
 			}
+		}
+		// Pending plan files win over a stale empty engine card.
+		if files, ok := p["files"].([]string); ok && len(files) > 0 {
+			dto["files"] = files
+			dto["scope"] = fmt.Sprintf("按计划移动 %d 个文件（含 workspace 外路径）", len(files))
 		}
 		add(dto)
 	}
@@ -763,7 +906,7 @@ func (s *Server) approvalHistory() []map[string]any {
 		}
 	}
 	if d.Storage != nil {
-		for _, st := range []string{"approved", "rejected", "expired"} {
+		for _, st := range []string{"approved", "rejected", "expired", "cancelled"} {
 			rows, err := d.Storage.ListApprovals(st, 50)
 			if err != nil {
 				continue
@@ -797,22 +940,60 @@ func (s *Server) approvalHistory() []map[string]any {
 
 // decideApproval resolves an approval by any of its ids: engine id,
 // storage (task) id, scheduler ap_<wf>_<node>, or wf+node pair.
+// An engine card that exists and is not pending (decided/expired/
+// cancelled) is final: no fallback path may resurrect it (P1-6),
+// and scheduler sync errors are surfaced, never swallowed.
 func (s *Server) decideApproval(id, wfID, nodeID string, ok bool, reason string) error {
+	s.approvalDecideMu.Lock()
+	defer s.approvalDecideMu.Unlock()
 	d := s.dep()
-	// Engine request.
+
+	decideEngine := func(req *approval.Request) error {
+		if req.Status != approval.StatusPending {
+			return fmt.Errorf("approval %q already %s", req.ID, req.Status)
+		}
+		if _, err := d.Approvals.Decide(req.ID, ok, "ui", reason); err != nil {
+			return err
+		}
+		if req.WorkflowID != "" && req.NodeID != "" && s.sched != nil {
+			if err := s.sched.Approve(req.WorkflowID, req.NodeID, ok); err != nil {
+				return fmt.Errorf("approval recorded but scheduler sync failed: %w", err)
+			}
+		}
+		return nil
+	}
+
+	// Engine request by exact id.
 	if d.Approvals != nil && id != "" {
-		if req, found, _ := d.Approvals.Get(id); found && req.Status == approval.StatusPending {
-			if _, err := d.Approvals.Decide(id, ok, "ui", reason); err != nil {
-				return err
-			}
-			if req.WorkflowID != "" && req.NodeID != "" && s.sched != nil {
-				// Scheduler may already have moved on; ignore stale.
-				_ = s.sched.Approve(req.WorkflowID, req.NodeID, ok)
-			}
-			return nil
+		if req, found, _ := d.Approvals.Get(id); found {
+			return decideEngine(req)
 		}
 	}
-	// Storage task approval.
+	// Derive wf/node from ap_<wf>_<node> (node ids may contain
+	// underscores: match the pending list first).
+	if wfID == "" && strings.HasPrefix(id, "ap_") {
+		for _, p := range s.pendingApprovals() {
+			pwf, _ := p["workflow_id"].(string)
+			pnode, _ := p["node_id"].(string)
+			if "ap_"+pwf+"_"+pnode == id {
+				wfID, nodeID = pwf, pnode
+				break
+			}
+		}
+		if wfID == "" {
+			rest := strings.TrimPrefix(id, "ap_")
+			if i := strings.LastIndex(rest, "_"); i > 0 {
+				wfID, nodeID = rest[:i], rest[i+1:]
+			}
+		}
+	}
+	// Engine card for the derived/explicit pair.
+	if d.Approvals != nil && wfID != "" && nodeID != "" {
+		if req, found, _ := d.Approvals.Get("ap_" + wfID + "_" + nodeID); found {
+			return decideEngine(req)
+		}
+	}
+	// Storage task approval (pending rows only).
 	if d.Storage != nil && id != "" {
 		if rows, err := d.Storage.ListApprovals("pending", 200); err == nil {
 			for _, a := range rows {
@@ -824,7 +1005,6 @@ func (s *Server) decideApproval(id, wfID, nodeID string, ok bool, reason string)
 				}
 			}
 		}
-		// id may be the task id itself.
 		if d.Tasks != nil {
 			if t, err := d.Tasks.Get(id); err == nil && t != nil &&
 				t.Status == string(task.StatusWaitingApproval) {
@@ -832,27 +1012,23 @@ func (s *Server) decideApproval(id, wfID, nodeID string, ok bool, reason string)
 			}
 		}
 	}
-	// Scheduler pair: explicit or ap_<wf>_<node>.
-	if wfID == "" && strings.HasPrefix(id, "ap_") {
-		rest := strings.TrimPrefix(id, "ap_")
-		if i := strings.LastIndex(rest, "_"); i > 0 {
-			wfID, nodeID = rest[:i], rest[i+1:]
-		}
-	}
+	// Scheduler-only approval (no engine card): approve first,
+	// then record history best-effort. A scheduler error leaves
+	// no decided card behind to block a retry.
 	if wfID != "" && nodeID != "" && s.sched != nil {
+		if err := s.sched.Approve(wfID, nodeID, ok); err != nil {
+			return err
+		}
 		if d.Approvals != nil {
 			aid := "ap_" + wfID + "_" + nodeID
-			if _, found, _ := d.Approvals.Get(aid); !found {
-				// Scheduler approval nodes may not have an engine
-				// request; record one so history shows the decision.
-				_, _ = d.Approvals.Create(approval.Request{
-					ID: aid, WorkflowID: wfID, NodeID: nodeID,
-					Title: "工作流审批 " + nodeID, Risk: "L2", Reversible: true,
-				})
+			if _, err := d.Approvals.Create(approval.Request{
+				ID: aid, WorkflowID: wfID, NodeID: nodeID,
+				Title: "工作流审批 " + nodeID, Risk: "L2", Reversible: true,
+			}); err == nil {
+				_, _ = d.Approvals.Decide(aid, ok, "ui", reason)
 			}
-			_, _ = d.Approvals.Decide(aid, ok, "ui", reason)
 		}
-		return s.sched.Approve(wfID, nodeID, ok)
+		return nil
 	}
 	return fmt.Errorf("approval %q not found or already decided", id)
 }
@@ -860,7 +1036,10 @@ func (s *Server) decideApproval(id, wfID, nodeID string, ok bool, reason string)
 func (s *Server) handleDecideApproval(ok bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Reason string `json:"reason"`
+			Reason      string `json:"reason"`
+			AlwaysAllow bool   `json:"always_allow"`
+			Action      string `json:"action"`
+			Path        string `json:"path"`
 		}
 		if r.ContentLength > 0 {
 			_ = decodeBody(w, r, &body)
@@ -871,12 +1050,44 @@ func (s *Server) handleDecideApproval(ok bool) http.HandlerFunc {
 				"拒绝必须填写原因（会记入审批历史，并反馈给 agent 调整方案）")
 			return
 		}
+		// always_allow binds to the card's recorded action/path;
+		// request-body action/path are ignored so a caller cannot
+		// widen a narrow card into a broad permanent rule (P1-7).
+		var cardAction, cardPath string
+		if d := s.dep(); d.Approvals != nil {
+			if req, found, _ := d.Approvals.Get(r.PathValue("id")); found {
+				cardAction, cardPath = req.Action, req.Path
+			}
+		}
 		if err := s.decideApproval(r.PathValue("id"), "", "", ok, body.Reason); err != nil {
 			writeErr(w, http.StatusBadRequest, "approve_failed", err.Error())
 			return
 		}
+		out := map[string]any{"ok": true}
+		if ok && body.AlwaysAllow && (cardAction != "" || cardPath != "") {
+			rule := policy.WhitelistRule{Action: cardAction, Path: cardPath}
+			if err := policy.ValidateWhitelistRule(rule); err == nil {
+				perms := policy.LoadPermissions(s.dataDir)
+				duplicate := false
+				for _, existing := range perms.Whitelist {
+					if existing == rule {
+						duplicate = true
+					}
+				}
+				if !duplicate {
+					perms.Whitelist = append(perms.Whitelist, rule)
+					if err := policy.SavePermissions(s.dataDir, perms); err != nil {
+						out["whitelist_error"] = err.Error()
+					} else {
+						out["whitelist_rule"] = rule
+					}
+				} else {
+					out["whitelist_rule"] = rule
+				}
+			}
+		}
 		s.inc("approvals_total", map[string]string{"ok": fmt.Sprint(ok)})
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, out)
 	}
 }
 

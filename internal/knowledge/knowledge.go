@@ -109,15 +109,26 @@ func Open(dir string, embed EmbedConfig) (*Store, error) {
 		}
 	}
 	s := &Store{dir: dir, embed: embed, docs: map[string]*Doc{}, wiki: map[string]*WikiEntry{}}
+	// A corrupt index must never be silently treated as an empty
+	// library: the next save would overwrite the only copy. Preserve
+	// the damaged file as .corrupt-<ts> and fail Open instead
+	// (R04-05; same posture as customnode).
 	if raw, err := os.ReadFile(filepath.Join(dir, "index.json")); err == nil {
 		var f storeFile
-		if json.Unmarshal(raw, &f) == nil {
-			for _, d := range f.Docs {
-				s.docs[d.ID] = d
-				s.order = append(s.order, d.ID)
-			}
-			s.chunks = f.Chunks
+		if uerr := json.Unmarshal(raw, &f); uerr != nil {
+			kept := preserveCorrupt(filepath.Join(dir, "index.json"))
+			return nil, fmt.Errorf("knowledge: index.json 损坏（%v），已保留为 %s，未清空；修复或删除该文件后重试", uerr, kept)
 		}
+		for _, d := range f.Docs {
+			if d == nil {
+				continue
+			}
+			s.docs[d.ID] = d
+			s.order = append(s.order, d.ID)
+		}
+		s.chunks = f.Chunks
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("knowledge: read index.json: %w", err)
 	}
 	entries, _ := os.ReadDir(filepath.Join(dir, "wiki"))
 	for _, e := range entries {
@@ -131,9 +142,62 @@ func Open(dir string, embed EmbedConfig) (*Store, error) {
 		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(dir, "candidates.json")); err == nil {
-		_ = json.Unmarshal(raw, &s.cands)
+		if uerr := json.Unmarshal(raw, &s.cands); uerr != nil {
+			kept := preserveCorrupt(filepath.Join(dir, "candidates.json"))
+			return nil, fmt.Errorf("knowledge: candidates.json 损坏（%v），已保留为 %s，未清空；修复或删除该文件后重试", uerr, kept)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("knowledge: read candidates.json: %w", err)
 	}
 	return s, nil
+}
+
+// preserveCorrupt renames a damaged store file aside so its bytes
+// survive for manual recovery; returns the kept path (the original
+// path when the rename itself failed — the file is still untouched).
+func preserveCorrupt(path string) string {
+	kept := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+	if err := os.Rename(path, kept); err != nil {
+		return path
+	}
+	return kept
+}
+
+// writeFileAtomic writes via tmp+fsync+rename in the same directory
+// so a crash mid-save can never leave a half-written store file
+// (R04-05). The directory is fsynced best-effort (unsupported on
+// some platforms, where rename durability is the OS's business).
+func writeFileAtomic(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func (s *Store) saveLocked() error {
@@ -147,11 +211,14 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(s.dir, "index.json"), raw, 0o600); err != nil {
+	if err := writeFileAtomic(filepath.Join(s.dir, "index.json"), raw); err != nil {
 		return err
 	}
-	raw, _ = json.Marshal(s.cands)
-	return os.WriteFile(filepath.Join(s.dir, "candidates.json"), raw, 0o600)
+	raw, err = json.Marshal(s.cands)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(s.dir, "candidates.json"), raw)
 }
 
 func (s *Store) newID(prefix, seed string) string {
@@ -570,7 +637,7 @@ func (s *Store) WikiPut(w *WikiEntry) (*WikiEntry, error) {
 	}
 	w.UpdatedAt = time.Now()
 	raw, _ := json.Marshal(w)
-	if err := os.WriteFile(filepath.Join(s.dir, "wiki", w.ID+".json"), raw, 0o600); err != nil {
+	if err := writeFileAtomic(filepath.Join(s.dir, "wiki", w.ID+".json"), raw); err != nil {
 		return nil, err
 	}
 	s.wiki[w.ID] = w

@@ -50,6 +50,7 @@ var agentUIActions = map[string]string{
 	"run_current":     "运行画布上当前工作流（等同点运行按钮，需有打开的页面）",
 	"cancel_workflow": "取消工作流 {workflow_id}",
 	"select_node":     "在画布选中节点 {node_id}",
+	"load_canvas":     "按服务端画布草稿重绘画布（GET /api/canvas）",
 	"toast":           "在页面弹一条提示 {message}",
 	"refresh":         "让页面重新拉取数据",
 	"snapshot":        "让页面回报结构化界面快照（截图状态），结果在 state.ui.snapshot",
@@ -240,7 +241,7 @@ func (s *Server) dispatchAgentUICommand(action string, params map[string]any, re
 	}
 	// Remember replayable intent for a page that opens later.
 	switch action {
-	case "open_view", "load_recipe", "load_workflow", "load_template":
+	case "open_view", "load_recipe", "load_workflow", "load_template", "load_canvas":
 		agentUIDesired = map[string]any{
 			"action": action, "params": params, "command_id": cmd.ID,
 			"at": cmd.CreatedAt.Format(time.RFC3339),
@@ -429,6 +430,11 @@ func (s *Server) handleAgentUICommand(w http.ResponseWriter, r *http.Request) {
 		}
 		if title == "" {
 			title = "未命名工作流"
+		}
+		if missing := unresolvedParamPlaceholders(nodes); len(missing) > 0 {
+			writeErr(w, http.StatusBadRequest, "missing_params",
+				"还不能运行，缺失参数："+strings.Join(missing, "、")+"（先 load_recipe 载入画布填参，或用模板 run 接口带 params）")
+			return
 		}
 		wf, err := buildWorkflow(title, "", nodes, edges)
 		if err != nil {

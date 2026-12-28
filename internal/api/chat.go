@@ -24,8 +24,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"lever/prompt"
 	"lever/internal/provider"
 )
 
@@ -125,9 +127,9 @@ func (s *Server) chatCreateTask(w http.ResponseWriter, req chatRequest) {
 	if ws := strings.TrimSpace(req.Workspace); ws != "" {
 		ctxParts = append(ctxParts, "工作区: "+ws+"（在此目录下工作）")
 	}
-	if hist := historyDigest(req.Messages); hist != "" {
-		ctxParts = append(ctxParts, "对话背景（拍板结论以此为准）:\n"+hist)
-	}
+	// Disposable sub-agent = fresh memory (user hard rule): never
+	// inject conversation history. Main agent keeps session memory
+	// in discuss mode; task objective/context must be self-contained.
 	if att := attachmentDigest(s.validAttachments(req.Attachments)); att != "" {
 		ctxParts = append(ctxParts, att)
 	}
@@ -150,6 +152,9 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 	// final done/error event with the same payload as the JSON mode.
 	stream := strings.Contains(r.Header.Get("Accept"), "text/event-stream")
 	flusher, _ := w.(http.Flusher)
+	// emit may be called from provider callbacks while the heartbeat
+	// goroutine writes too: serialize every write to w.
+	var emitMu sync.Mutex
 	emit := func(ev map[string]any) {
 		if !stream || flusher == nil {
 			return
@@ -158,8 +163,10 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 		if err != nil {
 			return
 		}
+		emitMu.Lock()
 		fmt.Fprintf(w, "data: %s\n\n", raw)
 		flusher.Flush()
+		emitMu.Unlock()
 	}
 	if stream {
 		h := w.Header()
@@ -170,6 +177,25 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 		if flusher != nil {
 			flusher.Flush()
 		}
+		// Heartbeat: a silent queue/first-token wait must not look
+		// like a dead connection to the browser (or the UI's
+		// 2-minute wait watchdog, which treats any event as life).
+		hbDone := make(chan struct{})
+		defer close(hbDone)
+		go func() {
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-hbDone:
+					return
+				case <-r.Context().Done():
+					return
+				case <-t.C:
+					emit(map[string]any{"type": "heartbeat"})
+				}
+			}
+		}()
 	}
 	fail := func(code int, errCode, msg string) {
 		if stream {
@@ -205,10 +231,7 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 		turns = []chatTurn{{Role: "user", Content: "（空消息）"}}
 	}
 
-	system := "你是 Lever 的主 agent，正在对话中心与用户讨论项目。" +
-		"当前是讨论模式：只讨论、分析、给建议并帮用户拍板，不要声称已执行任何文件/命令/联网动作；" +
-		"需要真正执行时，提醒用户打开「任务模式」再发。回答用中文，先结论后理由；" +
-		"方案有分歧时列选项并明确推荐哪一个及原因。"
+	system := prompt.Get("main-chat.md")
 	if ws := strings.TrimSpace(req.Workspace); ws != "" {
 		system += "\n当前工作区: " + ws
 	}
@@ -423,6 +446,10 @@ func sanitizeUploadName(name string) string {
 }
 
 func attachmentKind(mimeType, name string) string {
+	if strings.Contains(strings.ToLower(mimeType), "svg") ||
+		strings.EqualFold(filepath.Ext(name), ".svg") {
+		return "file" // SVG can carry script: never an inline preview
+	}
 	switch {
 	case strings.HasPrefix(mimeType, "image/"):
 		return "image"
@@ -432,7 +459,7 @@ func attachmentKind(mimeType, name string) string {
 		return "audio"
 	}
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif":
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif":
 		return "image"
 	case ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v":
 		return "video"
@@ -522,10 +549,27 @@ func (s *Server) handleChatFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimPrefix(filepath.Base(path), r.PathValue("id")+"__")
-	if ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(name))); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	// Stored-XSS guard (P1-5): only whitelisted image/video/audio
+	// types render inline; HTML/SVG/everything else downloads as
+	// an attachment under a sandbox CSP, never same-origin script.
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	inlineTypes := map[string]string{
+		".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+		".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+		".avif": "image/avif", ".mp4": "video/mp4", ".webm": "video/webm",
+		".mov": "video/quicktime", ".m4v": "video/x-m4v",
+		".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+		".ogg": "audio/ogg", ".flac": "audio/flac",
+	}
+	if ct, ok := inlineTypes[strings.ToLower(filepath.Ext(name))]; ok {
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Disposition", "inline")
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		safeName := strings.NewReplacer(`"`, "", "\\", "", "\r", "", "\n", "").Replace(name)
+		w.Header().Set("Content-Disposition", `attachment; filename="`+safeName+`"`)
+	}
 	http.ServeContent(w, r, name, st.ModTime(), f)
 }
 
@@ -669,28 +713,4 @@ func trimHistory(turns []chatTurn) []chatTurn {
 		}
 	}
 	return turns
-}
-
-// historyDigest renders recent discussion for a task's context so the
-// sub-agent inherits what was decided in chat.
-func historyDigest(turns []chatTurn) string {
-	turns = filterErrorTurns(trimHistory(turns))
-	if len(turns) <= 1 {
-		return ""
-	}
-	var b strings.Builder
-	for _, t := range turns[:len(turns)-1] {
-		who := "用户"
-		if t.Role == "assistant" || t.Role == "agent" {
-			who = "主agent"
-		}
-		text := strings.TrimSpace(t.Content)
-		if r := []rune(text); len(r) > 800 {
-			text = string(r[:800]) + "…"
-		}
-		if text != "" {
-			fmt.Fprintf(&b, "%s: %s\n", who, text)
-		}
-	}
-	return strings.TrimSpace(b.String())
 }

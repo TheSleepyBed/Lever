@@ -25,10 +25,10 @@
    "depends_on": [
     "walk_folder"
    ],
-   "goal": "按规则给出移动计划（只出计划不动文件）",
+   "goal": "按规则给出移动计划（只出计划不动文件）。entries 是文件清单（path 可能是 workspace 外绝对路径，原样保留）。只输出信封 JSON，结构必须是 {\"status\":\"ok\",\"summary\":\"一句话\",\"data\":{\"moves\":[{\"from\":\"清单中的原路径\",\"to\":\"同目录下分类子文件夹中的新路径\"}]},\"artifacts\":[],\"next_hint\":\"\"}。moves 必须放在 data.moves 数组里，不要写进 summary。from/to 用同一根目录的完整路径，不要改根目录，不要移动文件夹本身，清单中每个文件都要有一条 move。",
    "id": "plan_moves",
    "inputs": {
-    "entries": "{{walk_folder.output}}",
+    "entries": "{{walk_folder.data.entries}}",
     "rule": "{{param.rule}}"
    },
    "preset": "accurate",
@@ -40,7 +40,7 @@
    "depends_on": [
     "plan_moves"
    ],
-   "goal": "确认移动计划",
+   "goal": "确认移动计划（批准后按计划移动，含 workspace 外路径）",
    "id": "approve_moves",
    "preset": "approve",
    "type": "approval"

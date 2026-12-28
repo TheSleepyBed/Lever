@@ -2,19 +2,31 @@
 
 package state
 
-import "golang.org/x/sys/windows"
+import (
+	"errors"
+	"os"
 
-// processAlive reports whether pid exists and has not exited.
-func processAlive(pid int) bool {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-	if err != nil {
-		return false
+	"golang.org/x/sys/windows"
+)
+
+// tryLockFile takes a non-blocking exclusive LockFileEx byte-range
+// lock over the whole file. locked=false (with nil error) means
+// another handle holds it (ERROR_LOCK_VIOLATION).
+func tryLockFile(f *os.File) (bool, error) {
+	var ol windows.Overlapped
+	err := windows.LockFileEx(windows.Handle(f.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 0xFFFFFFFF, 0xFFFFFFFF, &ol)
+	if err == nil {
+		return true, nil
 	}
-	defer windows.CloseHandle(h)
-	var code uint32
-	if err := windows.GetExitCodeProcess(h, &code); err != nil {
-		return false
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false, nil
 	}
-	const stillActive = 259 // STILL_ACTIVE
-	return code == stillActive
+	return false, err
+}
+
+func unlockFile(f *os.File) {
+	var ol windows.Overlapped
+	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 0xFFFFFFFF, 0xFFFFFFFF, &ol)
 }

@@ -163,9 +163,13 @@ func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (str
 	var err error
 	noThink := false
 	attempts := 0
+	best := ""
 	for attempt := 1; ; attempt++ {
 		attempts = attempt
 		text, usage, err = c.chatAttempt(ctx, system, user, maxOut, noThink)
+		if len(text) > len(best) {
+			best = text
+		}
 		if err == nil {
 			break
 		}
@@ -179,6 +183,9 @@ func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (str
 			err = fmt.Errorf("provider: %w", ctx.Err())
 			break
 		}
+	}
+	if err != nil && text == "" {
+		text = best // longest partial from any attempt
 	}
 	elapsed := time.Since(start)
 
@@ -272,7 +279,10 @@ func (c *Client) chatAttempt(ctx context.Context, system, user string, maxOut in
 	}
 	text, usage, finish, err := readChatStream(bodyReader)
 	if err != nil {
-		return "", usage, guard.wrapErr(err)
+		// Keep the partial text: Chat returns it alongside the
+		// error after retries so callers can show/save what the
+		// model already produced instead of discarding it.
+		return text, usage, guard.wrapErr(err)
 	}
 	if finish == "length" && c.log != nil {
 		c.log.Warn("provider_chat_truncated", "model", s.Model, "reply_chars", len(text))
@@ -320,6 +330,7 @@ func readChatStream(body io.Reader) (string, *usageT, string, error) {
 	var out strings.Builder
 	var usage *usageT
 	finish := ""
+	sawDone := false
 	sc := bufio.NewScanner(br)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
@@ -329,6 +340,7 @@ func readChatStream(body io.Reader) (string, *usageT, string, error) {
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "[DONE]" {
+			sawDone = true
 			break
 		}
 		var chunk struct {
@@ -371,6 +383,15 @@ func readChatStream(body io.Reader) (string, *usageT, string, error) {
 	}
 	if err := sc.Err(); err != nil {
 		return out.String(), usage, finish, fmt.Errorf("provider: read stream: %w (%w)", err, errStreamInterrupted)
+	}
+	if !sawDone && finish == "" {
+		// Clean EOF with neither [DONE] nor finish_reason: the
+		// connection closed mid-generation (tunnel/proxy cut).
+		// Treating the partial text as a complete reply would
+		// feed a truncated conclusion downstream (R04-07);
+		// surface it as interrupted (retryable) with the
+		// partial preserved for the caller.
+		return out.String(), usage, finish, fmt.Errorf("provider: stream ended without [DONE]/finish_reason (%w)", errStreamInterrupted)
 	}
 	if out.Len() == 0 {
 		return "", usage, finish, fmt.Errorf("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited) (%w)", errEmptyContent)

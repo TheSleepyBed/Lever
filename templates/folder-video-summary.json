@@ -1,5 +1,5 @@
 {
- "description": "主 agent 循环派发：遍历文件夹（含子文件夹）里的视频，每个视频派一个一次性子 agent（新会话、独立上下文、串行租约）用 video-understanding 技能看完并总结，最后汇总成一份报告，审批后保存。文件夹须在工作区内（填相对路径）；一次最多 100 个视频。需要 dsh 子 agent 执行体，且子 agent 会话里要有 video-understanding 技能或 ffmpeg。",
+ "description": "【需自备：dsh 子 agent 执行体 + video-understanding 技能（或 ffmpeg）】主 agent 循环派发：遍历文件夹（含子文件夹）里的视频，每个视频派一个一次性子 agent（新会话、独立上下文、串行租约）用 video-understanding 技能看完并总结，最后汇总成一份报告，审批后保存。文件夹须在工作区内（填相对路径）；一次最多 100 个视频。需要 dsh 子 agent 执行体，且子 agent 会话里要有 video-understanding 技能或 ffmpeg。",
  "id": "folder-video-summary",
  "keywords": [
   "文件夹视频",

@@ -28,6 +28,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"lever/internal/obs"
 )
 
 var ErrNotFound = errors.New("storage: not found")
@@ -350,13 +352,52 @@ func (d *DB) AppendEvent(taskID, workflowID, kind, detail string) error {
 	return err
 }
 
+// DeleteTask removes a task row with its steps and events in one
+// transaction. Approval rows are kept (decided history); pending
+// ones must be cancelled by the caller first.
+func (d *DB) DeleteTask(id string) (bool, error) {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`DELETE FROM events WHERE task_id = ?`,
+		`DELETE FROM task_steps WHERE task_id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return false, err
+		}
+	}
+	res, err := tx.Exec(`DELETE FROM tasks WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, nil
+	}
+	return true, tx.Commit()
+}
+
 type Event struct {
-	ID         int64     `json:"id"`
-	TaskID     string    `json:"task_id,omitempty"`
-	WorkflowID string    `json:"workflow_id,omitempty"`
-	Kind       string    `json:"kind"`
-	Detail     string    `json:"detail,omitempty"`
-	At         time.Time `json:"at"`
+	ID         int64  `json:"id"`
+	TaskID     string `json:"task_id,omitempty"`
+	WorkflowID string `json:"workflow_id,omitempty"`
+	Kind       string `json:"kind"`
+	// Type mirrors Kind for consumers keyed on the SSE event shape.
+	Type   string    `json:"type"`
+	Detail string    `json:"detail,omitempty"`
+	At     time.Time `json:"at"`
+	// Diagnostics classification (obs.Classify): level info|warn|
+	// error, code machine-readable (always set on errors), source
+	// the emitting subsystem.
+	Level  string `json:"level"`
+	Code   string `json:"code"`
+	Source string `json:"source"`
 }
 
 func (d *DB) ListEvents(taskID string, limit int) ([]Event, error) {
@@ -386,6 +427,8 @@ func (d *DB) ListEvents(taskID string, limit int) ([]Event, error) {
 		if t := parseTime(sql.NullString{String: at, Valid: true}); t != nil {
 			e.At = *t
 		}
+		e.Type = e.Kind
+		e.Level, e.Code, e.Source = obs.Classify(e.Kind, e.Detail)
 		out = append(out, e)
 	}
 	return out, rows.Err()

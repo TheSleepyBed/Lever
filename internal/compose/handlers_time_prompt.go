@@ -23,6 +23,16 @@ import (
 //     tomorrow), then release downstream. As a workflow entry node
 //     this is the scheduled trigger; the wait is capped at 7 days
 //     and holds no lease.
+//
+// Top-level timer/schedule nodes execute asynchronously in the
+// scheduler (outside the serial step), so a long wait never blocks
+// other workflows; only their own downstream waits. Restart
+// semantics: a waiting node found "running" after restart returns
+// to pending and waits again — cron recomputes the next fire time
+// (a fire missed during downtime is skipped, not replayed), an
+// RFC3339 at_time already past fires immediately, and HH:MM rolls
+// to tomorrow. Inside a loop subgraph the wait is part of that
+// round and blocks the container (documented limitation).
 //   - prompt (preset prompt): no model call. Its text
 //     (config.prompt > inputs.prompt/objective > goal) is appended
 //     to the upstream prompt stack; downstream llm nodes receive

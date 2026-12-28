@@ -1,10 +1,36 @@
+# Build caches and dependencies
 .gocache/
 .gopath/
 frontend-src/node_modules/
-data/
+# NOTE: frontend/dist is intentionally NOT ignored: it is committed so
+# `go build` works without Node, and CI rebuilds it before packaging
+# (see .github/workflows/release.yml). Do not add dist/ here without
+# changing that convention.
+
+# Runtime data and local state (contains secrets: setup-code, state.db)
+/data/
+/workspace/
+config.toml
+.env
+**/.env
+!.env.example
+!**/.env.example
 *.log
+
+# Test evidence screenshots (kept locally, never shipped or pushed)
+/screenshots/
+/screenshots-v2/
+/screenshots*/
+
+# Binaries and packages
 lever-linux
 lever-windows.exe
 agent-linux
 agent-windows.exe
-tmp/
+*.zip
+/dist/
+/dist-packages/
+/tmp/
+
+# Local handover notes: personal infrastructure details, never upload to GitHub
+/HANDOVER.md

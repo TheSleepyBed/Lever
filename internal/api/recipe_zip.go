@@ -38,16 +38,21 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 const (
-	maxRecipeZipBytes       = 20 << 20 // decoded .zip size
-	maxRecipeZipEntries     = 500
-	maxRecipeZipTotalBytes  = 50 << 20 // declared uncompressed total
-	maxRecipeZipWorkflows   = 100      // .json candidates per package
-	maxRecipeZipBodyBytes   = 32 << 20 // base64/multipart request cap
-	recipeZipBombRatio      = 200
+	maxRecipeZipBytes      = 20 << 20 // decoded .zip size
+	maxRecipeZipEntries    = 500
+	maxRecipeZipTotalBytes = 50 << 20 // declared uncompressed total
+	maxRecipeZipWorkflows  = 100      // .json candidates per package
+	maxRecipeZipBodyBytes  = 32 << 20 // base64/multipart request cap
+	recipeZipBombRatio     = 200
+	// Hard wall-clock budget for scanning/decompressing one
+	// package: a crafted zip must fail with an explicit timeout
+	// error instead of pinning the request handler.
+	recipeZipScanTimeout    = 30 * time.Second
 	recipeZipBombFloorBytes = 1 << 20
 )
 
@@ -86,6 +91,10 @@ type recipeZipRequest struct {
 // readRecipeZipRequest normalizes multipart / raw-zip / JSON-base64
 // bodies into (zip bytes, filename, select, names).
 func readRecipeZipRequest(w http.ResponseWriter, r *http.Request) ([]byte, *recipeZipRequest, bool) {
+	// Bounded upload read: a stalled/slow body fails explicitly
+	// instead of pinning the handler (SSE/chat are unaffected —
+	// this deadline is per-connection read side, set only here).
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Minute))
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	req := &recipeZipRequest{}
 	switch {
@@ -217,8 +226,14 @@ func scanRecipeZip(raw []byte, filename string) (*recipeZipPackage, error) {
 	}
 	seen := map[string]bool{}
 	var total uint64
+	var actualTotal uint64
 	jsonCandidates := 0
+	deadline := time.Now().Add(recipeZipScanTimeout)
 	for _, f := range zr.File {
+		if time.Now().After(deadline) {
+			return nil, &recipeError{"recipe_zip_timeout",
+				fmt.Sprintf("zip 扫描/解压超过 %s 时限，已拒绝整包（请减小包体积或拆分导入）", recipeZipScanTimeout)}
+		}
 		name := strings.ReplaceAll(f.Name, "\\", "/")
 		if strings.HasSuffix(name, "/") {
 			continue // directory entry
@@ -297,6 +312,11 @@ func scanRecipeZip(raw []byte, filename string) (*recipeZipPackage, error) {
 			item.Reason = "条目读取失败或超限"
 			pkg.Items = append(pkg.Items, item)
 			continue
+		}
+		actualTotal += uint64(len(data))
+		if actualTotal > maxRecipeZipTotalBytes {
+			return nil, &recipeError{"recipe_zip_bomb",
+				fmt.Sprintf("zip 实际解压总大小超过 %dMB 上限，已拒绝整包", maxRecipeZipTotalBytes>>20)}
 		}
 		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
 		preview, verr := validateRecipe(data)

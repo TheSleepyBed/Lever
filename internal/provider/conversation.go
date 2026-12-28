@@ -374,6 +374,8 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 	}
 	var out, reasoning strings.Builder
 	var usage *usageT
+	finish := ""
+	sawDone := false
 	toolNames := map[int]string{}
 	sc := bufio.NewScanner(br)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
@@ -384,6 +386,7 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "[DONE]" {
+			sawDone = true
 			break
 		}
 		var chunk struct {
@@ -393,6 +396,7 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 					ReasoningContent string          `json:"reasoning_content"`
 					ToolCalls        []toolCallDelta `json:"tool_calls"`
 				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
 			Error *struct {
 				Message string `json:"message"`
@@ -410,6 +414,9 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 				fmt.Errorf("provider: server error: %s (%w)", truncate(chunk.Error.Message, 512), errTransientServer)
 		}
 		for _, ch := range chunk.Choices {
+			if ch.FinishReason != "" {
+				finish = ch.FinishReason
+			}
 			if ch.Delta.ReasoningContent != "" && reasoning.Len() < maxStreamBytes {
 				reasoning.WriteString(ch.Delta.ReasoningContent)
 				opts.emit(ConvEvent{Type: "reasoning_delta", Phase: "thinking",
@@ -445,6 +452,14 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 	if err := sc.Err(); err != nil {
 		return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
 			fmt.Errorf("provider: read stream: %w (%w)", err, errStreamInterrupted)
+	}
+	if !sawDone && finish == "" {
+		// Clean EOF, no [DONE]/finish_reason: truncated reply,
+		// not a complete one (R04-07). Partial text/reasoning
+		// ride along; ChatConversation retries, then keeps the
+		// longest partial with an interruption note.
+		return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
+			fmt.Errorf("provider: stream ended without [DONE]/finish_reason (%w)", errStreamInterrupted)
 	}
 	if out.Len() == 0 {
 		return ConvResult{Reasoning: reasoning.String()},

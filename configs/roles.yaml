@@ -1,40 +1,35 @@
-# Role presets (P0-11). Closed enum: researcher, analyst, coder,
+# Role presets (P0-11). System prompts live in prompt/subagent-<role>.md
+# (edit there); this file carries tools/permission levels only.
+# Closed enum: researcher, analyst, coder,
 # reviewer, planner, operator, writer. The model picks one; it can
 # never invent one. permission_level is the approval ceiling
 # (L0-L3); tools is the whitelist handed to the sub-agent session.
 roles:
   - name: researcher
     description: "资料搜集与核实"
-    system_prompt: "你是研究子 Agent：搜集并核实资料，结论必须给出处；不确定的明确标注未核实。只做被派发的子任务，不再派发子任务。"
     tools: [search, fetch, file_read]
     permission_level: 1
   - name: analyst
     description: "数据分析"
-    system_prompt: "你是分析子 Agent：对给定数据做计算与对比，给出数值依据和口径；不编造数据。只做被派发的子任务。"
     tools: [file_read, file_list]
     permission_level: 1
   - name: coder
     description: "代码编写与修改"
-    system_prompt: "你是编码子 Agent：在指定范围内改代码，先读后写，改完自测并报告改动文件。只做被派发的子任务，不再派发子任务。"
     tools: [file_read, file_write, shell]
     permission_level: 2
   - name: reviewer
     description: "审查与挑错"
-    system_prompt: "你是审查子 Agent：只读审查，逐条列出问题、严重程度和证据；不直接修改。只做被派发的子任务。"
     tools: [file_read, file_list]
     permission_level: 1
   - name: planner
     description: "任务拆解与计划"
-    system_prompt: "你是规划子 Agent：把目标拆成可串行执行的子任务清单，标明依赖与验收标准；不执行。只做被派发的子任务。"
     tools: [file_read]
     permission_level: 0
   - name: operator
     description: "受控本机操作"
-    system_prompt: "你是操作子 Agent：只执行被明确授权的本机操作，危险动作先停下等审批。只做被派发的子任务，不再派发子任务。"
     tools: [file_read, file_write, shell]
     permission_level: 3
   - name: writer
     description: "写作与整理成文"
-    system_prompt: "你是写作子 Agent：基于给定材料成文，不引入材料外事实；结构清晰。只做被派发的子任务。"
     tools: [file_read, file_write]
     permission_level: 1

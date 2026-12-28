@@ -32,8 +32,12 @@ type recipePreview struct {
 	Edges        []map[string]any `json:"edges"`
 	Models       []string         `json:"models,omitempty"`
 	Dependencies []any            `json:"dependencies,omitempty"`
-	Warnings     []string         `json:"warnings,omitempty"`
-	Stripped     []string         `json:"stripped,omitempty"`
+	// Params preserves template parameter definitions on import so
+	// the canvas can fill defaults / red-frame required params
+	// instead of running literal {{param.x}} placeholders.
+	Params   []workflow.Param `json:"params,omitempty"`
+	Warnings []string         `json:"warnings,omitempty"`
+	Stripped []string         `json:"stripped,omitempty"`
 }
 
 type recipeError struct{ code, msg string }
@@ -145,6 +149,7 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 			fmt.Sprintf("配方有 %d 个节点，超过上限 %d", len(rawNodes), workflow.MaxNodesPerWorkflow)}
 	}
 	ids := map[string]bool{}
+	nodeTypes := map[string]string{}
 	var stripped []string
 	cleanRaw := make([]json.RawMessage, 0, len(rawNodes))
 	for i, rn := range rawNodes {
@@ -171,6 +176,7 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 			return nil, &recipeError{"recipe_duplicate_node", fmt.Sprintf("节点 id %q 重复，已拒绝导入", id)}
 		}
 		ids[id] = true
+		nodeTypes[id] = typ
 		// Canvas shape for the preview/import.
 		name, _ := node["name"].(string)
 		if name == "" {
@@ -198,7 +204,13 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 		if x == 0 && y == 0 {
 			x, y = 40+float64(i)*300, 160
 		}
-		exposed, _ := node["exposed"].(bool)
+		// exposed: missing means true (canvas default); only an
+		// explicit false hides the node. A plain bool read cannot
+		// tell missing from false, so check presence first.
+		exposed := true
+		if v, ok := node["exposed"].(bool); ok {
+			exposed = v
+		}
 		previewNode := map[string]any{
 			"id": id, "type": typ, "name": name, "x": x, "y": y,
 			"status": "queued", "objective": objective, "preset": preset,
@@ -284,6 +296,10 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 			if branch == "" && sourceHandle != "" && sourceHandle != "out" {
 				branch = sourceHandle
 			}
+			// Typed ports are not routing branches (see convert.go).
+			if nodeTypes[from] != "condition" && nodeTypes[from] != "classifier" {
+				branch = ""
+			}
 			key := from + "→" + to + "→" + branch
 			if seenEdge[key] {
 				preview.Warnings = append(preview.Warnings, "重复连线 "+key+" 已忽略")
@@ -292,9 +308,16 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 			seenEdge[key] = true
 			kind, _ := edge["kind"].(string)
 			previewEdge := map[string]any{"from": from, "to": to, "kind": kind}
+			if th, _ := edge["targetHandle"].(string); th != "" {
+				previewEdge["targetHandle"] = th
+			}
 			if branch != "" {
 				previewEdge["branch"] = branch
 				previewEdge["source_port"] = branch
+			}
+			if sourceHandle != "" {
+				previewEdge["sourceHandle"] = sourceHandle
+			} else if branch != "" {
 				previewEdge["sourceHandle"] = branch
 			}
 			preview.Edges = append(preview.Edges, previewEdge)
@@ -315,6 +338,34 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 	// built workflow is discarded, nothing is persisted.
 	if _, err := buildWorkflow(preview.Name, "", cleanRaw, gateEdges); err != nil {
 		return nil, &recipeError{"recipe_invalid", "配方未通过校验：" + err.Error()}
+	}
+	if rawParams, ok := root["params"].([]any); ok {
+		for _, rp := range rawParams {
+			pm, ok := rp.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := pm["name"].(string)
+			if strings.TrimSpace(name) == "" {
+				continue
+			}
+			param := workflow.Param{Name: name}
+			param.Label, _ = pm["label"].(string)
+			param.Type, _ = pm["type"].(string)
+			param.Required, _ = pm["required"].(bool)
+			param.Description, _ = pm["description"].(string)
+			if d, has := pm["default"]; has {
+				param.Default = stripRecipeValue(d, "params."+name+".default", &stripped)
+			}
+			if enums, ok := pm["enum"].([]any); ok {
+				for _, e := range enums {
+					if es, ok := e.(string); ok {
+						param.Enum = append(param.Enum, es)
+					}
+				}
+			}
+			preview.Params = append(preview.Params, param)
+		}
 	}
 	if models, ok := root["models"].([]any); ok {
 		for _, m := range models {

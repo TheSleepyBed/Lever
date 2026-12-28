@@ -1,8 +1,9 @@
-# Lever default configuration (P0-02).
+# Lever default configuration. Values mirror internal/config Default()
+# (the single source of truth); keep them in sync when defaults change.
 # Unknown keys/sections are load errors (fail-closed).
 # Top-level keys must come before any [section].
-data_dir = "./data"
-workspace_dir = "./workspace"
+data_dir = "data"
+workspace_dir = "workspace"
 
 [model]
 # OpenAI-compatible endpoint handed to dsh as provider baseURL.
@@ -10,9 +11,9 @@ provider = "openai-compatible"
 base_url = "http://127.0.0.1:8080/v1"
 # Exact model id served by the endpoint (see /v1/models).
 name = ""
-request_timeout_ms = 300000
+request_timeout_ms = 0 # 0 = no deadline, generate until done
 max_input_tokens = 8192
-max_output_tokens = 2000
+max_output_tokens = 0 # 0 = unlimited (omit max_tokens); set >0 only to cap
 
 [dsh]
 # dsh executable; empty = discover on PATH / spike install.
@@ -46,9 +47,9 @@ cf_origin = ""
 mode = "off"
 local_url = "http://127.0.0.1:8888"
 vps_url = ""
-timeout_ms = 8000
+timeout_ms = 10000
 retries = 1
-max_results = 8
+max_results = 10
 # Optional SearXNG auth: env var NAMES only, never the secret itself.
 api_key_env = "SEARXNG_API_KEY"
 username = ""

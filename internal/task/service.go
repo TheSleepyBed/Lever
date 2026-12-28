@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -46,6 +47,21 @@ type Options struct {
 	DefaultTimeoutMs  int
 	MaxQueueDepth     int
 	AutoMaxLevel      int // approvals at/below this level auto-pass
+	// CancelGrace bounds how long executeOne waits, after the
+	// execution ctx ends (timeout/cancel/lease loss/shutdown),
+	// for the executor to confirm it stopped. Past it the task is
+	// marked unknown (executor_unresponsive): the executor may
+	// still be acting, so the model lease is NOT released to new
+	// work until it actually returns. Zero means 30s.
+	CancelGrace time.Duration
+	// PermissionMode, when set, reports the current permission
+	// mode ("readonly" | "approval" | "full") at call time. It
+	// gates the task path: readonly rejects write-capable roles,
+	// approval suspends them for a card, full pre-approves.
+	// Nil preserves the legacy level-only behaviour (tests and
+	// embedders that gate elsewhere); production wiring in
+	// compose always sets it.
+	PermissionMode func() string
 }
 
 type Service struct {
@@ -63,6 +79,15 @@ type Service struct {
 	waiters  map[string][]chan struct{}
 	stopping bool
 	gate     func() (allow bool, reason string)
+	permMode func() string
+	// approvedHash binds a human approval to the exact task
+	// content approved (role+objective+context). In-memory only:
+	// after a restart an approved-but-not-yet-run task has no
+	// recorded hash and is re-suspended for a fresh card rather
+	// than executed on an unverifiable approval (fail-closed),
+	// unless the mode is full or it was pre-approved internally
+	// in this process.
+	approvedHash map[string]string
 }
 
 // SetDispatchGate installs the resource gate: while it returns
@@ -84,6 +109,56 @@ func (s *Service) dispatchAllowed() (bool, string) {
 	return g()
 }
 
+// SetPermissionModeProvider installs/replaces the permission-mode
+// source (compose wires policy.LoadPermissions(dataDir).Mode here).
+func (s *Service) SetPermissionModeProvider(fn func() string) {
+	s.mu.Lock()
+	s.permMode = fn
+	s.mu.Unlock()
+}
+
+// permissionMode returns the current mode and whether a provider
+// is wired at all. Unknown values fail closed to "approval".
+func (s *Service) permissionMode() (string, bool) {
+	s.mu.Lock()
+	fn := s.permMode
+	s.mu.Unlock()
+	if fn == nil {
+		return "", false
+	}
+	switch mode := fn(); mode {
+	case "readonly", "full":
+		return mode, true
+	default:
+		return "approval", true
+	}
+}
+
+// roleWrites reports whether the preset's tool set can mutate the
+// workspace or run commands (file_write / shell). Such roles are
+// the ones permission modes must gate; read-only roles
+// (researcher/analyst/reviewer/planner) never write.
+func roleWrites(p RolePreset) bool {
+	for _, t := range p.Tools {
+		if t == "file_write" || t == "shell" || t == "run_command" {
+			return true
+		}
+	}
+	return false
+}
+
+// taskContentHash binds an approval to what was approved.
+func taskContentHash(t *storage.Task) string {
+	sum := sha256.Sum256([]byte(t.Role + "\x00" + t.Objective + "\x00" + t.Context))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Service) recordApprovedHash(t *storage.Task) {
+	s.mu.Lock()
+	s.approvedHash[t.ID] = taskContentHash(t)
+	s.mu.Unlock()
+}
+
 func NewService(store *storage.DB, lm *lease.Manager, exec Executor,
 	roles map[string]RolePreset, log obs.Logger, bus *obs.Bus, opts Options) *Service {
 	if roles == nil {
@@ -96,6 +171,7 @@ func NewService(store *storage.DB, lm *lease.Manager, exec Executor,
 		store: store, lease: lm, queue: queue.New(opts.MaxQueueDepth),
 		exec: exec, roles: roles, log: obs.OrNop(log), bus: bus, opts: opts,
 		running: map[string]context.CancelFunc{}, waiters: map[string][]chan struct{}{},
+		permMode: opts.PermissionMode, approvedHash: map[string]string{},
 	}
 }
 
@@ -109,29 +185,60 @@ func newID(prefix string) string {
 // Unknown roles and empty objectives are rejected before anything
 // is written (fail-closed: a model cannot invent a preset).
 func (s *Service) Submit(req SubmitRequest) (*storage.Task, error) {
+	return s.submit(req, false)
+}
+
+// SubmitInternal is Submit for workflow-internal dispatch whose
+// node already passed the workflow policy gate. preApproved=true
+// records that gate's approval on the task so it is not carded a
+// second time. It is a separate method (not a SubmitRequest field)
+// so API/model callers of Submit cannot forge the internal origin.
+// Readonly mode still rejects write-capable roles even here: a
+// container/node approval must never override readonly.
+func (s *Service) SubmitInternal(req SubmitRequest, preApproved bool) (*storage.Task, error) {
+	return s.submit(req, preApproved)
+}
+
+func (s *Service) submit(req SubmitRequest, preApproved bool) (*storage.Task, error) {
 	if strings.TrimSpace(req.Objective) == "" {
 		return nil, errors.New("task: objective is required")
 	}
 	if req.Role == "" {
 		req.Role = "researcher"
 	}
-	if _, ok := s.roles[req.Role]; !ok || !ValidRole(req.Role) {
+	preset, ok := s.roles[req.Role]
+	if !ok || !ValidRole(req.Role) {
 		return nil, fmt.Errorf("task: unknown role preset %q (want one of %s)",
 			req.Role, strings.Join(Roles, ", "))
+	}
+	mode, gated := s.permissionMode()
+	if gated && mode == "readonly" && roleWrites(preset) {
+		return nil, fmt.Errorf("task: readonly permission mode rejects write-capable role %q", req.Role)
 	}
 	if s.queue.Len() >= s.opts.MaxQueueDepth && s.opts.MaxQueueDepth > 0 {
 		return nil, queue.ErrFull
 	}
+	approved := preApproved || (gated && mode == "full")
 	t := &storage.Task{
 		ID: newID("task-"), Role: req.Role, Title: req.Title,
 		Objective: req.Objective, Context: req.Context,
 		ParentID: req.ParentID, WorkflowID: req.WorkflowID,
 		Status: string(StatusQueued), IdempotencyKey: req.IdempotencyKey,
-		TimeoutMs: req.TimeoutMs,
+		TimeoutMs: req.TimeoutMs, Approved: approved,
 	}
 	created, err := s.store.CreateTask(t)
 	if err != nil {
 		return nil, err
+	}
+	if approved {
+		s.recordApprovedHash(t)
+		if !created && !t.Approved && t.Status == string(StatusQueued) {
+			// Idempotent reuse of a not-yet-approved queued task:
+			// record the approval on the existing row.
+			_, _ = s.store.TransitionTask(t.ID, t.Status, t.Status,
+				map[string]any{"approved": 1})
+			t.Approved = true
+		}
 	}
 	if created {
 		s.event(t.ID, "task_queued", req.Role+": "+truncate(req.Objective, 120))
@@ -149,7 +256,21 @@ func (s *Service) List(status string, limit int) ([]*storage.Task, error) {
 }
 
 func (s *Service) QueueSnapshot() []string { return s.queue.Snapshot() }
-func (s *Service) Lease() lease.Snapshot   { return s.lease.Current() }
+func (s *Service) Lease() lease.Snapshot {
+	if s.lease == nil {
+		return lease.Snapshot{}
+	}
+	return s.lease.Current()
+}
+
+// ReleaseLeaseIfHolder frees the model lease when holder still
+// names id (stale holder of an ended/cancelled task). It never
+// steals another holder's lease.
+func (s *Service) ReleaseLeaseIfHolder(id string) {
+	if s.lease != nil && s.lease.Current().Holder == id {
+		_ = s.lease.Release(id)
+	}
+}
 
 // AcquireModelLease blocks until the single-model lease is free
 // (or ctx ends), then holds it with a background heartbeat until
@@ -253,10 +374,19 @@ func (s *Service) Result(id string) (Envelope, *storage.Task, error) {
 		env.Summary = "任务已完成"
 	case StatusFailed, StatusCancelled, StatusUnknown:
 		env.Status = EnvelopeFailed
-		env.Summary = "任务状态：" + t.Status
-		if t.ErrorCode != "" {
-			env.Summary += "（" + t.ErrorCode + "）"
+		code := t.ErrorCode
+		if code == "" {
+			code = map[string]string{
+				string(StatusFailed):    "task_failed",
+				string(StatusCancelled): "cancelled",
+				string(StatusUnknown):   "interrupted",
+			}[t.Status]
 		}
+		env.Summary = "任务" + map[string]string{
+			string(StatusFailed): "失败", string(StatusCancelled): "已取消",
+			string(StatusUnknown): "结果待确认（执行被中断，未自动重跑）",
+		}[t.Status] + "（" + code + "）"
+		env.Data = map[string]any{"error_code": code, "error": env.Summary}
 	default:
 		env.Status = EnvelopeFailed
 		env.Summary = "任务尚未完成，当前状态：" + t.Status
@@ -307,8 +437,18 @@ func (s *Service) Cancel(id string) error {
 	if cancel != nil {
 		cancel()
 	}
-	if st == StatusQueued || st == StatusWaitingApproval {
+	// Cancelling the task cancels its pending approval card too:
+	// the approval centre must not keep an actionable card for a
+	// task that will never run.
+	s.cancelPendingApprovals(id)
+	if st == StatusQueued || st == StatusWaitingApproval || st == StatusPlanning {
+		// Planning = claimed, waiting for the lease, executor not
+		// started: CAS to cancelled wins or loses against
+		// executeOne's planning->running claim; if we lose, the
+		// cancel flag + running cancel func stop it there.
+		s.ReleaseLeaseIfHolder(id)
 		env := Failed("任务已取消", "")
+		env.Data = map[string]any{"error_code": "cancelled", "error": "任务已取消"}
 		env.TaskID = id
 		ok, err := s.store.TransitionTask(id, t.Status, string(StatusCancelled),
 			map[string]any{"result_json": mustJSON(env), "error_code": "cancelled"})
@@ -320,8 +460,50 @@ func (s *Service) Cancel(id string) error {
 			s.notify(id)
 		}
 	}
-	// planning/running: the execution loop observes ctx/flag and
-	// writes the cancelled transition itself.
+	// running: the execution loop observes ctx/flag and writes
+	// the cancelled transition itself.
+	return nil
+}
+
+// cancelPendingApprovals withdraws every pending approval card
+// for the task (task cancelled/deleted => its card must not stay
+// actionable in the approval centre).
+func (s *Service) cancelPendingApprovals(id string) {
+	if approvals, err := s.store.ListApprovals("pending", 500); err == nil {
+		for _, a := range approvals {
+			if a.TaskID == id {
+				_, _ = s.store.DecideApproval(a.ID, "cancelled", "task-cancelled")
+			}
+		}
+	}
+}
+
+// Delete removes a terminal (or unknown) task card and its
+// events/steps. Non-terminal tasks must be cancelled first;
+// unknown is deletable because the human owns the record and may
+// have verified side effects manually.
+func (s *Service) Delete(id string) error {
+	t, err := s.store.GetTask(id)
+	if err != nil {
+		return err
+	}
+	st := Status(t.Status)
+	if !st.Terminal() && st != StatusUnknown {
+		return fmt.Errorf("task: %s is %s, cancel it before deleting", id, st)
+	}
+	s.queue.Remove(id)
+	s.cancelPendingApprovals(id)
+	s.mu.Lock()
+	delete(s.approvedHash, id)
+	s.mu.Unlock()
+	ok, err := s.store.DeleteTask(id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("task: %s not found", id)
+	}
+	s.notify(id)
 	return nil
 }
 
@@ -349,6 +531,10 @@ func (s *Service) Approve(id string, approved bool, by string) error {
 		}
 	}
 	if approved {
+		// Bind the approval to the exact content approved; a
+		// later content change re-suspends instead of executing
+		// something the human never saw.
+		s.recordApprovedHash(t)
 		ok, err := s.store.TransitionTask(id, t.Status, string(StatusQueued),
 			map[string]any{"approved": 1, "cancel_requested": 0})
 		if err != nil || !ok {
@@ -358,6 +544,9 @@ func (s *Service) Approve(id string, approved bool, by string) error {
 		_, _ = s.queue.Enqueue(id)
 		return nil
 	}
+	s.mu.Lock()
+	delete(s.approvedHash, id)
+	s.mu.Unlock()
 	env := Failed("审批被拒绝，任务终止", "如需继续请重新派发并说明")
 	env.TaskID = id
 	ok, err := s.store.TransitionTask(id, t.Status, string(StatusFailed),
@@ -376,6 +565,11 @@ func (s *Service) Recover() (unknown int, err error) {
 	unknown, err = s.store.RecoverInterrupted(time.Now().Add(-s.lease.TTL()))
 	if err != nil {
 		return 0, err
+	}
+	// Planning claims from a dead process never started an
+	// executor: back to queued, not unknown.
+	if n, rerr := s.store.RequeueStalePlanning(time.Now().Add(-s.lease.TTL())); rerr == nil && n > 0 {
+		s.log.Warn("tasks_planning_requeued", "count", n)
 	}
 	if unknown > 0 {
 		s.log.Warn("tasks_recovered_unknown", "count", unknown)
@@ -401,9 +595,17 @@ func (s *Service) Run(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		// Resource gate: hold dispatch (task stays claimed by us,
-		// still queued in the store) until resources recover.
+		// Resource gate: hold dispatch (task stays queued in the
+		// store) until resources recover. A task cancelled while
+		// it waits at the gate must not head-of-line block the
+		// queue: re-check its state each pass and skip it.
+		skip := false
 		for {
+			if t, gerr := s.store.GetTask(id); gerr != nil ||
+				Status(t.Status) != StatusQueued || t.CancelRequested {
+				skip = true
+				break
+			}
 			allow, reason := s.dispatchAllowed()
 			if allow {
 				break
@@ -412,8 +614,11 @@ func (s *Service) Run(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(2 * time.Second):
+			case <-time.After(500 * time.Millisecond):
 			}
+		}
+		if skip {
+			continue
 		}
 		s.executeOne(ctx, id)
 	}
@@ -431,6 +636,9 @@ func (s *Service) pollStore(ctx context.Context) {
 			// beyond lease TTL): unknown, never auto-rerun.
 			if n, err := s.store.RecoverInterrupted(time.Now().Add(-s.lease.TTL())); err == nil && n > 0 {
 				s.log.Warn("tasks_reaped_unknown", "count", n)
+			}
+			if n, err := s.store.RequeueStalePlanning(time.Now().Add(-s.lease.TTL())); err == nil && n > 0 {
+				s.log.Warn("tasks_planning_requeued", "count", n)
 			}
 			queued, err := s.store.ListTasks(string(StatusQueued), 256)
 			if err != nil {
@@ -459,9 +667,27 @@ func (s *Service) pollStore(ctx context.Context) {
 	}
 }
 
+// heartbeatInterval bounds TouchTask/lease heartbeat cadence so a
+// waiting or running task is never reaped as stale: at most TTL/3.
+func (s *Service) heartbeatInterval() time.Duration {
+	interval := s.opts.HeartbeatInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	if s.lease != nil {
+		if ttl := s.lease.TTL(); ttl > 0 && interval > ttl/3 {
+			interval = ttl / 3
+		}
+	}
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	return interval
+}
+
 func (s *Service) executeOne(ctx context.Context, id string) {
 	t, err := s.store.GetTask(id)
-	if err != nil || Status(t.Status) != StatusQueued {
+	if err != nil || Status(t.Status) != StatusQueued || t.CancelRequested {
 		return // claimed/cancelled elsewhere
 	}
 	// Claim before lease: FIFO head holds its place; approval
@@ -471,27 +697,161 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 		return
 	}
 	s.event(id, "task_planning", t.Role)
-	if err := s.lease.Acquire(ctx, id); err != nil {
-		// Shutting down or cancelled while waiting for the lease:
-		// put it back for the next start.
+	// While waiting for the lease the claim must heartbeat, or the
+	// stale-recovery sweep would mistake a normally-queued task
+	// (chat holding the lease > TTL is routine) for a dead one.
+	// A cancel in this window must also take effect before the
+	// executor ever starts, so poll the cancel flag and abort
+	// the lease wait.
+	acquireCtx, acquireCancel := context.WithCancel(ctx)
+	planDone := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(s.heartbeatInterval())
+		defer tick.Stop()
+		poll := time.NewTicker(50 * time.Millisecond)
+		defer poll.Stop()
+		for {
+			select {
+			case <-planDone:
+				return
+			case <-tick.C:
+				_ = s.store.TouchTask(id)
+			case <-poll.C:
+				if fresh, gerr := s.store.GetTask(id); gerr == nil &&
+					(fresh.CancelRequested || Status(fresh.Status) == StatusCancelled) {
+					acquireCancel()
+					return
+				}
+			}
+		}
+	}()
+	acquireErr := s.lease.Acquire(acquireCtx, id)
+	close(planDone)
+	acquireCancel()
+	if acquireErr != nil {
+		if fresh, gerr := s.store.GetTask(id); gerr == nil &&
+			(fresh.CancelRequested || Status(fresh.Status) == StatusCancelled) {
+			// Cancelled while waiting: never execute. Cancel()
+			// may already have CAS'd planning->cancelled.
+			if Status(fresh.Status) == StatusPlanning {
+				env := Failed("任务已取消", "")
+				env.Data = map[string]any{"error_code": "cancelled", "error": "任务已取消"}
+				s.finish(id, StatusCancelled, env, "cancelled", "")
+			}
+			return
+		}
+		// Shutting down while waiting for the lease: put it back
+		// for the next start.
 		_, _ = s.store.TransitionTask(id, string(StatusPlanning), string(StatusQueued), nil)
 		return
 	}
-	defer s.lease.Release(id)
+	// Lease held from here. It is released on every path EXCEPT a
+	// zombie executor, where release is deferred until the
+	// executor goroutine actually returns (see below).
+	leaseHeld := true
+	defer func() {
+		if leaseHeld {
+			_ = s.lease.Release(id)
+		}
+	}()
 	s.event(id, "lease_acquired", id)
 
-	if _, err := s.store.TransitionTask(id, string(StatusPlanning), string(StatusRunning), nil); err != nil {
-		s.log.Error("task_running_transition_failed", "task", id, "err", err.Error())
+	// Cancel may have landed between claim and lease grant.
+	if fresh, gerr := s.store.GetTask(id); gerr == nil && fresh != nil {
+		t = fresh
+		if fresh.CancelRequested || Status(fresh.Status) == StatusCancelled {
+			if Status(fresh.Status) == StatusPlanning {
+				env := Failed("任务已取消", "")
+				env.Data = map[string]any{"error_code": "cancelled", "error": "任务已取消"}
+				s.finish(id, StatusCancelled, env, "cancelled", "")
+			}
+			return
+		}
+		if Status(fresh.Status) != StatusPlanning {
+			return // resolved elsewhere; lease released by defer
+		}
+	}
+
+	if ok, err := s.store.TransitionTask(id, string(StatusPlanning), string(StatusRunning), nil); err != nil || !ok {
+		// Never leave the task stuck in planning with the lease
+		// about to be released: fail it visibly with the cause.
+		// (If Cancel won the CAS race the row is already
+		// cancelled and this transition simply does not apply.)
+		if fresh, gerr := s.store.GetTask(id); gerr == nil &&
+			Status(fresh.Status) == StatusCancelled {
+			return
+		}
+		msg := fmt.Sprintf("子 Agent 未启动：状态迁移 planning->running 失败 ok=%v err=%v", ok, err)
+		s.log.Error("task_running_transition_failed", "task", id, "err", msg)
+		env := Failed(msg, "检查存储是否可写后重新派发")
+		env.TaskID = id
+		env.Data = map[string]any{"error_code": "state_transition_failed", "error": msg}
+		_, _ = s.store.TransitionTask(id, string(StatusPlanning), string(StatusFailed),
+			map[string]any{"result_json": mustJSON(env), "error_code": "state_transition_failed", "approved": 0})
+		s.event(id, "task_failed", "state_transition_failed: "+msg)
+		s.notify(id)
 		return
 	}
 	s.event(id, "task_running", t.Role)
-	t, _ = s.store.GetTask(id)
+	if fresh, ferr := s.store.GetTask(id); ferr == nil && fresh != nil {
+		t = fresh
+	}
+	preset := s.roles[t.Role]
+
+	// Permission-mode gate (re-checked at execution: the mode may
+	// have changed while queued, and recovered tasks bypass
+	// Submit). Readonly never runs a write-capable role, approval
+	// never does, whatever a stale approved flag says.
+	if mode, gated := s.permissionMode(); gated {
+		switch {
+		case mode == "readonly" && roleWrites(preset):
+			msg := fmt.Sprintf("只读权限模式拒绝写角色 %q 的任务（未执行）", t.Role)
+			env := Failed(msg, "切换权限模式后重新派发")
+			env.Data = map[string]any{"error_code": "policy_denied", "error": msg}
+			s.finish(id, StatusFailed, env, "policy_denied", "")
+			return
+		case mode == "full":
+			t.Approved = true // full access: no task card
+			s.recordApprovedHash(t)
+		case mode == "approval" && roleWrites(preset) && !t.Approved:
+			level := preset.PermissionLevel
+			if level < 2 {
+				level = 2
+			}
+			s.suspendForApproval(id, t, ApprovalRequest{
+				Level: level,
+				Subject: fmt.Sprintf("%s 子任务需要审批（工具 %s）：%s",
+					t.Role, strings.Join(preset.Tools, ","), truncate(t.Objective, 120)),
+				Detail: t.Objective,
+			}, Envelope{})
+			return
+		case mode == "approval" && t.Approved:
+			// Approval must bind to the approved content. No
+			// recorded hash (restart) or a changed objective
+			// means re-card, never execute on trust.
+			s.mu.Lock()
+			want, recorded := s.approvedHash[id]
+			s.mu.Unlock()
+			if roleWrites(preset) && (!recorded || want != taskContentHash(t)) {
+				_, _ = s.store.TransitionTask(id, string(StatusRunning), string(StatusRunning),
+					map[string]any{"approved": 0})
+				t.Approved = false
+				s.suspendForApproval(id, t, ApprovalRequest{
+					Level: 2,
+					Subject: fmt.Sprintf("%s 子任务审批内容已变化或无法核对，需重新审批：%s",
+						t.Role, truncate(t.Objective, 120)),
+					Detail: t.Objective,
+				}, Envelope{})
+				return
+			}
+		}
+	}
 
 	timeout := t.TimeoutMs
 	if timeout <= 0 {
 		timeout = s.opts.DefaultTimeoutMs
 	}
-	if preset, ok := s.roles[t.Role]; ok && preset.TimeoutMs > 0 && (timeout <= 0 || preset.TimeoutMs < timeout) {
+	if preset.TimeoutMs > 0 && (timeout <= 0 || preset.TimeoutMs < timeout) {
 		timeout = preset.TimeoutMs
 	}
 	execCtx := ctx
@@ -507,7 +867,7 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 	// Heartbeat keeps the lease ours; losing it cancels execution.
 	hbDone := make(chan struct{})
 	go func() {
-		tick := time.NewTicker(s.opts.HeartbeatInterval)
+		tick := time.NewTicker(s.heartbeatInterval())
 		defer tick.Stop()
 		for {
 			select {
@@ -524,9 +884,38 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 		}
 	}()
 
-	preset := s.roles[t.Role]
-	env, execErr := s.exec.Execute(execCtx, t, preset)
-	close(hbDone)
+	type execResult struct {
+		env Envelope
+		err error
+	}
+	resCh := make(chan execResult, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				resCh <- execResult{Envelope{}, fmt.Errorf("executor panic: %v", r)}
+			}
+		}()
+		env, err := s.exec.Execute(execCtx, t, preset)
+		resCh <- execResult{env, err}
+	}()
+	var env Envelope
+	var execErr error
+	zombie := false
+	select {
+	case r := <-resCh:
+		env, execErr = r.env, r.err
+	case <-execCtx.Done():
+		grace := s.opts.CancelGrace
+		if grace <= 0 {
+			grace = 30 * time.Second
+		}
+		select {
+		case r := <-resCh:
+			env, execErr = r.env, r.err
+		case <-time.After(grace):
+			zombie = true
+		}
+	}
 	s.mu.Lock()
 	delete(s.running, id)
 	s.mu.Unlock()
@@ -540,16 +929,47 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 	}
 
 	usage := ""
-	if ur, ok := s.exec.(UsageReporter); ok {
-		usage = ur.LastUsageJSON()
+	if !zombie {
+		close(hbDone)
+		if ur, ok := s.exec.(UsageReporter); ok {
+			usage = ur.LastUsageJSON()
+		}
 	}
 
 	switch {
+	case zombie:
+		// The executor did not confirm stopping: it may still be
+		// calling the model or writing files. Mark unknown (not
+		// failed — retry is NOT known-safe) and keep the model
+		// lease until the goroutine truly returns; the heartbeat
+		// goroutine stays alive for exactly that. Only then is
+		// the lease released to the next task/chat.
+		cause := "取消"
+		if ctx.Err() != nil {
+			cause = "服务停止"
+		} else if timedOut {
+			cause = fmt.Sprintf("超时（timeout_ms=%d）", timeout)
+		}
+		msg := fmt.Sprintf("子 Agent %s后未在宽限期内确认停止，结果待确认（executor_unresponsive）；模型租约保留至其真正退出，不自动重跑", cause)
+		env = Failed(msg, "人工核对副作用后再决定是否重新派发；检查 dsh/模型是否卡死")
+		env.Data = map[string]any{"error_code": "executor_unresponsive", "error": msg}
+		leaseHeld = false // release deferred to zombie waiter below
+		s.finishKeepLease(id, StatusUnknown, env, "executor_unresponsive", usage)
+		go func() {
+			<-resCh
+			close(hbDone)
+			_ = s.lease.Release(id)
+			s.log.Warn("zombie_executor_returned_lease_released", "task", id)
+			s.event(id, "zombie_executor_returned", "executor finally returned; model lease released")
+		}()
 	case cancelled && ctx.Err() == nil:
 		env = Failed("任务已取消", "")
+		env.Data = map[string]any{"error_code": "cancelled", "error": "任务已取消"}
 		s.finish(id, StatusCancelled, env, "cancelled", usage)
 	case timedOut:
-		env = Failed("任务超时，已终止执行", "可缩小任务范围后重新派发")
+		msg := fmt.Sprintf("任务超时（timeout_ms=%d），已终止执行", timeout)
+		env = Failed(msg, "可缩小任务范围后重新派发")
+		env.Data = map[string]any{"error_code": "timeout", "error": msg}
 		s.finish(id, StatusFailed, env, "timeout", usage)
 	default:
 		if req, isApproval := AsNeedsApproval(execErr); isApproval {
@@ -557,8 +977,14 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 			return
 		}
 		if execErr != nil {
-			env = Failed("执行失败："+truncate(execErr.Error(), 400), "")
-			s.finish(id, StatusFailed, env, "executor_error", usage)
+			code := "executor_error"
+			if strings.Contains(execErr.Error(), "executor panic:") {
+				code = "executor_panic"
+			}
+			msg := "执行失败：" + truncate(execErr.Error(), 4000)
+			env = Failed(msg, "")
+			env.Data = map[string]any{"error_code": code, "error": msg}
+			s.finish(id, StatusFailed, env, code, usage)
 			return
 		}
 		env = env.Normalize()
@@ -571,16 +997,33 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 		if env.Status == EnvelopeOK {
 			s.finish(id, StatusCompleted, env, "", usage)
 		} else {
-			s.finish(id, StatusFailed, env, "task_failed", usage)
+			// Preserve the executor's specific error_code
+			// (subagent_no_output, dsh_exit, provider_error...)
+			// instead of flattening every failure to task_failed.
+			code := "task_failed"
+			if env.Data != nil {
+				if c, ok := env.Data["error_code"].(string); ok && c != "" {
+					code = c
+				}
+			}
+			s.finish(id, StatusFailed, env, code, usage)
 		}
 	}
 }
 
 func (s *Service) suspendForApproval(id string, t *storage.Task, req ApprovalRequest, env Envelope) {
-	if req.Level <= s.opts.AutoMaxLevel && !t.Approved {
+	// Auto-approve ceiling applies only outside permission-mode
+	// gating, or to read-only roles within it: in approval mode a
+	// write-capable role always gets a human card, even if
+	// AutoMaxLevel was configured above its level.
+	mode, gated := s.permissionMode()
+	autoOK := req.Level <= s.opts.AutoMaxLevel &&
+		(!gated || mode == "full" || !roleWrites(s.roles[t.Role]))
+	if autoOK && !t.Approved {
 		// Below the auto-approve ceiling: record and requeue once
 		// with Approved=true so the executor proceeds.
 		s.event(id, "task_auto_approved", fmt.Sprintf("L%d %s", req.Level, req.Subject))
+		s.recordApprovedHash(t)
 		if ok, err := s.store.TransitionTask(id, string(StatusRunning), string(StatusQueued),
 			map[string]any{"approved": 1}); err == nil && ok {
 			_, _ = s.queue.Enqueue(id)
@@ -599,7 +1042,11 @@ func (s *Service) suspendForApproval(id string, t *storage.Task, req ApprovalReq
 	ok, err := s.store.TransitionTask(id, string(StatusRunning), string(StatusWaitingApproval),
 		map[string]any{"result_json": mustJSON(env)})
 	if err != nil || !ok {
-		s.log.Error("task_suspend_failed", "task", id, "err", fmt.Sprint(err))
+		msg := fmt.Sprintf("挂起等待审批失败（ok=%v err=%v），任务已标记失败而非卡在 running", ok, err)
+		s.log.Error("task_suspend_failed", "task", id, "err", msg)
+		fenv := Failed(msg, "检查存储后重新派发")
+		fenv.Data = map[string]any{"error_code": "state_transition_failed", "error": msg}
+		s.finish(id, StatusFailed, fenv, "state_transition_failed", "")
 		return
 	}
 	s.event(id, "task_waiting_approval", fmt.Sprintf("L%d %s", req.Level, req.Subject))
@@ -609,15 +1056,50 @@ func (s *Service) suspendForApproval(id string, t *storage.Task, req ApprovalReq
 }
 
 func (s *Service) finish(id string, status Status, env Envelope, errCode, usage string) {
+	s.finishRelease(id, status, env, errCode, usage, true)
+}
+
+// finishKeepLease is finish for the zombie path: the task is
+// resolved as unknown but the model lease stays held until the
+// executor goroutine actually returns.
+func (s *Service) finishKeepLease(id string, status Status, env Envelope, errCode, usage string) {
+	s.finishRelease(id, status, env, errCode, usage, false)
+}
+
+func (s *Service) finishRelease(id string, status Status, env Envelope, errCode, usage string, release bool) {
 	env.TaskID = id
-	set := map[string]any{"result_json": mustJSON(env.Normalize()), "error_code": errCode}
+	// Approval is one-time: consumed by this execution attempt,
+	// success or failure. A retry must be approved again.
+	s.mu.Lock()
+	delete(s.approvedHash, id)
+	s.mu.Unlock()
+	set := map[string]any{"result_json": mustJSON(env.Normalize()), "error_code": errCode, "approved": 0}
 	if usage != "" {
 		set["usage_json"] = usage
 	}
 	ok, err := s.store.TransitionTask(id, string(StatusRunning), string(status), set)
 	if err != nil || !ok {
-		s.log.Error("task_finish_failed", "task", id, "status", string(status), "err", fmt.Sprint(err))
-		return
+		// The row may sit in another non-terminal state (planning /
+		// waiting_approval / unknown): finish from there so the
+		// task never hangs non-terminal with no owner. Terminal
+		// rows are left alone (already resolved elsewhere).
+		if fresh, gerr := s.store.GetTask(id); gerr == nil && fresh != nil &&
+			!Status(fresh.Status).Terminal() && fresh.Status != string(status) {
+			if ok2, err2 := s.store.TransitionTask(id, fresh.Status, string(status), set); err2 == nil && ok2 {
+				ok = true
+			} else {
+				s.log.Error("task_finish_failed", "task", id, "status", string(status),
+					"from", fresh.Status, "err", fmt.Sprint(err2))
+			}
+		} else {
+			s.log.Error("task_finish_failed", "task", id, "status", string(status), "err", fmt.Sprint(err))
+		}
+		if !ok {
+			return
+		}
+	}
+	if release && (status.Terminal() || status == StatusUnknown) {
+		s.ReleaseLeaseIfHolder(id)
 	}
 	s.event(id, "task_"+string(status), truncate(env.Summary, 160))
 	s.notify(id)
@@ -625,11 +1107,17 @@ func (s *Service) finish(id string, status Status, env Envelope, errCode, usage 
 
 func (s *Service) event(taskID, kind, detail string) {
 	_ = s.store.AppendEvent(taskID, "", kind, detail)
+	level, code, source := obs.Classify(kind, detail)
 	if s.bus != nil {
 		s.bus.Publish(obs.Event{Type: kind, NodeID: taskID,
+			Level: level, Code: code, Source: source,
 			Data: map[string]any{"task_id": taskID, "detail": detail}})
 	}
-	s.log.Info(kind, "task", taskID, "detail", detail)
+	if level == "error" {
+		s.log.Error(kind, "task", taskID, "detail", detail, "code", code)
+	} else {
+		s.log.Info(kind, "task", taskID, "detail", detail)
+	}
 }
 
 func (s *Service) notify(id string) {

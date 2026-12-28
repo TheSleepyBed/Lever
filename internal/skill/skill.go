@@ -11,6 +11,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -42,12 +44,16 @@ type Manifest struct {
 
 // Skill is a registered skill with its approval state.
 type Skill struct {
-	Manifest     Manifest  `json:"manifest"`
-	Hash         string    `json:"hash"`                    // sha256 of current content
-	ApprovedHash string    `json:"approved_hash,omitempty"` // hash a human approved
-	Status       Status    `json:"status"`
-	RegisteredAt time.Time `json:"registered_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	Manifest     Manifest `json:"manifest"`
+	Hash         string   `json:"hash"`                    // sha256 of current content
+	ApprovedHash string   `json:"approved_hash,omitempty"` // hash a human approved
+	// ApprovedPackageHash is the canonical managed-package
+	// content hash captured at approval (zip-imported skills);
+	// sync re-computes and compares (R04-03).
+	ApprovedPackageHash string    `json:"approved_package_hash,omitempty"`
+	Status              Status    `json:"status"`
+	RegisteredAt        time.Time `json:"registered_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // Loadable reports whether the skill may run right now.
@@ -198,7 +204,18 @@ func (s *MemoryStore) Delete(id string) error {
 }
 
 // Manager owns registration, approval and load checks.
-type Manager struct{ store Store }
+type Manager struct {
+	store Store
+	// packageBaseDir is dataDir/capabilities; zip skill packages
+	// live at packageBaseDir/skill-<id>. Set by the sync layer
+	// (which knows dataDir) so Approve can capture the package
+	// content baseline. Empty = unknown; sync then fails closed
+	// for packaged skills until a re-approval captures it.
+	packageBaseDir string
+}
+
+// SetPackageBaseDir records where managed zip packages live.
+func (m *Manager) SetPackageBaseDir(dir string) { m.packageBaseDir = dir }
 
 func NewManager(store Store) *Manager {
 	if store == nil {
@@ -259,7 +276,11 @@ func (m *Manager) Update(manifest Manifest, content []byte) (*Skill, error) {
 	return sk, nil
 }
 
-// Approve locks approval onto the current hash.
+// Approve locks approval onto the current hash. For a zip skill
+// with a managed package dir it also captures the package content
+// hash, so tampering with bundled scripts after approval is
+// detected at sync (R04-03); an unhashable package cannot be
+// approved.
 func (m *Manager) Approve(id string) (*Skill, error) {
 	sk, exists, err := m.store.Get(id)
 	if err != nil {
@@ -268,6 +289,18 @@ func (m *Manager) Approve(id string) (*Skill, error) {
 	if !exists {
 		return nil, fmt.Errorf("skill: %s is not registered", id)
 	}
+	if m.packageBaseDir != "" {
+		pkgDir := filepath.Join(m.packageBaseDir, "skill-"+id)
+		if _, err := os.Stat(filepath.Join(pkgDir, ".lever-package.json")); err == nil {
+			sum, _, err := hashManagedPackage(pkgDir)
+			if err != nil {
+				return nil, fmt.Errorf("skill: %s package cannot be verified, refusing to approve: %w", id, err)
+			}
+			sk.ApprovedPackageHash = sum
+		} else {
+			sk.ApprovedPackageHash = ""
+		}
+	}
 	sk.Status = StatusApproved
 	sk.ApprovedHash = sk.Hash
 	sk.UpdatedAt = time.Now()
@@ -275,6 +308,49 @@ func (m *Manager) Approve(id string) (*Skill, error) {
 		return nil, err
 	}
 	return sk, nil
+}
+
+// VerifyPackageDir re-computes the managed package content hash
+// and compares it with the baseline captured at approval. Any
+// mismatch — including a missing baseline from before this check
+// existed — marks the skill needs_review and returns an error;
+// the caller must not materialize/sync the package.
+func (m *Manager) VerifyPackageDir(id, pkgDir string) error {
+	sk, exists, err := m.store.Get(id)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("skill: %s is not registered", id)
+	}
+	fail := func(format string, args ...any) error {
+		sk.Status = StatusNeedsReview
+		sk.UpdatedAt = time.Now()
+		_ = m.store.Put(sk)
+		return fmt.Errorf("skill: %s %s; marked needs_review, re-approve to sync",
+			id, fmt.Sprintf(format, args...))
+	}
+	if sk.ApprovedPackageHash == "" {
+		return fail("was approved before package-content verification existed; package contents cannot be confirmed")
+	}
+	sum, _, err := hashManagedPackage(pkgDir)
+	if err != nil {
+		return fail("package verification failed: %v", err)
+	}
+	if sum != sk.ApprovedPackageHash {
+		return fail("package contents changed since approval (hash mismatch)")
+	}
+	return nil
+}
+
+// MarkNeedsReview forces re-review (e.g. sync detected drift the
+// load check does not cover).
+func (m *Manager) MarkNeedsReview(id string) {
+	if sk, exists, err := m.store.Get(id); err == nil && exists {
+		sk.Status = StatusNeedsReview
+		sk.UpdatedAt = time.Now()
+		_ = m.store.Put(sk)
+	}
 }
 
 // Reject marks the skill rejected (not loadable).

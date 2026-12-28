@@ -50,6 +50,9 @@ func (s Settings) Validate() error {
 		if u.User != nil {
 			return fmt.Errorf("base_url 不能内嵌账号密码，请用 api_key 字段")
 		}
+		if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("base_url 不能带 query/fragment（请求路径会拼在它后面）")
+		}
 	}
 	if len(s.Model) > 256 {
 		return fmt.Errorf("model_name 过长")

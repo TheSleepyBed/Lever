@@ -1,12 +1,36 @@
 # Lever Agent API
 
-给模型/agent 调用的接口汇总。全部接口与 Web 界面同一套登录会话鉴权
+给模型/agent 调用的接口汇总。**覆盖范围：这是 agent 子集，不是全量
+路由表**——只收录画布 / agent-ui / 自定义节点 / zip 导入导出 / 配方 /
+工作流 / 模板 / 审批；tasks、chat、memory、knowledge、browser、
+settings、system 等界面接口未收录，需要时以 `internal/api/` 的路由
+注册为准。全部接口与 Web 界面同一套登录会话鉴权
 （先 `POST /api/login` 拿 cookie），不授予任何新权限；运行类动作仍走
 调度器策略与审批门，审批节点照样挂起等人工批准。错误统一
 `{error:{code,message}}`。
 
 细节文档：`docs/agent-ui-api.md`（图形界面操控 + zip 导入）、
 `docs/custom-nodes.md`（自定义节点）。
+
+## 0. 画布 API（小模型首选，见 workflow_api_skill.md）
+
+```http
+GET    /api/canvas                 # 当前画布节点/连线/参数 + problems[] + runnable
+PUT    /api/canvas                 # 整体替换 {name,nodes,edges,params}
+GET    /api/canvas/problems        # 缺失/报错清单（每条带 fix）
+POST   /api/canvas/nodes           # 加节点 {type,...}（id 可省略）
+PATCH  /api/canvas/nodes/{id}      # 改节点字段（inputs/config 按字段合并）
+DELETE /api/canvas/nodes/{id}      # 删节点（连线自动清）
+POST   /api/canvas/edges           # 连线 {from,to}
+DELETE /api/canvas/edges?from=&to= # 删连线
+POST   /api/canvas/params          # 填模板参数 {name:value}
+POST   /api/canvas/run             # 运行当前画布（不能跑返回 problems）
+GET    /api/node-types             # 全部节点 type/preset/端口
+GET    /api/workflows/{id}/nodes   # 每节点 status/error_code/error_message/output
+```
+
+画布相对路径：`frontend-src/src/components/Canvas.vue` +
+`frontend-src/src/App.vue`（S.nodes/S.edges）。
 
 ## 1. 图形界面操控（agent-ui）
 
@@ -107,7 +131,17 @@ PUT    /api/recipes/{id}             # 全量替换 {name, recipe}
 DELETE /api/recipes/{id}             # 删除
 POST   /api/recipes/{id}/duplicate   # 复制一份
 POST   /api/workflows/import-recipe  # 单文件导入预览 {text}（≤1MB，不落盘不执行）
+POST   /api/recipes/export-zip       # 导出多选：{ids:[...]} → zip 下载
 ```
+
+导出多选（v0.23）：`POST /api/recipes/export-zip`，body
+`{"ids":["配方id",...]}`（画布「已保存配方」勾选导出走同一接口）。
+成功返回 `application/zip` 附件 `lever-workflows.zip`，包内每个配方
+一个 `<名称>.json`（重名自动加 `-2/-3` 后缀，名称中的路径非法字符
+替换为 `_`；内容为剥离密钥后的 preview，与单文件导出一致）。
+`ids` 为空 → 400 `no_selection`；所选 id 全部不存在 → 404
+`not_found`；个别 id 不存在则跳过、其余照常导出。导出的 zip 可用
+上面第 3 节的导入接口一键导回。
 
 ## 5. 工作流（workflows）
 

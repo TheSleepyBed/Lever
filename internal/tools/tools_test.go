@@ -78,15 +78,23 @@ func TestFileReadAndList(t *testing.T) {
 	}
 }
 
-func TestPathTraversalRejected(t *testing.T) {
+func TestAbsolutePathInsideWorkspaceAllowed(t *testing.T) {
 	ws, r := setupWorkspace(t)
+	env, err := r.Run(context.Background(), "file_read",
+		map[string]any{"path": filepath.Join(ws, "hello.txt")})
+	if err != nil || env.Status != "ok" {
+		t.Fatalf("absolute in-workspace read: env=%+v err=%v", env, err)
+	}
+}
+
+func TestPathTraversalRejected(t *testing.T) {
+	_, r := setupWorkspace(t)
 	ctx := context.Background()
 	attacks := []string{
 		"../outside.txt",
 		"sub/../../outside.txt",
 		"..",
 		"../",
-		filepath.Join(ws, "hello.txt"), // absolute, even inside workspace
 		"/etc/passwd",
 		`C:\Windows\win.ini`,
 		`\\server\share\file`,

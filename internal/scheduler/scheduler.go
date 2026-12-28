@@ -34,6 +34,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -75,23 +76,31 @@ type storeIface interface {
 }
 
 type nodeRT struct {
-	node          state.Node
-	status        state.NodeStatus
-	output        *state.Envelope
-	attempts      int
-	runID         string // current/last run row
-	approved      bool
+	node     state.Node
+	status   state.NodeStatus
+	output   *state.Envelope
+	attempts int
+	runID    string // current/last run row
+	approved bool
+	// approvedHash binds the approval to the exact content
+	// approved (node definition + upstream outputs at approval
+	// time). Consumed on dispatch; a mismatch re-suspends.
+	approvedHash  string
 	awaitingSince time.Time
 }
 
 type wfRT struct {
-	wf              *state.Workflow
-	nodes           map[string]*nodeRT
-	order           []string
-	status          state.WorkflowStatus
-	terminal        bool
-	runningNode     string
-	cancelNode      context.CancelFunc
+	wf          *state.Workflow
+	nodes       map[string]*nodeRT
+	order       []string
+	status      state.WorkflowStatus
+	terminal    bool
+	runningNode string
+	cancelNode  context.CancelFunc
+	// asyncCancels tracks timer/schedule nodes executing outside
+	// the serial step loop (they only wait; they must not block
+	// other workflows for up to 7 days).
+	asyncCancels    map[string]context.CancelFunc
 	cancelRequested bool
 }
 
@@ -114,6 +123,11 @@ type Scheduler struct {
 	admitLog  bool                               // admission-blocked already logged for this episode
 	gate      func() (allow bool, reason string) // resource gate; nil = always allow
 	gateLog   bool
+	// zombieDone is closed when a zombie executor goroutine
+	// (ignored cancellation past grace) finally returns. While
+	// non-nil, no new model node is dispatched anywhere: the
+	// zombie may still be calling the single local model.
+	zombieDone chan struct{}
 }
 
 // WithAdmissionGate installs a resource gate consulted before every
@@ -234,6 +248,8 @@ func (s *Scheduler) Submit(wf *state.Workflow) error {
 	case state.WorkflowStatusCompleted, state.WorkflowStatusCancelled, state.WorkflowStatusFailed:
 		return fmt.Errorf("scheduler: workflow %s is %s, cannot submit", cp.ID, cp.Status)
 	}
+	mergeBindingDeps(cp)
+	stripForgedApproval(cp)
 	if err := validateGraph(cp); err != nil {
 		return err
 	}
@@ -265,6 +281,105 @@ func (s *Scheduler) Submit(wf *state.Workflow) error {
 	s.appendEvent(cp.ID, "", "workflow_submitted", cp.Title)
 	s.signal()
 	return nil
+}
+
+// bindingRefPattern mirrors workflow.bindingPattern:
+// {{node.output|summary|artifacts|data.key}} references.
+var bindingRefPattern = regexp.MustCompile(`\{\{\s*([A-Za-z][A-Za-z0-9_-]*)\.(output|summary|artifacts|data(?:\.[A-Za-z][A-Za-z0-9_]*)?)\s*\}\}`)
+
+// mergeBindingDeps folds {{node.output}}-style binding references
+// from inputs/config into DependsOn, so a node that only binds
+// (no edge, no depends_on — the shape the agent API teaches) is
+// still scheduled after its producer and skipped if it fails.
+// The config.subgraph subtree is excluded: inner bindings there
+// reference inner nodes, not top-level ones. Unknown references
+// become unknown dependencies and validateGraph rejects them at
+// Submit instead of the literal placeholder leaking downstream.
+func mergeBindingDeps(wf *state.Workflow) {
+	for i := range wf.Nodes {
+		seen := map[string]bool{}
+		for _, d := range wf.Nodes[i].DependsOn {
+			seen[d] = true
+		}
+		var walk func(v any)
+		walk = func(v any) {
+			switch t := v.(type) {
+			case string:
+				for _, m := range bindingRefPattern.FindAllStringSubmatch(t, -1) {
+					if !seen[m[1]] {
+						seen[m[1]] = true
+						wf.Nodes[i].DependsOn = append(wf.Nodes[i].DependsOn, m[1])
+					}
+				}
+			case map[string]any:
+				for k, vv := range t {
+					if k == "subgraph" {
+						continue
+					}
+					walk(vv)
+				}
+			case []any:
+				for _, vv := range t {
+					walk(vv)
+				}
+			}
+		}
+		walk(wf.Nodes[i].Inputs)
+		walk(wf.Nodes[i].Config)
+	}
+}
+
+// stripForgedApproval removes approval markers from submitted
+// node definitions: approval is scheduler state granted by a
+// human via Approve, never a config/input field the submitter
+// (model/agent/API) can set on itself.
+func stripForgedApproval(wf *state.Workflow) {
+	for i := range wf.Nodes {
+		delete(wf.Nodes[i].Config, "approved")
+		delete(wf.Nodes[i].Inputs, "_approved")
+		delete(wf.Nodes[i].Inputs, "_outside_approved")
+	}
+}
+
+// nodeContentHash hashes everything an approval is approving:
+// the node definition plus the current upstream outputs it will
+// consume. Computed identically at Approve and at dispatch.
+func (s *Scheduler) nodeContentHashLocked(rt *wfRT, nrt *nodeRT) string {
+	upstream := map[string]*state.Envelope{}
+	for _, dep := range nrt.node.DependsOn {
+		if d := rt.nodes[dep]; d != nil && d.output != nil {
+			upstream[dep] = d.output
+		}
+	}
+	raw, err := json.Marshal(struct {
+		Node     state.Node                 `json:"node"`
+		Upstream map[string]*state.Envelope `json:"upstream"`
+	}{nrt.node, upstream})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// isModelNodeType reports whether dispatching this node consumes
+// the single model (resource gate + zombie gate apply). Loop
+// containers count: their inner model nodes run inside them.
+// Custom nodes count only for prompt-kind snapshots.
+func isModelNodeType(n state.Node) bool {
+	switch n.Type {
+	case state.NodeLLM, state.NodeDispatch, state.NodeClassifier,
+		state.NodeExtractor, state.NodeLoop, state.NodeCondLoop:
+		return true
+	case state.NodeCustom:
+		if def, ok := n.Config["custom_definition"].(map[string]any); ok {
+			if ex, ok := def["execution"].(map[string]any); ok {
+				kind, _ := ex["kind"].(string)
+				return strings.EqualFold(strings.TrimSpace(kind), "prompt")
+			}
+		}
+	}
+	return false
 }
 
 func validateGraph(wf *state.Workflow) error {
@@ -331,6 +446,8 @@ func validateGraph(wf *state.Workflow) error {
 }
 
 func (s *Scheduler) registerLocked(wf *state.Workflow) *wfRT {
+	mergeBindingDeps(wf)
+	stripForgedApproval(wf)
 	rt := &wfRT{
 		wf:     wf,
 		nodes:  make(map[string]*nodeRT, len(wf.Nodes)),
@@ -501,7 +618,19 @@ func (s *Scheduler) restoreRuns(rt *wfRT) {
 			nrt.status = state.NodeStatusAwaitingApproval
 			nrt.output = r.Output
 			nrt.awaitingSince = time.Now()
-		case state.NodeStatusRunning, state.NodeStatusUnknown:
+		case state.NodeStatusRunning:
+			if nrt.node.Type == state.NodeTimer || nrt.node.Type == state.NodeSchedule {
+				// Waiting nodes have no side effect to be
+				// uncertain about: after a restart they simply
+				// wait again (cron recomputes its next fire;
+				// an at_time already past fires immediately).
+				// Marking them unknown would pause the workflow
+				// for a human over a pure wait.
+				nrt.status = state.NodeStatusPending
+				continue
+			}
+			fallthrough
+		case state.NodeStatusUnknown:
 			if prior, ok := priorSucceeded[nodeID]; ok &&
 				explicitReadOnly[nodeID] && downstreamConsumed(nodeID) {
 				// Reconcile to the succeeded attempt (see
@@ -553,6 +682,7 @@ type dispatchPlan struct {
 	upstream map[string]*state.Envelope
 	nodeCtx  context.Context
 	cancel   context.CancelFunc
+	async    bool // timer/schedule: execute outside the serial loop
 }
 
 func (s *Scheduler) step(ctx context.Context) bool {
@@ -587,12 +717,48 @@ func (s *Scheduler) step(ctx context.Context) bool {
 	if d == nil {
 		return false
 	}
-	env, err, outcome := s.executeNode(ctx, d.nodeCtx, d.wfCopy, d.node, d.upstream)
+	if d.async {
+		// Timer/schedule nodes only wait. Running them in the
+		// serial step would freeze every other workflow for the
+		// whole wait (schedule: up to 7 days). They execute in
+		// their own goroutine; downstream still waits on the
+		// dependency, and CancelWorkflow cancels via asyncCancels.
+		go func(d *dispatchPlan) {
+			env, err, outcome, zombieDone := s.executeNode(ctx, d.nodeCtx, d.wfCopy, d.node, d.upstream)
+			d.cancel()
+			s.mu.Lock()
+			s.noteZombieLocked(zombieDone)
+			s.applyResultLocked(d.rt, d.nrt, env, err, outcome)
+			s.mu.Unlock()
+			s.signal()
+		}(d)
+		return true
+	}
+	env, err, outcome, zombieDone := s.executeNode(ctx, d.nodeCtx, d.wfCopy, d.node, d.upstream)
 	d.cancel()
 	s.mu.Lock()
+	s.noteZombieLocked(zombieDone)
 	s.applyResultLocked(d.rt, d.nrt, env, err, outcome)
 	s.mu.Unlock()
 	return true
+}
+
+// noteZombieLocked records a zombie executor's return channel and
+// clears the global model gate when it finally returns.
+func (s *Scheduler) noteZombieLocked(done chan struct{}) {
+	if done == nil {
+		return
+	}
+	s.zombieDone = done
+	go func() {
+		<-done
+		s.mu.Lock()
+		if s.zombieDone == done {
+			s.zombieDone = nil
+		}
+		s.mu.Unlock()
+		s.signal()
+	}()
 }
 
 func (s *Scheduler) rotateLocked(id string) {
@@ -647,8 +813,18 @@ func (s *Scheduler) scanWorkflowLocked(ctx context.Context, rt *wfRT) (bool, *di
 		return true, nil
 	}
 
-	// Resource gate (P5-07): danger tier pauses dispatch.
-	if s.gate != nil {
+	// Resource gate: only model-consuming nodes pause. File/tool/
+	// control nodes must keep flowing even when the local model
+	// occupies ~30/31.8GB (v0.23 queue-stall bug: lease idle but
+	// workflow queued forever).
+	modelNode := isModelNodeType(next.node)
+	if modelNode && s.zombieDone != nil {
+		// A zombie executor may still be calling the single
+		// model; dispatching another model node would break
+		// seriality. Non-model nodes in other workflows proceed.
+		return false, nil
+	}
+	if modelNode && s.gate != nil {
 		if allow, reason := s.gate(); !allow {
 			if !s.gateLog {
 				s.gateLog = true
@@ -665,7 +841,7 @@ func (s *Scheduler) scanWorkflowLocked(ctx context.Context, rt *wfRT) (bool, *di
 
 	// Admission control (scheme 16.2): pause dispatch, never fail the
 	// workflow, while process memory is over the hard limit.
-	if blocked, rss := s.admissionBlocked(); blocked {
+	if blocked, rss := s.admissionBlocked(); modelNode && blocked {
 		if !s.admitLog {
 			s.admitLog = true
 			if s.log != nil {
@@ -680,6 +856,27 @@ func (s *Scheduler) scanWorkflowLocked(ctx context.Context, rt *wfRT) (bool, *di
 		return false, nil
 	}
 	s.admitLog = false
+
+	// Approval binding: an approved node whose content (definition
+	// or upstream outputs) changed since approval is re-suspended
+	// for a fresh card instead of executing unapproved content.
+	// The approval is consumed by this dispatch either way —
+	// failure/retry needs a new approval.
+	wasApproved := next.approved
+	if wasApproved {
+		if next.approvedHash == "" ||
+			next.approvedHash != s.nodeContentHashLocked(rt, next) {
+			next.approved = false
+			next.approvedHash = ""
+			s.suspendForApprovalLocked(rt, next, &state.Envelope{
+				Status:  "needs_approval",
+				Summary: "批准后内容已变化，需重新审批（节点 " + next.node.ID + "）",
+			}, true)
+			return true, nil
+		}
+		next.approved = false
+		next.approvedHash = ""
+	}
 
 	// Persist the run row before any side effect (scheme 3.2).
 	next.attempts++
@@ -732,7 +929,7 @@ func (s *Scheduler) scanWorkflowLocked(ctx context.Context, rt *wfRT) (bool, *di
 		}
 	}
 	nodeCopy := next.node
-	if next.approved {
+	if wasApproved {
 		if nodeCopy.Config == nil {
 			nodeCopy.Config = map[string]any{}
 		} else {
@@ -746,8 +943,17 @@ func (s *Scheduler) scanWorkflowLocked(ctx context.Context, rt *wfRT) (bool, *di
 	}
 	s.publish("node_started", rt.wf.ID, next.node.ID, map[string]any{"attempt": next.attempts, "type": string(next.node.Type), "preset": next.node.Preset})
 	s.appendEvent(rt.wf.ID, next.node.ID, "node_started", fmt.Sprintf("attempt %d", next.attempts))
+	async := next.node.Type == state.NodeTimer || next.node.Type == state.NodeSchedule
+	if async {
+		if rt.asyncCancels == nil {
+			rt.asyncCancels = map[string]context.CancelFunc{}
+		}
+		rt.asyncCancels[next.node.ID] = cancel
+		rt.runningNode = "" // not the serial slot
+		rt.cancelNode = nil
+	}
 	return false, &dispatchPlan{rt: rt, nrt: next, wfCopy: copyWorkflow(rt.wf),
-		node: nodeCopy, upstream: upstream, nodeCtx: nodeCtx, cancel: cancel}
+		node: nodeCopy, upstream: upstream, nodeCtx: nodeCtx, cancel: cancel, async: async}
 }
 
 type execOutcome int
@@ -761,7 +967,9 @@ const (
 
 // executeNode runs the Executor with heartbeat publication and the
 // cancel-confirmation discipline. s.mu is not held.
-func (s *Scheduler) executeNode(parent, nodeCtx context.Context, wf *state.Workflow, node state.Node, upstream map[string]*state.Envelope) (*state.Envelope, error, execOutcome) {
+// executeNode returns a non-nil zombieDone channel (closed when
+// the executor goroutine finally returns) only on outcomeZombie.
+func (s *Scheduler) executeNode(parent, nodeCtx context.Context, wf *state.Workflow, node state.Node, upstream map[string]*state.Envelope) (*state.Envelope, error, execOutcome, chan struct{}) {
 	type result struct {
 		env *state.Envelope
 		err error
@@ -786,9 +994,9 @@ func (s *Scheduler) executeNode(parent, nodeCtx context.Context, wf *state.Workf
 			s.observeNodeDuration(node, time.Since(start))
 			if nodeCtx.Err() != nil && r.err != nil && parent.Err() == nil &&
 				errors.Is(nodeCtx.Err(), context.DeadlineExceeded) {
-				return r.env, r.err, outcomeTimeout
+				return r.env, r.err, outcomeTimeout, nil
 			}
-			return r.env, r.err, outcomeReturned
+			return r.env, r.err, outcomeReturned, nil
 		case <-ticker.C:
 			if s.m != nil {
 				s.m.Inc("scheduler_node_heartbeats_total", map[string]string{"node_type": string(node.Type)})
@@ -808,7 +1016,7 @@ func (s *Scheduler) executeNode(parent, nodeCtx context.Context, wf *state.Workf
 			case r := <-ch:
 				grace.Stop()
 				s.observeNodeDuration(node, time.Since(start))
-				return r.env, r.err, outcome
+				return r.env, r.err, outcome, nil
 			case <-grace.C:
 				s.observeNodeDuration(node, time.Since(start))
 				if s.log != nil {
@@ -818,7 +1026,12 @@ func (s *Scheduler) executeNode(parent, nodeCtx context.Context, wf *state.Workf
 				if s.m != nil {
 					s.m.Inc("scheduler_executor_zombie_total", map[string]string{"node_type": string(node.Type)})
 				}
-				return nil, nodeCtx.Err(), outcomeZombie
+				done := make(chan struct{})
+				go func() {
+					<-ch // executor finally returned
+					close(done)
+				}()
+				return nil, nodeCtx.Err(), outcomeZombie, done
 			}
 		}
 	}
@@ -834,8 +1047,15 @@ func (s *Scheduler) observeNodeDuration(node state.Node, d time.Duration) {
 // applyResultLocked folds an executor outcome into node/workflow state
 // and persists it. Caller holds s.mu.
 func (s *Scheduler) applyResultLocked(rt *wfRT, nrt *nodeRT, env *state.Envelope, err error, outcome execOutcome) {
-	rt.runningNode = ""
-	rt.cancelNode = nil
+	if rt.runningNode == nrt.node.ID {
+		rt.runningNode = ""
+		rt.cancelNode = nil
+	}
+	delete(rt.asyncCancels, nrt.node.ID)
+	// Approval was consumed at dispatch; never carry it past an
+	// outcome (failure, suspension, success alike).
+	nrt.approved = false
+	nrt.approvedHash = ""
 	node := nrt.node
 
 	fail := func(status state.NodeStatus, code, msg string) {
@@ -855,15 +1075,17 @@ func (s *Scheduler) applyResultLocked(rt *wfRT, nrt *nodeRT, env *state.Envelope
 	}
 
 	switch {
-	case outcome == outcomeZombie && node.SideEffect != state.SideEffectReadOnly:
-		// Side effect may or may not have happened: human review.
+	case outcome == outcomeZombie:
+		// Executor unconfirmed-stopped: it may still act (model
+		// call, writes). Unknown + paused for human review
+		// regardless of declared side effect — a read_only label
+		// is a declaration, not proof — and the global model
+		// gate (zombieDone) holds until it truly returns.
 		fail(state.NodeStatusUnknown, "unknown_outcome",
-			"executor ignored cancellation; side effect outcome unknown, human review required")
+			"executor ignored cancellation; outcome unknown, human review required")
 		s.setWFStatusLocked(rt, state.WorkflowStatusPaused)
 		s.publish("workflow_paused_unknown", rt.wf.ID, node.ID, nil)
 		return
-	case outcome == outcomeZombie:
-		fail(state.NodeStatusFailed, "timeout", "executor ignored cancellation past grace period")
 	case outcome == outcomeTimeout:
 		fail(state.NodeStatusFailed, "timeout", fmt.Sprintf("node exceeded timeout_ms=%d; abort confirmed", node.TimeoutMs))
 	case outcome == outcomeCancelled || rt.cancelRequested || errors.Is(err, context.Canceled):
@@ -979,6 +1201,7 @@ func (s *Scheduler) Approve(workflowID, nodeID string, ok bool) error {
 	case state.NodeStatusAwaitingApproval:
 		if ok {
 			nrt.approved = true
+			nrt.approvedHash = s.nodeContentHashLocked(rt, nrt)
 			if nrt.node.Type == state.NodeApproval {
 				env := &state.Envelope{Status: "ok", Summary: "approved by user",
 					Data: map[string]any{"approved": true, "node_id": nodeID}}
@@ -999,6 +1222,8 @@ func (s *Scheduler) Approve(workflowID, nodeID string, ok bool) error {
 			s.publish("approval_granted", workflowID, nodeID, nil)
 			s.appendEvent(workflowID, nodeID, "approval_granted", "")
 		} else {
+			nrt.approved = false
+			nrt.approvedHash = ""
 			env := &state.Envelope{Status: "failed", Summary: "rejected by user",
 				Error: &state.ErrInfo{Code: "approval_rejected", Message: "rejected by user"}}
 			nrt.status = state.NodeStatusCancelled
@@ -1018,6 +1243,7 @@ func (s *Scheduler) Approve(workflowID, nodeID string, ok bool) error {
 	case state.NodeStatusUnknown:
 		if ok {
 			nrt.approved = true
+			nrt.approvedHash = s.nodeContentHashLocked(rt, nrt)
 			nrt.status = state.NodeStatusPending
 			nrt.output = nil
 			if rt.status == state.WorkflowStatusPaused {
@@ -1072,7 +1298,31 @@ func (s *Scheduler) PendingApprovals() []map[string]any {
 			if nrt.output != nil {
 				summary = nrt.output.Summary
 			}
+			// Approval card must not be a blind yes: list the
+			// concrete upstream move plan when there is one.
+			var files []string
+			for _, depID := range rt.order {
+				dep := rt.nodes[depID]
+				if dep == nil || dep.output == nil || dep.output.Data == nil {
+					continue
+				}
+				if moves, ok := dep.output.Data["moves"].([]any); ok {
+					for _, item := range moves {
+						if m, ok := item.(map[string]any); ok {
+							from, _ := m["from"].(string)
+							to, _ := m["to"].(string)
+							if from != "" && to != "" {
+								files = append(files, from+" → "+to)
+							}
+						}
+					}
+					if len(files) > 0 && dep.output.Summary != "" {
+						summary = dep.output.Summary
+					}
+				}
+			}
 			out = append(out, map[string]any{
+				"files":          files,
 				"workflow_id":    id,
 				"workflow_title": rt.wf.Title,
 				"node_id":        nodeID,
@@ -1102,11 +1352,14 @@ func (s *Scheduler) CancelWorkflow(workflowID string) error {
 		return fmt.Errorf("scheduler: workflow %q already %s", workflowID, rt.status)
 	}
 	rt.cancelRequested = true
-	if rt.runningNode != "" {
-		if rt.cancelNode != nil {
-			rt.cancelNode()
-		}
-	} else {
+	running := rt.runningNode != "" || len(rt.asyncCancels) > 0
+	if rt.cancelNode != nil {
+		rt.cancelNode()
+	}
+	for _, cancel := range rt.asyncCancels {
+		cancel()
+	}
+	if !running {
 		s.finaliseCancelLocked(rt)
 	}
 	s.signal()
@@ -1116,6 +1369,8 @@ func (s *Scheduler) CancelWorkflow(workflowID string) error {
 func (s *Scheduler) finaliseCancelLocked(rt *wfRT) {
 	for _, id := range rt.order {
 		nrt := rt.nodes[id]
+		nrt.approved = false
+		nrt.approvedHash = ""
 		if nrt.status == state.NodeStatusPending || nrt.status == state.NodeStatusAwaitingApproval {
 			nrt.status = state.NodeStatusCancelled
 			if nrt.runID != "" {
@@ -1127,6 +1382,30 @@ func (s *Scheduler) finaliseCancelLocked(rt *wfRT) {
 		// ready/awaiting -> cancelled is legal directly; keep as is.
 	}
 	s.finishWorkflowLocked(rt, state.WorkflowStatusCancelled, "workflow_cancelled")
+}
+
+// ForgetWorkflow drops a terminal workflow from the in-memory
+// runtime (task-centre delete). Returns false when the workflow
+// is known and not terminal yet; unknown ids return true (the
+// persisted row may still exist and be deletable).
+func (s *Scheduler) ForgetWorkflow(workflowID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rt, exists := s.wfs[workflowID]
+	if !exists {
+		return true
+	}
+	if !rt.terminal {
+		return false
+	}
+	delete(s.wfs, workflowID)
+	for i, id := range s.queue {
+		if id == workflowID {
+			s.queue = append(s.queue[:i], s.queue[i+1:]...)
+			break
+		}
+	}
+	return true
 }
 
 // QueueDepth is the number of non-terminal workflows known to the
@@ -1514,7 +1793,7 @@ func inputHash(n state.Node) string {
 		return ""
 	}
 	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:8])
+	return hex.EncodeToString(sum[:])
 }
 
 func copyWorkflow(wf *state.Workflow) *state.Workflow {

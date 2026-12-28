@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -130,12 +131,22 @@ func TestMCPCrashRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := t.TempDir() + "/crashed.marker"
+	// R04-04: the call was sent and the server crashed without
+	// answering — the tool may have executed, so it must NOT be
+	// auto-resent; outcome_unknown is returned instead.
+	_, err := m.CallTool(context.Background(), "crasher", "echo",
+		map[string]any{"text": "after-crash", "crash_marker": marker})
+	if !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("crash during tools/call: err=%v, want outcome_unknown (no auto-resend)", err)
+	}
+	// A human/upstream decision to call again works on the
+	// restarted process.
 	res, err := m.CallTool(context.Background(), "crasher", "echo",
 		map[string]any{"text": "after-crash", "crash_marker": marker})
 	if err != nil {
-		t.Fatalf("crash restart failed: %v", err)
+		t.Fatalf("manual retry after crash failed: %v", err)
 	}
-	if !res.Restarted || !strings.Contains(string(res.Content), "after-crash") {
+	if !strings.Contains(string(res.Content), "after-crash") {
 		t.Fatalf("res=%+v content=%s", res, res.Content)
 	}
 	srv, _, _ := m.store.Get("crasher")

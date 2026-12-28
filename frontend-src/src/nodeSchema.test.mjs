@@ -54,7 +54,8 @@ test('multi-branch ports: condition true/false, classifier per category',()=>{
  assert.deepEqual(portsFor(cls).outputs.map(p=>p.id),['咨询','投诉','其他'])
  assert.deepEqual(portsFor(defaultNode('start')).inputs,[])
  assert.deepEqual(portsFor(defaultNode('end')).outputs,[])
- assert.equal(portsFor(defaultNode('aggregator')).inputs[0].label,'多入')})
+ assert.equal(portsFor(defaultNode('aggregator')).inputs[0].label,'文本')
+ assert.equal(portsFor(defaultNode('aggregator')).inputs[0].kind,'text')})
 
 test('branch edges sync downstream gate and clear when removed',()=>{
  const nodes=[{id:'a',type:'condition',config:{}},

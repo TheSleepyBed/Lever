@@ -106,6 +106,9 @@ func (m *Manager) Source(ctx context.Context, selector, text string, limit int) 
 	if err := m.ensureStartedLocked(ctx); err != nil {
 		return nil, err
 	}
+	if err := m.enforceCurrentURLLocked(ctx, "source"); err != nil {
+		return nil, err
+	}
 	vp, err := m.viewportLocked(ctx)
 	if err != nil {
 		return nil, err
@@ -155,6 +158,11 @@ func (m *Manager) Source(ctx context.Context, selector, text string, limit int) 
 	}
 	if err := m.cdp.evaluate(ctx, m.sessionID, js, &payload); err != nil {
 		m.appendLogLocked(ActionLogEntry{Action: "source", OK: false, Code: errCode(err)})
+		return nil, err
+	}
+	// The page may have redirected while we read it; re-check
+	// before any of its content leaves (R04-02).
+	if err := m.enforceCurrentURLLocked(ctx, "source"); err != nil {
 		return nil, err
 	}
 	if payload.Error != "" {
@@ -230,6 +238,9 @@ func (m *Manager) Mouse(ctx context.Context, action string, x, y, toX, toY float
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureStartedLocked(ctx); err != nil {
+		return nil, err
+	}
+	if err := m.enforceCurrentURLLocked(ctx, "mouse"); err != nil {
 		return nil, err
 	}
 	vp, err := m.viewportLocked(ctx)

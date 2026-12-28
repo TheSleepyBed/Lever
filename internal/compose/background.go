@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -29,21 +30,58 @@ import (
 
 // Run starts scheduler, task dispatch, and background loops; blocks
 // until ctx ends. HTTP serving is cmd/agent's job.
+// safeGo runs a background loop with panic recovery + restart:
+// one loop panicking must never take the HTTP daemon down with it
+// (a dead daemon is what the browser reports as Failed to fetch
+// on every action). Restarts are bounded by ctx and a 2s pause.
+func (a *App) safeGo(ctx context.Context, name string, fn func(context.Context)) {
+	go func() {
+		for {
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						a.log.Error("background_loop_panic", "loop", name,
+							"panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
+						if a.bus != nil {
+							a.bus.Publish(obs.Event{Type: "background_loop_panic",
+								Level: "error", Code: "background_loop_panic",
+								Source: "system",
+								Data:   map[string]any{"loop": name, "detail": fmt.Sprint(rec)}})
+						}
+					}
+				}()
+				fn(ctx)
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			// Loop returned (or panicked) while daemon lives: restart.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+}
+
 func (a *App) Run(ctx context.Context) {
-	go a.sched.Run(ctx)
+	a.safeGo(ctx, "scheduler", a.sched.Run)
 	if a.core != nil {
-		go a.core.Run(ctx)
+		a.safeGo(ctx, "core", a.core.Run)
 	}
-	go a.notifyBridge(ctx)
-	go a.resourceLoop(ctx)
+	a.safeGo(ctx, "notify", a.notifyBridge)
+	a.safeGo(ctx, "resource", a.resourceLoop)
 	if a.cfg.Watchdog.Enabled && a.watchdog != nil {
-		go a.watchdog.Run(ctx, time.Duration(a.cfg.Watchdog.IntervalMs)*time.Millisecond,
-			a.onWatchdogReport)
+		a.safeGo(ctx, "watchdog", func(c context.Context) {
+			a.watchdog.Run(c, time.Duration(a.cfg.Watchdog.IntervalMs)*time.Millisecond,
+				a.onWatchdogReport)
+		})
 	}
 	if a.backup != nil {
-		go a.backupLoop(ctx)
+		a.safeGo(ctx, "backup", a.backupLoop)
 	}
-	go a.cronLoop(ctx)
+	a.safeGo(ctx, "cron", a.cronLoop)
 	<-ctx.Done()
 }
 
@@ -178,23 +216,75 @@ func (a *App) heal(ctx context.Context, component string, action watchdog.Action
 }
 
 func (a *App) onWatchdogReport(rep watchdog.Report) {
+	// Signature over overall + every non-OK component: an
+	// unchanged patrol must not re-log, re-notify or re-publish
+	// every interval (diagnostics flooding). Changes publish
+	// immediately; unchanged reports publish at most every 5m
+	// with suppressed_count. Healing still runs every patrol.
+	var sig strings.Builder
+	sig.WriteString(string(rep.Overall))
+	components := make([]map[string]any, 0, len(rep.Results))
+	for _, r := range rep.Results {
+		components = append(components, map[string]any{
+			"component": r.Component, "status": string(r.Status), "detail": r.Detail})
+		if r.Status != watchdog.OK {
+			sig.WriteString("|" + r.Component + "=" + string(r.Status) + ":" + r.Detail)
+		}
+	}
+	now := rep.At
+	if now.IsZero() {
+		now = time.Now()
+	}
 	a.mu.Lock()
 	a.lastWatchdog = rep
+	changed := sig.String() != a.wdSig
+	due := now.Sub(a.wdPublishedAt) >= 5*time.Minute
+	suppressed := a.wdSuppressed
+	if changed || due {
+		a.wdSig = sig.String()
+		a.wdPublishedAt = now
+		a.wdSuppressed = 0
+	} else {
+		a.wdSuppressed++
+	}
 	a.mu.Unlock()
+	if a.healer != nil {
+		a.healer.Heal(context.Background(), rep)
+	}
+	if !changed && !due {
+		return
+	}
 	for _, r := range rep.Results {
 		if r.Status == watchdog.Down {
 			a.log.Warn("watchdog_down", "component", r.Component, "detail", r.Detail)
-			a.publishNotify(notify.CriticalFault, "组件故障："+r.Component, r.Detail, "")
+			if changed {
+				a.publishNotify(notify.CriticalFault, "组件故障："+r.Component, r.Detail, "")
+			}
 		} else if r.Status == watchdog.Degraded {
 			a.log.Info("watchdog_degraded", "component", r.Component, "detail", r.Detail)
 		}
 	}
-	if a.healer != nil {
-		a.healer.Heal(context.Background(), rep)
-	}
 	if a.bus != nil {
+		level := "info"
+		switch rep.Overall {
+		case watchdog.Down:
+			level = "error"
+		case watchdog.Degraded, watchdog.Unknown:
+			level = "warn"
+		}
+		data := map[string]any{
+			"overall": string(rep.Overall), "signature": sig.String(),
+			"components": components,
+		}
+		if suppressed > 0 {
+			data["suppressed_count"] = suppressed
+		}
+		if level == "error" {
+			data["error_code"] = "watchdog_down"
+		}
 		a.bus.Publish(obs.Event{Type: "watchdog_report", At: rep.At,
-			Data: map[string]any{"overall": string(rep.Overall)}})
+			Level: level, Code: "watchdog_" + string(rep.Overall), Source: "watchdog",
+			Data: data})
 	}
 }
 
@@ -285,6 +375,7 @@ func (a *App) resourceLoop(ctx context.Context) {
 					strings.Join(dec.Reasons, "; "), "")
 				if a.bus != nil {
 					a.bus.Publish(obs.Event{Type: "resource_gate_paused", At: time.Now(),
+						Level: "warn", Code: "resource_gate_paused", Source: "resource",
 						Data: map[string]any{"reason": strings.Join(dec.Reasons, "; ")}})
 				}
 			}

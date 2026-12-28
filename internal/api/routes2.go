@@ -474,10 +474,6 @@ func (s *Server) handleBrowserScreenshot(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleBrowserAction(w http.ResponseWriter, r *http.Request) {
 	d := s.dep()
-	if d.Browser == nil {
-		unavailable(w, "浏览器")
-		return
-	}
 	var body struct {
 		Tool     string         `json:"tool"`
 		Action   string         `json:"action"`
@@ -485,6 +481,15 @@ func (s *Server) handleBrowserAction(w http.ResponseWriter, r *http.Request) {
 		Approved bool           `json:"approved"`
 	}
 	if !decodeBody(w, r, &body) {
+		return
+	}
+	if body.Approved && s.isAgentRequest(r) {
+		writeErr(w, http.StatusForbidden, "agent_token_scope",
+			"agent token 不能自带 approved 执行浏览器动作，批准只能由主人会话给出")
+		return
+	}
+	if d.Browser == nil {
+		unavailable(w, "浏览器")
 		return
 	}
 	toolName := body.Tool
@@ -730,7 +735,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	if d.Tasks != nil {
 		snap := d.Tasks.Lease()
 		lease = snap
-		if snap.Holder != "" {
+		if snap.Held && snap.Holder != "" {
 			leaseStr = snap.Holder
 		}
 	}
@@ -795,7 +800,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	ch := s.bus.Subscribe()
 	defer s.bus.Unsubscribe(ch)
-	fmt.Fprintf(w, "data: %s\n\n", `{"type":"connected"}`)
+	fmt.Fprintf(w, "data: %s\n\n", `{"type":"connected","level":"info","code":"connected","source":"system","data":{"level":"info","code":"connected","source":"system"}}`)
 	flusher.Flush()
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
@@ -810,8 +815,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			// Publish already normalized a private copy; never mutate ev.Data here.
 			raw, _ := json.Marshal(map[string]any{
-				"type": ev.Type, "workflow_id": ev.WorkflowID, "node_id": ev.NodeID,
+				"type": ev.Type, "kind": ev.Type,
+				"workflow_id": ev.WorkflowID, "node_id": ev.NodeID,
+				"level": ev.Level, "code": ev.Code, "source": ev.Source,
 				"at": ev.At.Format(time.RFC3339), "data": ev.Data,
 			})
 			fmt.Fprintf(w, "data: %s\n\n", raw)

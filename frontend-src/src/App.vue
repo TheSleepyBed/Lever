@@ -1,12 +1,13 @@
 <!-- Lever app shell: left navigation rail, page switching, status bar
      (model lease / queue / approvals), theme and language. -->
 <script setup>
-import {ref,reactive,computed,onMounted} from 'vue'
+import {ref,reactive,computed,onMounted,onUnmounted,watch,nextTick} from 'vue'
 import Canvas from './components/Canvas.vue'
 import Chat from './components/Chat.vue'
-import {api,asList,DEMO,TASK_ST,templateToCanvas} from './lib.js'
-import {validateNodeParams} from './nodeSchema.js'
+import {api,asList,DEMO,TASK_ST,templateToCanvas,previewToCanvas,NODE_TYPES,PORT_LABEL} from './lib.js'
+import {validateNodeParams,portsFor,edgeBranch} from './nodeSchema.js'
 import {lang,setLang,t} from './i18n.js'
+import {renderMd} from './markdown.js'
 const params=new URLSearchParams(location.search)
 const theme=ref(params.get('theme')||localStorage.getItem('pa-theme')||
  (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))
@@ -34,16 +35,16 @@ const S=reactive({demo:false,view:params.get('view')||'canvas',authed:false,setu
  missing:structuredClone(DEMO.missing),models:structuredClone(DEMO.models),
  tasks:structuredClone(DEMO.tasks),approvals:structuredClone(DEMO.approvals),
  memory:structuredClone(DEMO.memory),skills:structuredClone(DEMO.skills),
- settings:structuredClone(DEMO.settings),metrics:structuredClone(DEMO.metrics),
- system:structuredClone(DEMO.system),logs:[...DEMO.logs],selected:'n4',
+ settings:structuredClone(DEMO.settings),permissions:{mode:'approval',whitelist:[]},metrics:structuredClone(DEMO.metrics),
+ system:structuredClone(DEMO.system),logs:DEMO.logs.map(x=>normalizeLog(x)),selected:'n4',
  browserEls:structuredClone(DEMO.browserEls),browserLog:['打开文档页（演示）','快照完成：8 个可交互元素已编号'],
  browserUrl:'',browserErr:'',browserStatus:null,
  browserSettings:{allow_private_hosts_text:'',allow_fake_ip:true,profile_dir:''},
  backups:structuredClone(DEMO.backups||[]),lastBackup:structuredClone((DEMO.backups||[])[0]||null),candidates:[],cron:structuredClone(DEMO.cron||[]),templates:[],workflows:[],twofa:null,
- approvalHistory:structuredClone(DEMO.approvalHistory||[]),dshSync:null,
+ approvalHistory:structuredClone(DEMO.approvalHistory||[]),dshSync:null,canvasProblems:[],
  kbDocs:structuredClone(DEMO.knowledge.docs),kbWiki:structuredClone(DEMO.knowledge.wiki),
  kbCandidates:structuredClone(DEMO.knowledge.candidates),env:structuredClone(DEMO.env||null),dsh:structuredClone(DEMO.dsh||null),envBusy:false,dshPathInput:'',
- workflowName:DEMO.workflowName})
+ workflowName:DEMO.workflowName,workflowParams:[],subgraphStack:[]})
 /* Capability panel pops out on demand (recipes-style), closed by default;
    ?side=open deep-links it. Available on every page, not just canvas. */
 const sidePanelOpen=ref(params.get('side')==='open')
@@ -54,10 +55,117 @@ function setSidePanelOpen(v){sidePanelOpen.value=v}
 const toastMsg=ref('');let toastT
 function toast(m){toastMsg.value=m;clearTimeout(toastT);toastT=setTimeout(()=>toastMsg.value='',3400)}
 const modal=ref(null)
-const lease=computed(()=>S.system.lease||S.tasks.find(t=>t.status==='running')?.id||'空闲')
-const queueN=computed(()=>S.tasks.filter(t=>['queued','planning','waiting_approval'].includes(t.status)).length)
+/* Backend health: any network-level fetch failure (daemon died /
+   restarting) flips the banner on; /healthz is probed every 3s and
+   the UI reloads live state by itself once the daemon is back, so
+   the user never sits on a dead page guessing. */
+const backendDown=ref(false);let healthTimer=null
+async function probeHealth(){
+ try{const r=await fetch('/healthz',{cache:'no-store'})
+  if(r.ok){if(backendDown.value){backendDown.value=false
+    toast('后端已恢复连接');if(S.authed&&!S.demo)loadLive();else if(!S.demo)checkMe()}
+   clearInterval(healthTimer);healthTimer=null;return}}catch(e){}
+ if(!healthTimer)healthTimer=setInterval(probeHealth,3000)}
+addEventListener('lever:backend-down',()=>{if(S.demo)return
+ if(!backendDown.value)backendDown.value=true;probeHealth()})
+addEventListener('lever:backend-up',()=>{if(backendDown.value)probeHealth()})
+/* Independent health watch: status polling pauses on hidden tabs,
+   so probe /healthz directly — a dead daemon must surface within
+   seconds, and recovery must clear the banner by itself. */
+setInterval(async()=>{if(S.demo||!S.authed)return
+ try{const r=await fetch('/healthz',{cache:'no-store'})
+  if(r.ok){if(backendDown.value){backendDown.value=false
+   toast('后端已恢复连接');loadLive()}}
+  else backendDown.value=true}
+ catch(e){backendDown.value=true}},5000)
+/* 租约一致性：lease_detail.holder 为权威字段，空 holder 即空闲，
+   立即清掉旧的等待/占用提示，不被陈旧 lease 字符串或旧任务状态拖住。 */
+const lease=computed(()=>{
+ const holder=S.system.lease_detail?.holder
+ if(holder!==undefined)return holder||'空闲'
+ if(S.system.lease&&S.system.lease!=='空闲')return S.system.lease
+ return S.tasks.find(t=>t.status==='running')?.id||'空闲'})
+const queueN=computed(()=>S.tasks.filter(t=>
+ ['queued','planning','waiting_approval'].includes(t.status)).length)
 const dshAutoStartOn=computed(()=>S.dsh?.auto_start!==false)
-const curNode=computed(()=>S.tasks.find(t=>t.status==='running')?.title||'无')
+const curNode=computed(()=>S.tasks.find(t=>t.status==='running')?.title||
+ S.workflows.flatMap(w=>w.nodes||[]).find(n=>n.status==='running')?.name||'无')
+/* ---- 诊断日志结构化：level/code/source 分类，watchdog/心跳折叠 ----
+   事件形状兼容：{type,workflow_id,node_id,at,data:{level,code,source,
+   error_code,message,...}}，顶层 level/code/source 优先；旧字符串日志
+   按关键词归类。watchdog/node_heartbeat 等高频事件同类合并计数，
+   不再刷屏；日志上限 400 条。 */
+function logLevelOf(type,data){
+ const lv=String(data?.level||'').toLowerCase()
+ if(['error','err','fatal','critical'].includes(lv))return'error'
+ if(['warn','warning'].includes(lv))return'warn'
+ if(['debug','trace'].includes(lv))return'debug'
+ if(lv)return'info'
+ const t=String(type||'')
+ if(/fail|error|unknown|panic|rejected/.test(t))return'error'
+ if(/warn|paused|blocked|awaiting|waiting|retry|degraded/.test(t))return'warn'
+ return'info'}
+function logSourceOf(type,data){
+ if(data?.source)return String(data.source)
+ const t=String(type||'')
+ if(/watchdog/.test(t))return'watchdog'
+ if(/heartbeat/.test(t))return'heartbeat'
+ if(t.startsWith('node_'))return'node'
+ if(t.startsWith('workflow_'))return'workflow'
+ if(t.startsWith('task'))return'task'
+ if(/browser/.test(t))return'browser'
+ if(/model|lease/.test(t))return'model'
+ if(/approval/.test(t))return'approval'
+ return'event'}
+function normalizeLog(raw){
+ if(typeof raw==='string'){
+  const m=raw.match(/^(\d{2}:\d{2}:\d{2})\s+(.*)$/)
+  const msg=m?m[2]:raw
+  const type=/watchdog/i.test(msg)?'watchdog':/心跳|heartbeat/i.test(msg)?'node_heartbeat':'event'
+  return{at:m?m[1]:'',level:logLevelOf(type,{message:msg}),code:type,
+   source:logSourceOf(type,{}),type,message:msg,count:1}}
+ const e=raw||{},data=e.data||{}
+ const type=e.type||data.type||'event'
+ const code=e.code||data.code||data.error_code||type
+ const message=e.message||data.message||data.detail||data.summary||data.reason||
+  [type,e.workflow_id,e.node_id].filter(Boolean).join(' ')
+ return{at:e.at?new Date(e.at).toLocaleTimeString():new Date().toLocaleTimeString(),
+  level:logLevelOf(type,{...data,level:e.level||data.level}),code:String(code),
+  source:logSourceOf(type,{source:e.source||data.source}),type,
+  message:String(message),count:1,
+  workflow_id:e.workflow_id||'',node_id:e.node_id||''}}
+const isNoisyLog=l=>l.source==='watchdog'||l.source==='heartbeat'||
+ /watchdog|heartbeat/.test(l.type||'')
+function pushLog(raw){
+ const entry=normalizeLog(raw)
+ const prev=S.logs[S.logs.length-1]
+ if(prev&&prev.source===entry.source&&prev.code===entry.code&&
+  prev.message===entry.message&&prev.level===entry.level){
+  prev.count=(prev.count||1)+1;prev.at=entry.at;return}
+ if(isNoisyLog(entry)&&entry.level==='info'){
+  const old=[...S.logs].reverse().find(l=>isNoisyLog(l)&&
+   l.source===entry.source&&l.code===entry.code&&l.level==='info')
+  if(old){old.count=(old.count||1)+1;old.at=entry.at;
+   old.message=entry.message;return}}
+ S.logs.push(entry)
+ if(S.logs.length>400)S.logs.splice(0,S.logs.length-400)}
+const diagFilter=reactive({level:'all',code:'all',source:'all',q:'',showNoisy:false})
+const diagCodes=computed(()=>[...new Set(S.logs.map(l=>l.code))].sort())
+const diagSources=computed(()=>[...new Set(S.logs.map(l=>l.source))].sort())
+const diagLevelCount=lv=>S.logs.filter(l=>l.level===lv).length
+const diagShown=computed(()=>S.logs.filter(l=>
+ (diagFilter.showNoisy||!isNoisyLog(l)||l.level!=='info')&&
+ (diagFilter.level==='all'||l.level===diagFilter.level)&&
+ (diagFilter.code==='all'||l.code===diagFilter.code)&&
+ (diagFilter.source==='all'||l.source===diagFilter.source)&&
+ (!diagFilter.q||(l.message+' '+l.code+' '+l.source).toLowerCase()
+  .includes(diagFilter.q.toLowerCase()))).slice().reverse())
+const watchdogRows=computed(()=>{
+ const wd=S.system.watchdog,rows=wd?.results||wd?.components||[]
+ return{overall:wd?.overall||'',at:wd?.at||'',
+  bad:rows.filter(r=>!['ok','healthy',''].includes(String(r.status||'').toLowerCase())),
+  okN:rows.filter(r=>['ok','healthy'].includes(String(r.status||'').toLowerCase())).length,
+  total:rows.length}})
 /* Keep the capability-panel model list in sync with settings: the
    workflow page reads S.models, so a settings save must refresh it
    immediately (previously it kept the stale base_url until restart). */
@@ -65,15 +173,18 @@ function syncModels(available){
  S.models=[{name:S.settings.model_name||'未配置',where:S.settings.base_url||'',
   available:available!==undefined?available:!!S.settings.model_name,
   refs:S.nodes.filter(n=>n.type==='llm').length}]}
-async function loadLive(){
- S.missing=[];S.logs=[];S.browserEls=[];S.browserLog=[];S.backups=[];S.candidates=[]
- S.cron=[];S.templates=[];S.workflows=[];S.metrics={};S.system={};S.models=[];S.approvalHistory=[];S.lastBackup=null;S.dshSync=null
- S.kbDocs=[];S.kbWiki=[];S.kbCandidates=[]
- const jobs=[
+/* Live-data jobs shared by loadLive (all) and refreshView (the
+   current page only). Every page refreshes on entry and on SSE
+   events — previously only tasks/approvals/system polled, so
+   capabilities/memory/knowledge/cron/backup/browser/env pages
+   silently went stale until a manual reload (v0.30 timing fix). */
+const LIVE_JOBS=()=>[
+
   ['/api/tasks',d=>{const l=asList(d,'tasks');if(l)S.tasks=l}],
   ['/api/approvals',d=>{const l=asList(d,'approvals');if(l)S.approvals=l;if(Array.isArray(d?.history))S.approvalHistory=d.history}],
   ['/api/settings/model',d=>{if(d&&(d.model||d.base_url)){S.settings={...S.settings,...(d.model||d)};syncModels()}}],
   ['/api/capabilities',d=>{S.skills=[...(asList(d,'skills')||[]),...(asList(d,'mcp')||[])];if(d?.dsh_sync)S.dshSync=d.dsh_sync}],
+  ['/api/settings/permissions',d=>{if(d?.permissions)S.permissions=d.permissions}],
   ['/api/settings/browser',d=>{if(d?.browser)S.browserSettings={...S.browserSettings,...d.browser}}],
   ['/api/browser/status',d=>{if(d)S.browserStatus=d}],
   ['/api/memory',d=>{const l=asList(d,'memory')||asList(d,'items');if(l)S.memory=l
@@ -87,22 +198,209 @@ async function loadLive(){
   ['/api/templates',d=>{const l=asList(d,'templates');if(l)S.templates=l}],
   ['/api/knowledge',d=>applyKnowledge(d)],
   ['/api/auth/2fa',d=>{if(d)S.twofa=d}],
-  ['/api/workflows',d=>{const l=asList(d,'workflows');if(l){S.workflows=l
-    if(l[0]&&Array.isArray(l[0].nodes)&&l[0].nodes.length){
-     S.workflowName=l[0].title||l[0].name||S.workflowName
-     S.nodes=l[0].nodes.map((n,i)=>({id:n.id||'n'+i,type:n.type||'llm',
-      name:n.name||n.title||n.id||'节点'+(i+1),x:n.x||40+i*300,y:n.y||160,
-      status:({succeeded:'completed',awaiting_approval:'waiting_approval',needs_approval:'waiting_approval',
-       pending:'queued',ready:'queued'})[n.status]||n.status||'queued',
-      objective:n.objective||n.prompt||n.config?.prompt||'',preset:n.preset||n.role||'',config:n.config||{},exposed:!!n.exposed,meta:n.meta||''}))
-     if(Array.isArray(l[0].edges))S.edges=l[0].edges}}}]]
- await Promise.allSettled(jobs.map(async([p,fn])=>{try{const r=await api(p);if(r.ok)fn(r.data)}catch(e){}}))
- computeMissing()
- try{const es=new EventSource('/api/events')
-  es.onmessage=ev=>{let label=String(ev.data).slice(0,160)
-   try{const e=JSON.parse(ev.data);label=(e.type||'event')+(e.workflow_id?' '+e.workflow_id:'')+(e.node_id?'/'+e.node_id:'')}catch(_){}
-   S.logs.push(new Date().toLocaleTimeString()+' '+label)}
-  es.onerror=()=>es.close()}catch(e){}}
+  ['/api/workflows',d=>{const l=asList(d,'workflows');if(l)S.workflows=l}]]
+const VIEW_JOBS={tasks:['/api/tasks','/api/workflows','/api/approvals'],
+ approvals:['/api/approvals'],memory:['/api/memory'],knowledge:['/api/knowledge'],
+ skills:['/api/capabilities','/api/approvals'],browser:['/api/browser/status','/api/settings/browser'],
+ env:['/api/env'],system:['/api/system','/api/backup','/api/cron','/api/metrics'],
+ diag:['/api/system','/api/metrics','/api/workflows'],
+ settings:['/api/settings/model','/api/settings/permissions','/api/auth/2fa'],
+ canvas:['/api/approvals','/api/workflows'],chat:['/api/system','/api/tasks']}
+let liveGen=0,liveLoadedOnce=false
+async function refreshView(view=S.view){
+ if(S.demo||!S.authed)return
+ const paths=VIEW_JOBS[view]||[]
+ const jobs=LIVE_JOBS().filter(([p])=>paths.includes(p))
+ await Promise.allSettled(jobs.map(async([p,fn])=>{
+  try{const r=await api(p);if(r.ok)fn(r.data)}catch(e){}}))
+ computeMissing()}
+async function loadLive(){
+ const gen=++liveGen
+ if(!liveLoadedOnce){ /* first load only: drop demo placeholders */
+  S.missing=[];S.browserEls=[];S.browserLog=[];S.backups=[];S.candidates=[]
+  S.cron=[];S.templates=[];S.workflows=[];S.metrics={};S.system={};S.models=[];S.approvalHistory=[];S.lastBackup=null;S.dshSync=null
+  S.kbDocs=[];S.kbWiki=[];S.kbCandidates=[]}
+ const jobs=LIVE_JOBS()
+ /* P1-1: loadLive never writes the canvas (nodes/edges/params) —
+    S.workflows feeds the task centre only. The canvas changes only
+    via draft restore, template/recipe/example loads and agent-ui,
+    so a refresh can no longer clobber unsaved edits or make Save
+    overwrite the wrong recipe. */
+ let failed=0
+ await Promise.allSettled(jobs.map(async([p,fn])=>{
+  try{const r=await api(p)
+   if(gen!==liveGen)return /* a newer loadLive superseded this one */
+   if(r.ok)fn(r.data);else failed++}catch(e){failed++}}))
+ if(gen!==liveGen)return{ok:false,failed,total:jobs.length,superseded:true}
+ liveLoadedOnce=true
+ computeMissing();startEvents();startStatusPoll();restoreCanvasDraft()
+ resumeWorkflowPoll()
+ return{ok:failed===0,failed,total:jobs.length}}
+/* Canvas draft sync (v0.25): UI canvas <-> GET/PUT /api/canvas so
+   agents see/edit the real canvas. Debounced hash check, no echo
+   loop (source=ui PUTs do not push back). */
+let canvasSyncHash='',canvasRestoreStarted=false,canvasRestoreDone=false
+let canvasRev=null,canvasSyncInFlight=false
+const canvasEpoch=ref(0) /* bumped on every external canvas load */
+const canvasConflict=ref(null) /* {server:{nodes,edges,params,name,rev}} */
+/* Any load that replaces the canvas from outside Canvas.vue must
+   invalidate Canvas's currentRecipe (P1-1) and drop a stale subgraph
+   stack (P1-3); Canvas watches canvasEpoch. Recipe loads inside
+   Canvas set currentRecipe themselves and do not bump the epoch. */
+function externalCanvasLoad(){canvasEpoch.value++
+ if(S.subgraphStack.length)S.subgraphStack=[]}
+/* Fold the subgraph stack back into the root graph: current nodes are
+   the innermost subgraph, each stack level wraps them into its
+   container node. Used by draft sync (never sync a subgraph as the
+   top-level draft) and by auto-save on leaving the canvas. */
+function foldedCanvas(){
+ let nodes=S.nodes,edges=S.edges
+ for(let i=S.subgraphStack.length-1;i>=0;i--){const top=S.subgraphStack[i]
+  nodes=top.nodes.map(n=>n.id===top.id?{...n,config:{...(n.config||{}),
+   subgraph:{nodes:JSON.parse(JSON.stringify(nodes)),edges:JSON.parse(JSON.stringify(edges))}}}:n)
+  edges=top.edges}
+ return{nodes,edges}}
+function foldSubgraphToRoot(){
+ if(!S.subgraphStack.length)return
+ const rootId=S.subgraphStack[0].id,{nodes,edges}=foldedCanvas()
+ S.nodes=nodes;S.edges=edges;S.subgraphStack=[];S.selected=rootId
+ toast('子图已自动保存回容器节点')}
+/* Leaving the canvas page auto-saves an open subgraph back into its
+   container instead of losing the parent graph (P1-3). The stack
+   itself lives in App state, so it also survives Canvas unmount. */
+watch(()=>S.view,(v,old)=>{if(old==='canvas'&&v!=='canvas')foldSubgraphToRoot()
+ refreshStatus(true);refreshView(v)})
+const canvasContent=()=>{const{nodes,edges}=foldedCanvas()
+ return{name:S.workflowName,nodes,edges,params:S.workflowParams,source:'ui'}}
+async function restoreCanvasDraft(){
+ if(canvasRestoreStarted||canvasRestoreDone||S.demo)return
+ canvasRestoreStarted=true
+ try{const r=await api('/api/canvas')
+  if(!r.ok)throw new Error('HTTP '+r.status)
+  canvasRev=r.data?.rev??r.data?.canvas?.rev??null
+  if(Array.isArray(r.data.problems))S.canvasProblems=r.data.problems
+  if(Array.isArray(r.data.nodes)&&r.data.nodes.length){
+   externalCanvasLoad()
+   S.nodes=r.data.nodes;S.edges=r.data.edges||[]
+   S.workflowParams=r.data.params||[];if(r.data.name)S.workflowName=r.data.name
+   S.selected=S.nodes[0]?.id}
+  canvasSyncHash=JSON.stringify(canvasContent())
+  canvasRestoreDone=true
+ }catch(e){/* restore failed: keep sync OFF so the placeholder/demo
+   nodes can never overwrite the server draft; next loadLive retries */
+  canvasRestoreStarted=false}}
+function resolveCanvasConflict(which){
+ const c=canvasConflict.value;if(!c)return
+ canvasConflict.value=null
+ if(which==='server'){const d=c.server
+  externalCanvasLoad()
+  S.nodes=structuredClone(d.nodes||[]);S.edges=structuredClone(d.edges||[])
+  S.workflowParams=structuredClone(d.params||[])
+  if(d.name)S.workflowName=d.name
+  S.selected=S.nodes[0]?.id;canvasRev=d.rev??canvasRev
+  canvasSyncHash=JSON.stringify(canvasContent())
+  toast('已载入服务端最新画布草稿')}
+ else{canvasRev=c.server.rev??canvasRev;canvasSyncHash=''
+  toast('保留本地画布，将覆盖服务端草稿')}}
+/* Draft sync with optimistic concurrency (P1-2): PUT carries the last
+   known rev; only one PUT in flight; hash is recorded only after a
+   2xx (failures retry next tick); sync stays off until restore has
+   completed; a 409 fetches the server draft and asks the user which
+   side wins instead of silently overwriting agent/other-tab edits. */
+setInterval(async()=>{
+ if(S.demo||!S.authed||document.hidden||!canvasRestoreDone)return
+ if(canvasSyncInFlight||canvasConflict.value)return
+ const content=canvasContent(),body=JSON.stringify(content)
+ if(body===canvasSyncHash){
+  /* No local edits: pull remote (agent/other-tab) canvas updates
+     instead of showing the stale draft until reload/conflict. */
+  canvasSyncInFlight=true
+  try{const g=await api('/api/canvas')
+   if(Array.isArray(g.data?.problems))S.canvasProblems=g.data.problems
+   const rev=g.data?.rev??g.data?.canvas?.rev
+   if(g.ok&&rev!=null&&canvasRev!=null&&rev!==canvasRev&&
+      Array.isArray(g.data.nodes)){
+    externalCanvasLoad()
+    S.nodes=g.data.nodes;S.edges=g.data.edges||[]
+    S.workflowParams=g.data.params||[]
+    if(g.data.name)S.workflowName=g.data.name
+    if(!S.nodes.some(n=>n.id===S.selected))S.selected=S.nodes[0]?.id
+    canvasRev=rev;canvasSyncHash=JSON.stringify(canvasContent())
+    toast('画布已被 agent 更新，已同步最新版')}}
+  catch(e){/* retry next tick */}
+  finally{canvasSyncInFlight=false}
+  return}
+ canvasSyncInFlight=true
+ try{const r=await api('/api/canvas',{method:'PUT',
+   body:JSON.stringify({...content,rev:canvasRev})})
+  if(r.ok){canvasSyncHash=body
+   const rev=r.data?.rev??r.data?.canvas?.rev
+   if(rev!=null)canvasRev=rev
+   if(Array.isArray(r.data?.problems))S.canvasProblems=r.data.problems}
+  else if(r.status===409){
+   const g=await api('/api/canvas')
+   if(g.ok){canvasConflict.value={server:{nodes:g.data.nodes||[],
+     edges:g.data.edges||[],params:g.data.params||[],name:g.data.name,
+     rev:g.data?.rev??g.data?.canvas?.rev??null}}
+    toast('画布草稿冲突：服务端已被 agent 或其他标签页更新，请选择保留哪一版')}
+   else toast('画布草稿冲突且拉取服务端版本失败（HTTP '+g.status+'），已暂停同步')}
+  /* other HTTP errors: hash untouched, retried on the next tick */
+ }catch(e){/* network error: hash untouched, retried next tick */}
+ finally{canvasSyncInFlight=false}},2000)
+/* 事件流单例：loadLive 反复调用不叠加连接、不重复记日志。 */
+let eventSource=null
+function startEvents(){if(S.demo||eventSource)return
+ try{eventSource=new EventSource('/api/events')
+  eventSource.onmessage=ev=>{
+   try{const e=JSON.parse(ev.data)
+    if(e.type&&e.type!=='connected'){pushLog(e);scheduleEventRefresh(e)}}
+   catch(_){pushLog(String(ev.data).slice(0,300))}}
+  eventSource.onerror=()=>{eventSource?.close();eventSource=null
+   dispatchEvent(new CustomEvent('lever:backend-down'))
+   setTimeout(startEvents,3000)}}
+ catch(e){eventSource=null}}
+/* 状态轻轮询：租约/队列/任务/工作流与后端保持一致（租约空闲即清
+   等待提示），不重拉全量、不动日志与画布编辑。 */
+let statusTimer=null,statusBusy=false,statusPending=false,eventRefreshT=null
+/* SSE events are the primary freshness signal: any task/workflow/
+   node/approval event schedules a debounced status+view refresh,
+   so cards appear/disappear in ~300ms instead of waiting for the
+   poll (the original approval-centre bug class). */
+function scheduleEventRefresh(e){
+ const t=String(e?.type||'')
+ if(/watchdog|heartbeat/.test(t))return
+ clearTimeout(eventRefreshT)
+ eventRefreshT=setTimeout(()=>{refreshStatus(true);refreshView()},300)}
+async function refreshStatus(forceWorkflows){
+ if(S.demo||!S.authed)return
+ if(statusBusy){statusPending=true;return}
+ if(document.hidden)return
+ statusBusy=true
+ try{
+  /* Approvals must ride the same poll: a workflow can suspend for
+     approval long after loadLive, and the approval centre/badge
+     previously kept the stale initial (empty) list forever. */
+  const jobs=[api('/api/system'),api('/api/tasks'),api('/api/approvals')]
+  if(forceWorkflows||['tasks','diag','canvas','approvals'].includes(S.view))jobs.push(api('/api/workflows'))
+  const[sys,tk,ap,wf]=await Promise.allSettled(jobs)
+  if(sys.status==='fulfilled'&&sys.value.ok&&sys.value.data)
+   S.system={...S.system,...sys.value.data}
+  if(tk.status==='fulfilled'&&tk.value.ok){
+   const l=asList(tk.value.data,'tasks');if(l)S.tasks=l}
+  if(ap?.status==='fulfilled'&&ap.value.ok){
+   const l=asList(ap.value.data,'approvals');if(l)S.approvals=l
+   if(Array.isArray(ap.value.data?.history))S.approvalHistory=ap.value.data.history}
+  if(wf?.status==='fulfilled'&&wf.value.ok){
+   const l=asList(wf.value.data,'workflows');if(l)S.workflows=l}
+ }finally{statusBusy=false;if(S.view==='tasks')reloadOpenStreams()
+  if(statusPending){statusPending=false;refreshStatus(true)}}}
+function startStatusPoll(){if(statusTimer||S.demo)return
+ statusTimer=setInterval(refreshStatus,2500)}
+/* Returning to a hidden tab: catch up immediately instead of
+   showing pre-hide state until the next poll tick. */
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden&&S.authed&&!S.demo){refreshStatus(true);refreshView()}})
+onUnmounted(()=>{clearInterval(statusTimer);eventSource?.close();eventSource=null})
 /* auth */
 const authForm=reactive({code:'',password:'',totp:'',err:''})
 async function doAuth(){
@@ -110,20 +408,118 @@ async function doAuth(){
   :await api('/api/login',{method:'POST',body:JSON.stringify({password:authForm.password,totp:authForm.totp.trim()})})
  if(r.ok){S.authed=true;await loadLive()}else authForm.err=r.data?.error?.message||'失败（'+r.status+'）'}
 async function logout(){if(!S.demo)try{await api('/api/logout',{method:'POST',body:'{}'})}catch(e){}
+ eventSource?.close();eventSource=null;clearInterval(statusTimer);statusTimer=null
  S.authed=false}
 /* canvas actions */
+/* Edge validation before run (P1-8): dangling/self edges, port-kind
+   mismatches (same resolution rules as Canvas resolveEdge) and
+   cycles block the run with the offending edges named, instead of
+   the backend silently dropping/downgrading them. */
+function validateEdges(){
+ const byId=new Map(S.nodes.map(n=>[n.id,n])),problems=[]
+ for(const e of S.edges){
+  const src=byId.get(e.from),dst=byId.get(e.to)
+  if(!src||!dst){problems.push('悬空连线 '+(src?src.name:e.from)+' → '+(dst?dst.name:e.to));continue}
+  if(e.from===e.to){problems.push('自环连线 '+src.name);continue}
+  const outs=portsFor(src).outputs,ins=portsFor(dst).inputs
+  const branch=e.branch||e.source_port||edgeBranch(src,e.sourceHandle)
+  let sh=e.sourceHandle||(outs.some(o=>o.id===branch)?branch:null),th=e.targetHandle
+  if(!sh||!th){const pairs=outs.flatMap(o=>ins.filter(i=>i.kind===o.kind).map(i=>[o,i]))
+    .filter(([o,i])=>(!sh||o.id===sh)&&(!th||i.id===th))
+    .sort((a,b)=>((b[0].kind===e.kind)-(a[0].kind===e.kind))
+     ||((a[0].kind==='envelope')-(b[0].kind==='envelope')))
+   if(pairs[0]){sh=sh||pairs[0][0].id;th=th||pairs[0][1].id}}
+  sh=sh||outs[0]?.id;th=th||ins[0]?.id
+  const out=outs.find(o=>o.id===sh)?.kind||NODE_TYPES[src.type]?.out
+  const inn=ins.find(i=>i.id===th)?.kind||NODE_TYPES[dst.type]?.inn
+  if(out!==inn)problems.push('连线类型不匹配 '+src.name+'（'+(PORT_LABEL[out]||out)+'）→ '
+   +dst.name+'（'+(PORT_LABEL[inn]||inn)+'）')}
+ const adj={};S.edges.forEach(e=>{if(byId.has(e.from)&&byId.has(e.to))(adj[e.from]??=[]).push(e.to)})
+ const state={};let cycle=false
+ const dfs=id=>{state[id]=1
+  for(const nx of adj[id]||[]){if(state[nx]===1){cycle=true;return}
+   if(!state[nx])dfs(nx);if(cycle)return}
+  state[id]=2}
+ for(const n of S.nodes){if(!state[n.id])dfs(n.id);if(cycle)break}
+ if(cycle)problems.push('连线成环')
+ return problems}
+const runBusy=ref(false)
+let pendingRunKey='',pendingRunHash=''
+/* Returns {ok,reason} on every path so agent-ui run_current can ack
+   the real outcome (P1-6); duplicate submits are blocked while one
+   is in flight, and a submission whose outcome is unknown (network
+   error) reuses its idempotency key on retry (P1-8). */
 async function runWorkflow(){
+ const fail=reason=>{toast(reason);return{ok:false,reason}}
+ if(runBusy.value)return fail('工作流正在提交，请勿重复点击')
+ if(S.subgraphStack.length)return fail('先返回上层保存子图再运行')
+ if(!S.nodes.length)return fail('画布为空，先添加节点再运行')
  const bad=S.nodes.flatMap(n=>[...(n.missingParams||[]).map(m=>n.name+' 缺「'+(m.label||m.name)+'」'),
   ...validateNodeParams(n).map(e=>n.name+' '+e)])
- if(bad.length)return toast('还不能运行，缺失参数：'+[...new Set(bad)].join('；'))
- if(S.missing.length)return toast('还不能运行，缺失能力：'+S.missing.map(m=>m.name).join('、')+'（见能力面板）')
- if(S.demo){S.nodes.forEach(n=>{if(n.status==='queued')n.status='running'})
-  setTimeout(()=>S.nodes.forEach(n=>{if(n.status==='running')n.status='completed'}),1600)
-  return toast('演示运行：节点状态已模拟推进')}
- const r=await api('/api/workflows',{method:'POST',body:JSON.stringify(
-  {title:S.workflowName,nodes:S.nodes,edges:S.edges})})
- toast(r.ok?'工作流已提交'+(r.data?.id?'：'+r.data.id:''):(r.data?.error?.message||'提交失败'))
- if(r.ok)loadLive()}
+ if(bad.length)return fail('还不能运行，缺失参数：'+[...new Set(bad)].join('；'))
+ const serverBad=(S.canvasProblems||[]).filter(p=>p.severity!=='warning')
+ if(serverBad.length)return fail('还不能运行，参数校验未过：'+
+  serverBad.slice(0,4).map(p=>p.message).join('；'))
+ if(S.missing.length)return fail('还不能运行，缺失能力：'+S.missing.map(m=>m.name).join('、')+'（见能力面板）')
+ const edgeProblems=validateEdges()
+ if(edgeProblems.length)return fail('还不能运行，连线有问题：'+[...new Set(edgeProblems)].join('；'))
+ if(S.demo){/* mock run: sequential, real started/finished stamps */
+  const seq=[...S.nodes];seq.forEach(n=>{n.status='queued';n.started_at=undefined;n.finished_at=undefined;n.duration_ms=undefined})
+  let i=0;const step=()=>{if(i>0){const p=seq[i-1];p.status='completed';p.finished_at=new Date().toISOString();
+    p.duration_ms=Date.parse(p.finished_at)-Date.parse(p.started_at)}
+   if(i>=seq.length)return toast('演示运行完成（mock）')
+   const n=seq[i++];n.status='running';n.started_at=new Date().toISOString();S.selected=n.id
+   setTimeout(step,1400)};step()
+  toast('演示运行：节点逐个推进（mock）')
+  return{ok:true,reason:'演示运行已开始（mock）'}}
+ runBusy.value=true
+ const hash=JSON.stringify({t:S.workflowName,n:S.nodes,e:S.edges})
+ const idemKey=pendingRunKey&&pendingRunHash===hash?pendingRunKey
+  :'wf-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)
+ try{const r=await api('/api/workflows',{method:'POST',body:JSON.stringify(
+   {title:S.workflowName,nodes:S.nodes,edges:S.edges,idempotency_key:idemKey})})
+  pendingRunKey='';pendingRunHash=''
+  if(!r.ok)return fail(r.data?.error?.message||'提交失败（HTTP '+r.status+'）')
+  toast('工作流已提交'+(r.data?.id?'：'+r.data.id:''))
+  refreshStatus(true);if(r.data?.id){localStorage.setItem('pa-last-workflow',r.data.id);pollWorkflow(r.data.id)}
+  return{ok:true,reason:'工作流已提交'+(r.data?.id?'：'+r.data.id:'')}}
+ catch(e){pendingRunKey=idemKey;pendingRunHash=hash
+  return fail('提交结果未知（网络错误：'+e.message+'），重试将复用同一幂等键，不会重复提交')}
+ finally{runBusy.value=false}}
+/* Live node progress: poll the submitted workflow and merge only
+   status/timing into canvas nodes (positions & edits untouched),
+   until every node is terminal. */
+let wfPolling=''
+async function pollWorkflow(id){if(wfPolling===id)return;wfPolling=id
+ const terminal=['completed','succeeded','ok','failed','skipped','cancelled']
+ let fails=0
+ try{for(let i=0;i<7200;i++){
+   let r=null;try{r=await api('/api/workflows/'+encodeURIComponent(id))}catch(e){}
+   const wf=r?.data?.workflow
+   if(!r?.ok||!wf){if(++fails>30)break
+    await new Promise(res=>setTimeout(res,Math.min(1000*fails,5000)));continue}
+   fails=0
+   const byId={};(wf.nodes||[]).forEach(n=>byId[n.id]=n)
+   let allDone=S.nodes.length>0
+   S.nodes.forEach(n=>{const m=byId[n.id];if(!m)return
+    n.status=({succeeded:'completed',awaiting_approval:'waiting_approval',
+     pending:'queued',ready:'queued'})[m.status]||m.status||n.status
+    n.started_at=m.started_at;n.finished_at=m.finished_at;n.duration_ms=m.duration_ms
+    if(m.error_code!==undefined)n.error_code=m.error_code
+    if(m.error_message!==undefined)n.error_message=m.error_message
+    if(m.next_hint!==undefined)n.next_hint=m.next_hint
+    if(m.exposed!==undefined)n.exposed=m.exposed!==false
+    if(!terminal.includes(n.status))allDone=false})
+   if(allDone||terminal.includes(wf.status))break
+   await new Promise(res=>setTimeout(res,800))}
+ }finally{if(wfPolling===id)wfPolling=''}}
+/* Reload during a run: resume node-status polling for the last
+   submitted workflow if it is still non-terminal. */
+function resumeWorkflowPoll(){
+ const id=localStorage.getItem('pa-last-workflow')
+ if(!id||S.demo)return
+ const wf=S.workflows.find(w=>w.id===id)
+ if(wf&&!['completed','failed','cancelled'].includes(wf.status))pollWorkflow(id)}
 async function installMissing(m){if(S.demo)return toast('演示模式不真装')
  const r=await api('/api/capabilities/install',{method:'POST',body:JSON.stringify(m)})
  toast(r.ok?'已注册为待审批，去 Skills-MCP 批准锁定哈希':(r.data?.error?.message||'安装失败'));loadLive()}
@@ -132,22 +528,26 @@ async function makeMissing(m){
  const r=await api('/api/tasks',{method:'POST',body:JSON.stringify({title:'现做能力 '+m.name,role:'coder',
   objective:'按节点契约生成 '+m.name+'，沙箱自测通过后提交审批，未批准不得启用'})})
  toast(r.ok?'已派子 agent 现做，完成后进审批中心':(r.data?.error?.message||'派发失败'));loadLive()}
-function loadExample(){S.nodes=structuredClone(DEMO.nodes);S.edges=structuredClone(DEMO.edges)
+function loadExample(){externalCanvasLoad();S.nodes=structuredClone(DEMO.nodes);S.edges=structuredClone(DEMO.edges);S.workflowParams=[]
  S.workflowName=DEMO.workflowName;toast('示例工作流已载入')}
 async function showTemplates(){
- if(!S.demo&&!S.templates.length){const r=await api('/api/templates')
-  S.templates=asList(r.data,'templates')||[]}
+ if(!S.demo&&!S.templates.length){try{const r=await api('/api/templates')
+   S.templates=asList(r.data,'templates')||[]}
+  catch(e){toast('模板列表加载失败：后端连接已断开，恢复后重试')}}
  modal.value={kind:'templates'}}
 async function runTemplate(t){
  /* Direct load, no parameter prompt: defaults filled, required
     params left empty -> red-framed nodes with missing labels;
     missing capabilities summarized in toast + capability panel. */
  let tpl=t
- if(!S.demo){const d=await api('/api/templates/'+encodeURIComponent(t.id))
-  tpl=d.data?.template||t}
+ if(!S.demo){try{const d=await api('/api/templates/'+encodeURIComponent(t.id))
+   tpl=d.data?.template||t}
+  catch(e){/* network down: list item already carries nodes/edges/params */
+   toast('后端连接异常，已用列表数据载入模板')}}
  const r=templateToCanvas(tpl)
  if(r.err)return toast('模板载入失败：'+r.err)
- S.nodes=r.preview.nodes;S.edges=r.preview.edges
+ externalCanvasLoad();S.nodes=r.preview.nodes;S.edges=r.preview.edges
+ S.workflowParams=structuredClone(r.preview.params||[])
  S.workflowName=r.preview.name;S.selected=S.nodes[0]?.id;S.view='canvas'
  modal.value=null
  const miss=computeMissing()
@@ -167,27 +567,228 @@ function computeMissing(){
 /* chat: components/Chat.vue（讨论/任务双模式、附件、思考档位） */
 /* tasks / approvals */
 async function cancelTask(t){t.status='cancelled'
- if(!S.demo)await api(`/api/tasks/${encodeURIComponent(t.id)}/cancel`,{method:'POST',body:'{}'})}
+ if(!S.demo)await api(`/api/tasks/${encodeURIComponent(t.id)}/cancel`,{method:'POST',body:'{}'})
+ refreshStatus()}
 async function retryTask(t){if(S.demo)return toast('演示重试')
  const r=await api(`/api/tasks/${encodeURIComponent(t.id)}/retry`,{method:'POST',body:'{}'})
  toast(r.ok?'已缩小范围重试：'+(r.data?.id||''):'重试失败');loadLive()}
+/* ---- 任务中心归一化：子任务 + 工作流任务（kind=workflow）同列 ----
+   读后端 progress/error/error_code/duration_ms/tokens_used/kind/output，
+   缺失优雅降级：进度未知走不确定进度条、时间/token 显示 — 不编造。 */
+const asTxt=v=>typeof v==='string'?v:(v==null?'':String(v))
+function errTxtOf(...vals){for(const v of vals){
+ if(typeof v==='string'&&v.trim())return v
+ if(v&&typeof v==='object'&&(v.message||v.code))
+  return[v.code,v.message].filter(Boolean).join('：')}return''}
+function outputTxtOf(out){if(!out)return''
+ if(typeof out==='string')return out
+ if(typeof out==='object')return asTxt(out.content)||asTxt(out.text)||
+  asTxt(out.summary)||(Object.keys(out).length?JSON.stringify(out,null,2):'')
+ return''}
+function progressOf(raw,status,nodes){
+ if(typeof raw==='number'&&isFinite(raw))
+  return Math.round(Math.min(1,Math.max(0,raw>1?raw/100:raw))*100)
+ if(nodes?.length){
+  const done=nodes.filter(n=>['completed','succeeded','ok','failed','skipped','cancelled']
+   .includes(n.status)).length
+  return Math.round(done/nodes.length*100)}
+ if(['completed','succeeded','ok'].includes(status))return 100
+ if(['queued','pending','ready','draft'].includes(status))return 0
+ return null}
+function durationOf(t){
+ if(typeof t.duration_ms==='number')return t.duration_ms
+ const a=Date.parse(t.started_at||''),b=Date.parse(t.finished_at||'')
+ if(!isNaN(a)&&!isNaN(b)&&b>=a)return b-a
+ if(!isNaN(a)&&['running','planning'].includes(t.status))return Date.now()-a
+ return null}
+const fmtDuration=ms=>{if(ms==null||!isFinite(ms))return'—'
+ const sec=Math.round(ms/1000)
+ if(sec<60)return sec+'s'
+ if(sec<3600)return Math.floor(sec/60)+'m '+(sec%60)+'s'
+ return Math.floor(sec/3600)+'h '+Math.floor(sec%3600/60)+'m'}
+function tokensOf(t){
+ const v=t.tokens_used??t.usage?.total_tokens??t.usage?.tokens??
+  (t.tokens&&t.tokens!=='—'?t.tokens:null)
+ return v==null||v===''?'—':String(v)}
+function taskRow(t,kind){
+ const result=t.result||{},output=t.output??result.output
+ const status=t.status||'queued'
+ return{id:t.id,kind:kind||t.kind||'task',raw:t,
+  title:t.title||t.name||t.objective||t.id,role:t.role||'',
+  status,progress:progressOf(t.progress,status,kind==='workflow'?t.nodes:null),
+  nodeCount:kind==='workflow'?(t.nodes?.length||0):0,
+  nodeDone:kind==='workflow'?(t.nodes||[]).filter(n=>
+   ['completed','succeeded','ok','failed','skipped','cancelled'].includes(n.status)).length:0,
+  action:t.action||'',queue:t.queue,
+  error:errTxtOf(t.error,output?.error,result.error),
+  errorCode:t.error_code||output?.error?.code||result.error?.code||'',
+  nextHint:t.next_hint||result.next_hint||'',
+  output:outputTxtOf(output)||asTxt(result.summary)||asTxt(t.content),
+  durationMs:durationOf(t),elapsed:t.elapsed&&t.elapsed!=='—'?t.elapsed:'',
+  tokens:tokensOf(t),createdAt:t.created_at||'',updatedAt:t.updated_at||''}}
+const taskRows=computed(()=>{
+ const rows=S.tasks.map(t=>taskRow(t,t.kind==='workflow'?'workflow':'task'))
+ const seen=new Set(rows.map(r=>r.kind+':'+r.id))
+ for(const w of S.workflows){
+  if(seen.has('workflow:'+w.id))continue
+  rows.push(taskRow(w,'workflow'))}
+ if(S.demo&&!S.workflows.length&&S.nodes.length)
+  rows.push(taskRow({id:'demo-workflow',title:S.workflowName,status:
+   S.nodes.some(n=>n.status==='running')?'running':'queued',
+   nodes:S.nodes,action:'演示工作流（画布节点进度）'},'workflow'))
+ const rank={running:0,planning:1,waiting_approval:2,queued:3,failed:4,unknown:5}
+ return rows.sort((a,b)=>(rank[a.status]??6)-(rank[b.status]??6)||
+  String(b.updatedAt||b.createdAt).localeCompare(String(a.updatedAt||a.createdAt)))})
+async function cancelRow(row){
+ if(row.kind==='workflow'){
+  if(S.demo)return toast('演示取消')
+  const r=await api(`/api/workflows/${encodeURIComponent(row.id)}/cancel`,
+   {method:'POST',body:'{}'})
+  toast(r.ok?'工作流已取消':(r.data?.error?.message||'取消失败'))
+  return refreshStatus()}
+ await cancelTask(row.raw);refreshStatus()}
+/* ---- 任务中心 v0.29：删除终态卡 + 子 agent 流式输出 ---- */
+const TERMINAL_ST=['completed','succeeded','ok','failed','cancelled','unknown']
+const deletable=row=>TERMINAL_ST.includes(row.status)
+const deleteBusy=reactive({})
+async function deleteRow(row){
+ const key=row.kind+':'+row.id
+ if(deleteBusy[key])return
+ if(!confirm('删除这张任务卡？\n'+row.title+'\n删除后任务记录与流式输出一并清除，不能恢复。'))return
+ deleteBusy[key]=true
+ try{
+  if(S.demo){S.tasks=S.tasks.filter(x=>x.id!==row.id)
+   S.workflows=S.workflows.filter(x=>x.id!==row.id);return toast('已删除（演示）')}
+  const r=await api(`/api/tasks/${encodeURIComponent(row.id)}`,{method:'DELETE'})
+  if(r.ok){S.tasks=S.tasks.filter(x=>x.id!==row.id)
+   S.workflows=S.workflows.filter(x=>x.id!==row.id)
+   delete streamState[key];toast('任务卡已删除')}
+  else toast(r.data?.error?.message||'删除失败（HTTP '+r.status+'）')
+  refreshStatus()
+ }catch(e){toast('删除失败：网络错误，结果未知，请刷新确认')}
+ finally{deleteBusy[key]=false}}
+async function clearTerminal(){
+ const rows=taskRows.value.filter(deletable)
+ if(!rows.length)return toast('没有可清理的已结束任务')
+ if(!confirm('清理 '+rows.length+' 张已结束任务卡？删除后不能恢复。'))return
+ let ok=0
+ for(const row of rows){
+  if(S.demo){ok++;continue}
+  const r=await api(`/api/tasks/${encodeURIComponent(row.id)}`,{method:'DELETE'})
+  if(r.ok)ok++}
+ if(S.demo){const ids=new Set(rows.map(r=>r.id))
+  S.tasks=S.tasks.filter(x=>!ids.has(x.id));S.workflows=S.workflows.filter(x=>!ids.has(x.id))}
+ toast('已清理 '+ok+'/'+rows.length+' 张任务卡');refreshStatus()}
+/* 子 agent 流式输出：默认折叠，展开时拉详情，展开期间随状态
+   轮询刷新；message/thought 走全局 Markdown 渲染，tool 为行日志。 */
+const streamState=reactive({})
+const streamKey=row=>row.kind+':'+row.id
+function streamOf(row){return streamState[streamKey(row)]||{}}
+async function loadStream(row){
+ const key=streamKey(row),st=streamState[key]||(streamState[key]={open:false})
+ if(st.loading||S.demo)return
+ st.loading=true
+ try{
+  const r=await api(`/api/tasks/${encodeURIComponent(row.id)}`)
+  if(!r.ok){st.error=r.data?.error?.message||'加载失败（HTTP '+r.status+'）';return}
+  st.error=''
+  if(row.kind==='workflow'){
+   const runs=r.data?.runs||[]
+   st.message=runs.map(run=>{
+    const body=run.content||run.output_text||run.output?.summary||''
+    const head='### 节点 '+run.node_id+'（'+run.status+'）'
+    return body?head+'\n\n'+body:head}).join('\n\n')
+   st.thought=runs.map(run=>run.reasoning||'').filter(Boolean).join('\n\n')
+   st.tool=(r.data?.events||[]).slice().reverse()
+    .map(e=>'['+(e.kind||e.type||'event')+'] '+(e.detail||'')).join('\n')
+  }else{
+   const stream=r.data?.stream||{}
+   st.message=stream.message||r.data?.content||''
+   st.thought=stream.thought||r.data?.reasoning||''
+   st.tool=stream.tool||''}
+  st.at=Date.now()
+  await nextTick()
+  document.querySelectorAll('.taskstream-box').forEach(box=>{
+   if(box.dataset.key===key&&box.dataset.stick!=='0')box.scrollTop=box.scrollHeight})
+ }catch(e){st.error='加载失败：网络错误'}
+ finally{st.loading=false}}
+function toggleStream(row,ev){
+ const key=streamKey(row),st=streamState[key]||(streamState[key]={})
+ st.open=ev.target.open
+ if(st.open)loadStream(row)}
+function reloadOpenStreams(){
+ for(const row of taskRows.value){
+  const st=streamState[streamKey(row)]
+  if(st?.open&&!TERMINAL_ST.includes(row.status))loadStream(row)}}
+/* 子 agent 最终输出常是 JSON 信封：能解析时展示 summary+产物，
+   流式未完成/普通文本原样 Markdown 渲染。 */
+function streamDisplay(text){
+ const t=(text||'').trim()
+ if(t.startsWith('{')){
+  try{const env=JSON.parse(t)
+   if(env&&typeof env.summary==='string'){
+    let out=env.summary
+    if(Array.isArray(env.artifacts)&&env.artifacts.length)
+     out+='\n\n**产物**\n'+env.artifacts.map(a=>'- `'+a+'`').join('\n')
+    if(env.next_hint)out+='\n\n> '+env.next_hint
+    return out}}catch(_){}}
+ return text||''}
+function streamScroll(ev){
+ const box=ev.target
+ box.dataset.stick=(box.scrollHeight-box.scrollTop-box.clientHeight<60)?'1':'0'}
+async function refreshTasks(){
+ if(S.demo)return toast('演示数据')
+ await refreshStatus();toast('任务已刷新')}
 const rejectReasons=reactive({})
-async function decide(a,ok){
+const decideBusy=reactive({})
+async function decide(a,ok,always=false){
+ if(decideBusy[a.id])return
+ if(a.expired)return toast('该审批已过期（fail-closed，不可批准）')
  const reason=(rejectReasons[a.id]||'').trim()
  if(!ok&&!reason)return toast('拒绝必须填写原因（记入历史并反馈给 agent）')
- if(S.demo){S.approvals=S.approvals.filter(x=>x.id!==a.id)
-  S.approvalHistory.unshift({...a,status:ok?'approved':'rejected',reason,decided_by:'你（演示）',decided_at:new Date().toISOString()})
-  return toast(ok?'已批准（演示）':'已拒绝（演示）')}
- let r=await api(`/api/approvals/${encodeURIComponent(a.id)}/${ok?'approve':'reject'}`,
-  {method:'POST',body:JSON.stringify({reason})})
- if(!r.ok&&r.data?.error?.code!=='reason_required')
-  r=await api('/api/approve',{method:'POST',body:JSON.stringify({approval_id:a.id,ok,reason})})
- toast(r.ok?(ok?'已批准':'已拒绝，原因已记录'):(r.data?.error?.message||'操作失败'))
- if(r.ok)delete rejectReasons[a.id]
- loadLive()}
+ decideBusy[a.id]=true
+ try{
+  if(S.demo){S.approvals=S.approvals.filter(x=>x.id!==a.id)
+   S.approvalHistory.unshift({...a,status:ok?'approved':'rejected',reason,decided_by:'你（演示）',decided_at:new Date().toISOString()})
+   return toast(ok?'已批准（演示）':'已拒绝（演示）')}
+  let r=await api(`/api/approvals/${encodeURIComponent(a.id)}/${ok?'approve':'reject'}`,
+   {method:'POST',body:JSON.stringify({reason,always_allow:always,action:a.action||'',path:a.path||a.files?.[0]||''})})
+  /* Fall back to the legacy endpoint only when the primary route is
+     clearly unimplemented — never after a 5xx/network failure, where
+     the decision may already have taken effect server-side. */
+  if(!r.ok&&[404,405,501].includes(r.status)&&r.data?.error?.code!=='reason_required')
+   r=await api('/api/approve',{method:'POST',body:JSON.stringify({approval_id:a.id,ok,reason})})
+  toast(r.ok?(ok?'已批准':'已拒绝，原因已记录'):(r.data?.error?.message||'操作失败（HTTP '+r.status+'）'))
+  if(r.ok){delete rejectReasons[a.id]
+   /* Optimistic removal: the decided card must not linger (or be
+      resurrected by an in-flight poll) as clickable. */
+   S.approvals=S.approvals.filter(x=>x.id!==a.id)}
+  refreshStatus(true)
+ }catch(e){toast('操作失败：网络错误（'+e.message+'），结果未知，请刷新审批中心确认')}
+ finally{decideBusy[a.id]=false}}
+async function savePermissions(){
+ if(S.permissions.mode==='full'&&!confirm('完全访问权限可以让模型执行任何操作，谨慎打开。确定开启？')){
+  S.permissions.mode='approval';return}
+ if(S.demo)return toast('演示：权限模式 '+S.permissions.mode)
+ const r=await api('/api/settings/permissions',{method:'PUT',body:JSON.stringify(S.permissions)})
+ toast(r.ok?'权限模式已保存：'+S.permissions.mode:'保存失败')}
+async function revokeWhitelist(i){S.permissions.whitelist.splice(i,1);savePermissions()}
 const fmtTime=v=>{if(!v)return '—';const d=new Date(v);return isNaN(d)?String(v):d.toLocaleString()}
 const fmtSize=n=>{if(n==null)return '—';if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KiB';return (n/1048576).toFixed(1)+' MiB'}
+const detailText=a=>a?.detail==null?'':(typeof a.detail==='string'?a.detail:JSON.stringify(a.detail,null,2))
+const shortHash=h=>{const v=String(h||'');return v.length>16?v.slice(0,12)+'…':v}
 const riskChip=r=>({'L0':'ok','L1':'ok','L2':'warn','L3':'err','L4':'err'})[r]||'warn'
+/* Risk values arrive as L0-L4 or side-effect words (read_only…):
+   humanize both, never show a raw enum as a warning. */
+const RISK_WORDS={read_only:['只读','ok'],readonly:['只读','ok'],none:['无副作用','ok'],
+ write:['写入','warn'],delete:['删除','err'],execute:['执行','err'],
+ network:['联网','warn'],move:['移动','warn']}
+const riskLabel=r=>{const v=String(r||'L2')
+ return RISK_WORDS[v]?.[0]||('风险 '+v)}
+const riskClass=r=>RISK_WORDS[String(r||'')]?.[1]||riskChip(r)
+const canAlways=a=>!!(a.action&&(a.path||a.files?.[0]))
+const approvalSource=a=>a.workflow_id?('工作流 '+a.workflow_id+(a.node_id?' / '+a.node_id:''))
+ :(a.task_id||a.task)?('任务 '+(a.task_id||a.task)):'待审批'
 const expiryText=a=>{if(!a.expires_at)return '不过期（手动决定）'
  const ms=new Date(a.expires_at)-Date.now()
  if(ms<=0)return '已过期 '+fmtTime(a.expires_at)+'（fail-closed，不可批准）'
@@ -320,6 +921,36 @@ async function testSettings(){
   setResult=t?(t.ok?`连接正常 · ${t.latency_ms}ms · 模型${t.model_available?'可用':'不在列表'}`
    :(t.error||t.hint||'连接失败')):(r.data?.error?.message||'测试失败')
   toast(setResult)}finally{setBusy.value=false}}
+/* Agent token: GET /api/settings/agent-token -> {token},
+   POST /api/settings/agent-token/rotate -> {token}. Shown masked by
+   default; failures surface as errors, never as a fake token. */
+const agentToken=reactive({value:'',shown:false,busy:false,err:''})
+async function loadAgentToken(){
+ if(S.demo){agentToken.value='';agentToken.err='演示模式没有 agent token（真机在设置页查看）';return}
+ agentToken.busy=true;agentToken.err=''
+ try{const r=await api('/api/settings/agent-token')
+  const tok=r.data?.token||r.data?.agent_token||''
+  if(r.ok&&tok){agentToken.value=tok}
+  else{agentToken.value='';agentToken.err=r.data?.error?.message||('获取 agent token 失败（HTTP '+r.status+'）')}}
+ catch(e){agentToken.value='';agentToken.err='获取 agent token 失败：网络错误（'+e.message+'）'}
+ finally{agentToken.busy=false}}
+async function rotateAgentToken(){
+ if(S.demo)return toast('演示模式不轮换 agent token')
+ if(!confirm('轮换后旧 agent token 立即失效，正在用旧 token 的小模型需要换新。确定轮换？'))return
+ agentToken.busy=true;agentToken.err=''
+ try{const r=await api('/api/settings/agent-token/rotate',{method:'POST',body:'{}'})
+  const tok=r.data?.token||r.data?.agent_token||''
+  if(r.ok&&tok){agentToken.value=tok;agentToken.shown=false;toast('agent token 已轮换，旧 token 已失效')}
+  else agentToken.err=r.data?.error?.message||('轮换失败（HTTP '+r.status+'），旧 token 状态以服务端为准')}
+ catch(e){agentToken.err='轮换失败：网络错误（'+e.message+'），结果未知，请重新加载确认'}
+ finally{agentToken.busy=false}}
+async function copyAgentToken(){
+ if(!agentToken.value)return
+ try{await navigator.clipboard.writeText(agentToken.value);toast('agent token 已复制')}
+ catch(e){const ta2=document.createElement('textarea');ta2.value=agentToken.value
+  document.body.appendChild(ta2);ta2.select();document.execCommand('copy');ta2.remove()
+  toast('agent token 已复制')}}
+watch(()=>S.view,v=>{if(v==='settings')loadAgentToken()})
 /* skills */
 const capState=s=>s.approval!=='已批准'?(s.approval==='已拒绝'?'已拒绝，不可用':'待审批，不可启用')
  :(s.manual_enabled??s.enabled)?(s.dsh_synced?'已启用 · dsh 已同步':'已启用 · 同步到 dsh 中'):'已批准 · 未启用（手动开关关闭）'
@@ -541,34 +1172,76 @@ addEventListener('lever:agent-ui',async ev=>{
    if(!NAV.some(n=>n[0]===params.view))return ack(false,'未知页面 '+params.view)
    S.view=params.view;return ack(true,'已打开页面 '+params.view)}
   if(action==='load_recipe'||action==='load_workflow'||action==='load_template'){
-   const src=params.preview||params
+   let src=params.preview||params
    if(!Array.isArray(src.nodes)||!src.nodes.length)return ack(false,'载入内容没有节点')
+   if(action!=='load_workflow'){const r=previewToCanvas(src)
+    if(r.err)return ack(false,'载入失败：'+r.err);src=r.preview}
+   externalCanvasLoad()
    S.nodes=structuredClone(src.nodes).map((n,i)=>({id:n.id||'n'+i,type:n.type||'llm',
     name:n.name||n.title||n.id||'节点'+(i+1),x:n.x||40+i*300,y:n.y||160,
-    status:'queued',objective:n.objective||n.goal||n.config?.prompt||'',
-    preset:n.preset||'',config:n.config||{},exposed:!!n.exposed,meta:n.meta||'',
+    status:({succeeded:'completed',awaiting_approval:'waiting_approval',
+     needs_approval:'waiting_approval',pending:'queued',ready:'queued'})[n.status]||n.status||'queued',
+    objective:n.objective||n.goal||n.config?.prompt||'',inputs:n.inputs||{},role:n.role||'',timeout_ms:n.timeout_ms||0,
+    ...(n.missingParams?{missingParams:n.missingParams}:{}),
+    preset:n.preset||'',config:n.config||{},exposed:n.exposed!==false,meta:n.meta||'',
+    started_at:n.started_at,finished_at:n.finished_at,duration_ms:n.duration_ms,
+    error_code:n.error_code||n.error?.code||'',error_message:n.error_message||n.error?.message||'',next_hint:n.next_hint||'',
     ...(n.outputs?{outputs:n.outputs}:{})}))
    S.edges=structuredClone(src.edges||[])
+   S.workflowParams=structuredClone(src.params||[])
    S.workflowName=params.name||src.name||S.workflowName
    S.selected=S.nodes[0].id;S.view='canvas'
+   /* load_workflow of a live run: poll-merge status/timing so the
+      running node glows and the params panel ticks (agent-ui path
+      previously left every node stuck at 排队中). */
+   if(action==='load_workflow'&&params.workflow_id)pollWorkflow(params.workflow_id)
    return ack(true,'已载入画布（未运行）：'+S.workflowName)}
-  if(action==='run_current'){S.view='canvas';await runWorkflow();return ack(true,'已提交运行当前画布工作流')}
+  if(action==='load_canvas'){
+   if(!Array.isArray(params.nodes)||params.nodes.some(n=>!n||typeof n!=='object'))
+    return ack(false,'load_canvas 参数不合法：nodes 必须是节点对象数组')
+   if(params.edges!==undefined&&!Array.isArray(params.edges))
+    return ack(false,'load_canvas 参数不合法：edges 必须是数组')
+   externalCanvasLoad()
+   S.nodes=structuredClone(params.nodes);S.edges=structuredClone(params.edges||[])
+   S.workflowParams=structuredClone(params.params||[]);if(params.name)S.workflowName=params.name
+   S.selected=S.nodes[0]?.id;S.view='canvas'
+   if(params.rev!=null)canvasRev=params.rev
+   /* Refresh rev from the server draft so the next sync PUT does not
+      409 against the agent's own edit; content already matches. */
+   try{const g=await api('/api/canvas')
+    if(g.ok&&(g.data?.rev??g.data?.canvas?.rev)!=null)canvasRev=g.data?.rev??g.data?.canvas?.rev}catch(e){}
+   canvasSyncHash=JSON.stringify(canvasContent())
+   return ack(true,'画布已按 API 草稿更新')}
+  if(action==='run_current'){S.view='canvas';const r=await runWorkflow()
+   return ack(r.ok,r.reason)}
   if(action==='select_node'){
    if(!S.nodes.some(n=>n.id===params.node_id))return ack(false,'画布上没有节点 '+params.node_id)
    S.view='canvas';S.selected=params.node_id;return ack(true,'已选中节点 '+params.node_id)}
   if(action==='toast'){toast(params.message||'');return ack(true,'已提示')}
-  if(action==='refresh'){await loadLive();return ack(true,'已刷新数据')}
+  if(action==='refresh'){const r=await loadLive()
+   return ack(r.ok,r.ok?'已刷新数据':'刷新部分失败：'+r.failed+'/'+r.total+' 个接口失败')}
   if(action==='snapshot')return ack(true,'结构化快照已回报')
   ack(false,'不支持的动作 '+action)
  }catch(e){ack(false,'执行失败：'+e.message)}})
+async function checkMe(){
+ try{const me=await api('/api/me')
+  if(me.ok){backendDown.value=false;S.authed=true;await loadLive()
+   if(S.view==='settings')loadAgentToken();return true}
+  if(me.data?.error?.code==='setup_required')S.setup=true
+  else if(me.status===401)authForm.err='未登录或登录已过期，请重新登录'
+  else authForm.err=me.data?.error?.message||'后端返回异常（HTTP '+me.status+'）'
+ }catch(e){/* backend unreachable: stay on the login page with a
+   disconnect banner + retry — never fall into demo mode (P1-7);
+   demo is explicit only (?demo=1 or file:). */
+  backendDown.value=true;authForm.err='后端连接失败：服务可能未启动或已退出'
+  probeHealth()}
+ return false}
 onMounted(async()=>{
  if(params.get('view')==='login'||params.get('view')==='setup'){
   S.setup=params.get('view')==='setup';return}
- if(params.get('demo')==='1'||location.protocol==='file:'){S.demo=true;S.authed=true;return}
- try{const me=await api('/api/me')
-  if(me.ok){S.authed=true;await loadLive()}
-  else if(me.data?.error?.code==='setup_required')S.setup=true
- }catch(e){S.demo=true;S.authed=true}})
+ if(params.get('demo')==='1'||location.protocol==='file:'){S.demo=true;S.authed=true
+  if(S.view==='settings')loadAgentToken();return}
+ await checkMe()})
 const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
 </script>
 <template>
@@ -581,6 +1254,10 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
   <div v-if="S.setup" class="field"><label>{{t('一次性码')}}</label><input class="inp" v-model="authForm.code"></div>
   <div class="field"><label>{{t('密码')}}</label><input class="inp" type="password" v-model="authForm.password" @keyup.enter="doAuth"></div>
   <div v-if="!S.setup" class="field"><label>TOTP（已启用 2FA 时填）</label><input class="inp num" v-model="authForm.totp"></div>
+  <div v-if="backendDown" class="backend-down" role="alert" style="margin:8px 0">
+   后端连接已断开（服务可能未启动或已退出）。正在自动重连…
+   若长时间不恢复，请用 start-lever.bat 重新启动（崩溃原因见 lever-crash.log）。
+   <button class="btn sm" @click="checkMe">立即重试</button></div>
   <p v-if="authForm.err" style="color:var(--err)">{{authForm.err}}</p>
   <button class="btn primary" style="width:100%" @click="doAuth">{{S.setup?'设置密码并进入':'登录'}}</button>
  </div>
@@ -601,39 +1278,141 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
    <span v-if="S.demo" class="chip warn">{{t('演示数据模式')}}</span><div class="sp"></div>
    <button class="btn sm" @click="setTheme(theme==='dark'?'light':'dark')">{{t(theme==='dark'?'浅色模式':'深色模式')}}</button>
    <button class="btn sm" @click="logout">{{t('退出登录')}}</button></header>
+  <div v-if="backendDown" class="backend-down" role="alert">
+   后端连接已断开（服务可能已退出或正在重启）。正在自动重连…
+   若长时间不恢复，请用 start-lever.bat 重新启动（崩溃原因见 lever-crash.log）。
+   <button class="btn sm" @click="probeHealth">立即重试</button></div>
 
+  <div v-if="canvasConflict" class="backend-down canvas-conflict" role="alert">
+   画布草稿冲突：服务端草稿已被 agent 或其他标签页更新，本地同步已暂停（不会静默覆盖）。
+   <button class="btn sm" @click="resolveCanvasConflict('server')">载入服务端版</button>
+   <button class="btn sm" @click="resolveCanvasConflict('local')">保留本地版覆盖服务端</button></div>
+  <div v-if="S.view==='canvas'&&S.canvasProblems.length" class="canvas-problems">
+   <button v-for="(p,i) in S.canvasProblems.slice(0,6)" :key="i" class="problem-chip"
+    :class="p.severity==='warning'?'warn':'err'"
+    :title="(p.fix||'')+(p.node_id?'（点击定位节点）':'')"
+    @click="p.node_id&&(S.selected=p.node_id)">
+    {{p.severity==='warning'?'⚠':'⛔'}} {{p.message}}<span v-if="p.fix" class="muted"> · {{p.fix}}</span>
+   </button>
+   <span v-if="S.canvasProblems.length>6" class="muted small">…共 {{S.canvasProblems.length}} 条</span>
+  </div>
   <Canvas v-if="S.view==='canvas'" :nodes="S.nodes" :edges="S.edges" :selected="S.selected"
+   :canvas-epoch="canvasEpoch" :subgraph-stack="S.subgraphStack"
+   @update:subgraph-stack="v=>S.subgraphStack=v"
    :missing="S.missing" :models="S.models" :demo="S.demo" :side-open="sidePanelOpen" @update:side-open="setSidePanelOpen"
+   :workflow-params="S.workflowParams" @update:workflow-params="v=>S.workflowParams=v"
    @update:nodes="v=>S.nodes=v" @update:edges="v=>S.edges=v" @select="id=>S.selected=id"
    @run="runWorkflow" @toast="toast" @install="installMissing" @make="makeMissing"
    @templates="showTemplates" @example="loadExample"/>
+  <!-- approval cards pop up at the canvas bottom (Muse style);
+       queue head only + count, full blast-radius info (v0.30 review) -->
+  <div v-if="S.view==='canvas'&&S.approvals.length" class="approval-dock">
+   <div v-for="a in [S.approvals[0]]" :key="a.id" class="approval-card"
+    :class="'risk-'+riskClass(a.risk)" role="alertdialog" :aria-label="'待审批：'+a.title">
+    <div class="row">
+     <svg class="approval-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l7 3v6c0 4.4-3 7.4-7 9-4-1.6-7-4.6-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg>
+     <h3 style="flex:1">{{a.title}}</h3>
+     <span v-if="S.approvals.length>1" class="chip">1 / {{S.approvals.length}}</span>
+     <span class="chip" :class="riskClass(a.risk)">{{riskLabel(a.risk)}}</span>
+     <span class="chip">{{a.reversible===false?'不可逆':'可逆'}}</span></div>
+    <div class="muted small">{{approvalSource(a)}}<span v-if="a.role"> · {{a.role}}</span></div>
+    <details v-if="detailText(a)" class="codebox approval-detail">
+     <summary>详情</summary><pre class="approval-pre">{{detailText(a)}}</pre></details>
+    <p class="small" style="margin:4px 0"><b>范围</b> {{a.scope||'未声明'}} · 过期 {{expiryText(a)}}</p>
+    <ul v-if="a.files?.length" class="files num"><li v-for="f in a.files" :key="f">{{f}}</li></ul>
+    <ul v-if="a.commands?.length" class="files num"><li v-for="c in a.commands" :key="c">{{c}}</li></ul>
+    <p v-if="a.content_hash||a.hash" class="small num muted" style="margin:2px 0">哈希
+     <span :title="a.content_hash||a.hash">{{shortHash(a.content_hash||a.hash)}}</span></p>
+    <p v-if="a.expired" class="small" style="color:var(--err)">已过期（fail-closed）：不能批准，请拒绝或让 agent 重新发起。</p>
+    <div class="field"><input class="inp" v-model="rejectReasons[a.id]"
+     placeholder="拒绝原因（拒绝时必填）" :aria-label="'拒绝原因'"></div>
+    <div class="row">
+     <button class="btn sm" :class="a.risk==='L3'||a.risk==='L4'?'danger':'primary'"
+      :disabled="a.expired||decideBusy[a.id]" @click="decide(a,true)">{{a.risk==='L3'||a.risk==='L4'?'批准一次（高风险）':'批准一次'}}</button>
+     <button v-if="canAlways(a)" class="btn sm" :disabled="a.expired||decideBusy[a.id]"
+      @click="decide(a,true,true)">始终允许此类</button>
+     <button class="btn sm danger-o" :disabled="decideBusy[a.id]" @click="decide(a,false)">拒绝</button>
+     <button class="btn sm" @click="S.view='approvals'">审批中心</button></div>
+   </div>
+  </div>
+  <!-- non-canvas pages: slim pending-approval banner -->
+  <button v-if="S.view!=='canvas'&&S.view!=='approvals'&&S.approvals.length"
+   class="approval-banner" @click="S.view='approvals'">
+   有 {{S.approvals.length}} 张审批卡等你决定 — 点开审批中心</button>
 
-  <div v-else class="content">
+  <div v-if="S.view!=='canvas'" class="content">
    <!-- chat -->
    <div v-if="S.view==='chat'" class="chatpage">
     <Chat :demo="S.demo" :model-name="S.settings.model_name" @toast="toast" @refresh="loadLive"/>
    </div>
    <!-- tasks -->
-   <div v-else-if="S.view==='tasks'" class="grid">
-    <div v-for="tk in S.tasks" :key="tk.id" class="card row">
-     <div style="flex:1;min-width:220px"><b>{{tk.title}}</b>
-      <div class="muted small num">{{tk.id}} · {{tk.role}} · {{tk.elapsed}} · {{tk.tokens}} tok</div>
-      <div class="small">{{tk.action}}</div></div>
-     <span class="chip" :class="stChip(tk.status)[1]">{{stChip(tk.status)[0]}}</span>
-     <button v-if="['queued','running','planning'].includes(tk.status)" class="btn sm" @click="cancelTask(tk)">{{t('取消')}}</button>
-     <button v-if="tk.status==='failed'" class="btn sm" @click="retryTask(tk)">{{t('缩小范围重试')}}</button>
+   <div v-else-if="S.view==='tasks'">
+    <div class="row" style="margin-bottom:14px">
+     <span class="muted small">子任务与工作流任务同列 · 进度/用时/token 以后端字段为准，缺失显示 —</span>
+     <div style="flex:1"></div>
+     <button class="btn sm" @click="clearTerminal">清理已结束</button>
+     <button class="btn sm" @click="refreshTasks">{{t('刷新')}}</button></div>
+    <div class="grid taskgrid">
+     <div v-for="tk in taskRows" :key="tk.kind+':'+tk.id" class="card taskcard">
+      <div class="row">
+       <b class="tasktitle">{{tk.title}}</b>
+       <span class="chip" :class="tk.kind==='workflow'?'info':''">
+        {{tk.kind==='workflow'?'工作流':'子任务'}}</span>
+       <span v-if="tk.role" class="chip">{{tk.role}}</span>
+       <span class="chip" :class="stChip(tk.status)[1]">{{stChip(tk.status)[0]}}</span>
+       <div style="flex:1"></div>
+       <button v-if="['queued','running','planning','waiting_approval'].includes(tk.status)"
+        class="btn sm" @click="cancelRow(tk)">{{t('取消')}}</button>
+       <button v-if="tk.status==='failed'&&tk.kind!=='workflow'" class="btn sm"
+        @click="retryTask(tk.raw)">{{t('缩小范围重试')}}</button>
+       <button v-if="deletable(tk)" class="btn sm danger"
+        :disabled="deleteBusy[tk.kind+':'+tk.id]" @click="deleteRow(tk)">删除</button>
+      </div>
+      <div class="muted small num taskmeta">{{tk.id}}<span v-if="tk.queue"> · 排位 {{tk.queue}}</span><span v-if="tk.nodeCount"> · 节点 {{tk.nodeDone}}/{{tk.nodeCount}}</span><span> · 用时 {{tk.durationMs!=null?fmtDuration(tk.durationMs):(tk.elapsed||'—')}}</span><span> · {{tk.tokens}} tok</span><span v-if="tk.createdAt"> · {{fmtTime(tk.createdAt)}}</span></div>
+      <div class="taskprogress" :class="{indeterminate:tk.progress==null,
+        failed:['failed','unknown'].includes(tk.status),
+        done:['completed','succeeded','ok'].includes(tk.status)}"
+       role="progressbar" :aria-valuenow="tk.progress??undefined"
+       aria-valuemin="0" aria-valuemax="100">
+       <i :style="tk.progress!=null?{width:tk.progress+'%'}:{}"></i></div>
+      <div class="muted small num">{{tk.progress!=null?('进度 '+tk.progress+'%'):'进度 —（后端未返回）'}}<span v-if="tk.action"> · {{tk.action}}</span></div>
+      <div v-if="tk.error||tk.errorCode" class="taskerror">
+       <b>失败原因</b><span v-if="tk.errorCode" class="num"> [{{tk.errorCode}}]</span>
+       <div class="taskpre">{{tk.error||'（后端只给了错误码，无详细消息）'}}</div>
+       <div v-if="tk.nextHint" class="small">下一步：{{tk.nextHint}}</div></div>
+      <details class="codebox taskstream" @toggle="toggleStream(tk,$event)">
+       <summary>子 agent 输出<span v-if="['running','planning'].includes(tk.status)" class="livedot"></span><span class="muted small">（流式，展开查看）</span></summary>
+       <div class="taskstream-box" :data-key="tk.kind+':'+tk.id" @scroll="streamScroll">
+        <p v-if="streamOf(tk).loading&&!streamOf(tk).message" class="muted small">加载中…</p>
+        <p v-if="streamOf(tk).error" class="small" style="color:var(--err)">{{streamOf(tk).error}}</p>
+        <template v-if="streamOf(tk).tool">
+         <div class="streamlabel">工具 / 动作</div>
+         <pre class="streamtool">{{streamOf(tk).tool}}</pre></template>
+        <template v-if="streamOf(tk).thought">
+         <div class="streamlabel">思考</div>
+         <div class="md taskmd streamthought" v-html="renderMd(streamOf(tk).thought)"></div></template>
+        <template v-if="streamOf(tk).message">
+         <div class="streamlabel">输出</div>
+         <div class="md taskmd" v-html="renderMd(streamDisplay(streamOf(tk).message))"></div></template>
+        <p v-if="!streamOf(tk).loading&&!streamOf(tk).message&&!streamOf(tk).thought&&!streamOf(tk).tool&&!streamOf(tk).error"
+         class="muted small">{{['running','planning','queued','waiting_approval'].includes(tk.status)?'子 agent 还没有输出，展开后会随轮询自动刷新。':'暂无流式输出记录（旧任务或未启动）。'}}</p>
+       </div></details>
+      <details v-if="tk.output&&tk.output!==tk.action" class="codebox">
+       <summary>输出 / 结论</summary><div class="md taskmd" v-html="renderMd(tk.output)"></div></details>
+     </div>
+     <p v-if="!taskRows.length" class="muted">{{t('暂无任务，去对话中心说个目标。')}}</p>
     </div>
-    <p v-if="!S.tasks.length" class="muted">{{t('暂无任务，去对话中心说个目标。')}}</p>
    </div>
    <!-- approvals -->
    <div v-else-if="S.view==='approvals'">
     <div class="grid c2">
      <div v-for="a in S.approvals" :key="a.id" class="card">
       <div class="row"><h3 style="flex:1">{{a.title}}</h3>
-       <span class="chip" :class="riskChip(a.risk)">风险 {{a.risk||'L2'}}</span>
+       <span class="chip" :class="riskClass(a.risk)">{{riskLabel(a.risk)}}</span>
        <span class="chip">{{a.reversible===false?'不可逆':'可逆'}}</span></div>
       <div class="muted small num">{{a.id}}<span v-if="a.task_id||a.task"> · 任务 {{a.task_id||a.task}}</span><span v-if="a.role"> · {{a.role}}</span><span v-if="a.workflow_id"> · {{a.workflow_id}}/{{a.node_id}}</span></div>
-      <p class="small">{{a.detail}}</p>
+      <details v-if="detailText(a)" class="codebox approval-detail">
+       <summary>详情</summary><pre class="approval-pre">{{detailText(a)}}</pre></details>
       <p class="small"><b>{{t('范围')}}</b> {{a.scope||'未声明'}}<br><b>{{t('预算')}}</b> {{a.budget||'挂起不占模型租约、不堵队列'}}</p>
       <div class="small"><b>文件清单</b>
        <ul v-if="a.files?.length" class="num" style="margin:4px 0;padding-left:18px">
@@ -643,14 +1422,16 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
        <ul v-if="a.commands?.length" class="num" style="margin:4px 0;padding-left:18px">
         <li v-for="c in a.commands" :key="c">{{c}}</li></ul>
        <span v-else class="muted"> 无直接命令</span></div>
-      <p v-if="a.hash" class="small num" style="word-break:break-all"><b>哈希</b> {{a.hash}}</p>
+      <p v-if="a.content_hash||a.hash" class="small num"><b>内容哈希</b>
+       <span :title="a.content_hash||a.hash">{{shortHash(a.content_hash||a.hash)}}</span></p>
       <details v-if="a.code||a.diff||a.risk==='L3'" class="codebox"><summary>{{t('查看代码 / diff（批准前必看）')}}</summary>
        <pre>{{a.diff||a.code||'（后端未附代码文本：请按文件清单与哈希核对，改一字需重新审批）'}}</pre></details>
       <p class="muted small">发起 {{fmtTime(a.created_at||a.since)}} · 过期 {{expiryText(a)}}</p>
       <div class="field"><label>拒绝原因（拒绝时必填，记入历史）</label>
        <input class="inp" v-model="rejectReasons[a.id]" placeholder="例如：范围太大，先缩小到单个文件"></div>
-      <div class="row"><button class="btn" :class="a.risk==='L3'?'danger':'primary'" :disabled="a.expired" @click="decide(a,true)">{{a.risk==='L3'?t('批准一次（高风险）'):t('批准一次')}}</button>
-       <button class="btn" @click="decide(a,false)">{{t('拒绝')}}</button></div>
+      <div class="row"><button class="btn" :class="a.risk==='L3'?'danger':'primary'" :disabled="a.expired||decideBusy[a.id]" @click="decide(a,true)">{{a.risk==='L3'?t('批准一次（高风险）'):t('批准一次')}}</button>
+       <button class="btn" :disabled="a.expired||decideBusy[a.id]" @click="decide(a,true,true)">始终允许此类</button>
+       <button class="btn" :disabled="a.expired||decideBusy[a.id]" @click="decide(a,false)">{{t('拒绝')}}</button></div>
      </div>
     </div>
     <p v-if="!S.approvals.length" class="muted">{{t('没有待审批。审批挂起不占模型租约、不堵队列。')}}</p>
@@ -661,7 +1442,7 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
        {{({approved:'已批准',rejected:'已拒绝',expired:'已过期',cancelled:'已取消'})[h.status]||h.status}}</span>
       <div style="flex:1;min-width:200px"><b>{{h.title}}</b>
        <div class="muted small">{{fmtTime(h.decided_at)}} · {{h.decided_by||'—'}}<span v-if="h.reason"> · 原因：{{h.reason}}</span></div>
-       <div v-if="h.hash" class="muted small num" style="word-break:break-all">{{h.hash}}</div></div>
+       <div v-if="h.content_hash||h.hash" class="muted small num" :title="h.content_hash||h.hash">{{shortHash(h.content_hash||h.hash)}}</div></div>
       <span class="chip" :class="riskChip(h.risk)">{{h.risk||'L2'}}</span></div>
      <p v-if="!S.approvalHistory.length" class="muted small">暂无历史决定。</p></div>
    </div>
@@ -693,7 +1474,7 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
      <div v-for="(h,i) in kbHits" :key="i" style="padding:10px 0;border-bottom:1px solid var(--line)">
       <div class="row"><b>{{h.title}}</b><span class="chip">{{h.source||'—'}}</span>
        <span class="muted small num">块 {{h.chunk??'—'}}<span v-if="h.score!=null"> · 分 {{(+h.score).toFixed(3)}}</span></span></div>
-      <p class="small" style="margin:6px 0 0;white-space:pre-wrap">{{h.text}}</p></div>
+      <div class="small md" style="margin:6px 0 0" v-html="renderMd(h.text)"></div></div>
      <p v-if="kbQ&&!kbHits.length&&!kbSearching" class="muted small">{{t('无命中（或尚未搜索）。')}}</p></div>
     <div class="grid" style="margin-bottom:14px;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr))">
      <div class="card"><h3>{{t('导入文档')}}</h3>
@@ -758,17 +1539,54 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
    <!-- diag -->
    <div v-else-if="S.view==='diag'">
     <div class="grid c3" style="margin-bottom:14px">
-     <div class="card"><div class="muted small">{{t('常驻内存')}}</div><div class="big num">{{S.metrics.rss_mb??S.metrics.rss??'—'}} MiB</div></div>
-     <div class="card"><div class="muted small">{{t('队列深度')}}</div><div class="big num">{{S.metrics.queue_depth??queueN}}</div></div>
+     <div class="card"><div class="muted small">{{t('常驻内存')}}</div><div class="big num">{{S.metrics.rss_mb??S.system.rss_mb??S.metrics.rss??'—'}} MiB</div></div>
+     <div class="card"><div class="muted small">{{t('队列深度')}}</div><div class="big num">{{S.system.queue_depth??S.metrics.queue_depth??queueN}}</div></div>
      <div class="card"><div class="muted small">{{t('待审批')}}</div><div class="big num">{{S.approvals.length}}</div></div>
-     <div class="card"><div class="muted small">{{t('运行时间')}}</div><div class="big num">{{S.metrics.uptime||'—'}}</div></div>
+     <div class="card"><div class="muted small">{{t('运行时间')}}</div><div class="big num">{{S.metrics.uptime||(S.system.uptime_s?fmtDuration(S.system.uptime_s*1000):'—')}}</div></div>
      <div class="card"><div class="muted small">{{t('今日 token')}}</div><div class="big num">{{S.metrics.tokens_today||'—'}}</div></div>
      <div class="card"><div class="muted small">{{t('平均时延')}}</div><div class="big num">{{S.metrics.avg_latency||'—'}}</div></div>
     </div>
+    <div v-if="watchdogRows.total" class="card" style="margin-bottom:14px">
+     <div class="row"><h3 style="flex:1">Watchdog</h3>
+      <span class="chip" :class="watchdogRows.bad.length?'err':'ok'">
+       {{watchdogRows.bad.length?watchdogRows.bad.length+' 项异常':'全部正常'}}</span>
+      <span class="muted small num">{{watchdogRows.okN}}/{{watchdogRows.total}} 正常<span v-if="watchdogRows.at"> · {{fmtTime(watchdogRows.at)}}</span></span></div>
+     <div v-for="r in watchdogRows.bad" :key="r.component" class="small taskpre">
+      <b>{{r.component}}</b> · {{r.status}}<span v-if="r.detail"> · {{r.detail}}</span></div>
+     <p v-if="!watchdogRows.bad.length" class="muted small" style="margin:4px 0 0">
+      正常组件已折叠，心跳/watchdog 事件在日志里合并计数不刷屏。</p></div>
     <div class="card"><div class="row"><h3 style="flex:1">{{t('事件日志')}}</h3>
-     <button class="btn sm" @click="S.demo?toast('演示刷新'):loadLive().then(()=>toast('指标已刷新'))">{{t('刷新')}}</button>
+     <button class="btn sm" @click="S.demo?toast('演示刷新'):refreshStatus().then(()=>toast('指标已刷新'))">{{t('刷新')}}</button>
+     <button class="btn sm" @click="S.logs=[]">清空</button>
      <a v-if="!S.demo" class="btn sm" href="/api/diagnostics">{{t('下载诊断包（脱敏）')}}</a></div>
-     <div class="logbox">{{S.logs.join('\n')||'暂无事件'}}</div></div>
+     <div class="diagfilters">
+      <div class="seg" role="tablist" aria-label="日志级别">
+       <button v-for="lv in ['all','error','warn','info','debug']" :key="lv"
+        :class="{on:diagFilter.level===lv}" @click="diagFilter.level=lv">
+        {{lv==='all'?'全部':lv}}<span v-if="lv!=='all'" class="num"> {{diagLevelCount(lv)}}</span></button></div>
+      <select class="inp diagselect" v-model="diagFilter.source" aria-label="来源">
+       <option value="all">全部来源</option>
+       <option v-for="src in diagSources" :key="src" :value="src">{{src}}</option></select>
+      <select class="inp diagselect" v-model="diagFilter.code" aria-label="代码">
+       <option value="all">全部 code</option>
+       <option v-for="c in diagCodes" :key="c" :value="c">{{c}}</option></select>
+      <input class="inp diagsearch" v-model="diagFilter.q" placeholder="搜索日志…">
+      <label class="row small" style="gap:6px">
+       <span class="switch"><input type="checkbox" v-model="diagFilter.showNoisy"><i></i></span>
+       显示 watchdog/心跳</label>
+      <span class="muted small num">{{diagShown.length}}/{{S.logs.length}} 条</span></div>
+     <div class="logbox diaglog">
+      <div v-for="(l,i) in diagShown" :key="i+l.at+l.code" class="logrow" :class="l.level">
+       <span class="logat num">{{l.at}}</span>
+       <span class="chip logchip" :class="l.level==='error'?'err':l.level==='warn'?'warn':l.level==='info'?'info':''">{{l.level}}</span>
+       <span class="logsrc num">{{l.source}}</span>
+       <span class="logcode num">{{l.code}}</span>
+       <span class="logmsg">{{l.message}}<span v-if="l.workflow_id||l.node_id" class="muted num"> {{[l.workflow_id,l.node_id].filter(Boolean).join('/')}}</span></span>
+       <span v-if="l.count>1" class="chip num" title="同类事件已合并">×{{l.count}}</span>
+      </div>
+      <p v-if="!diagShown.length" class="muted" style="margin:0">
+       {{S.logs.length?'当前筛选下无日志（watchdog/心跳默认折叠隐藏）。':'暂无事件'}}</p>
+     </div></div>
    </div>
    <!-- settings -->
    <div v-else-if="S.view==='settings'" class="card" style="max-width:640px;padding-bottom:76px">
@@ -788,6 +1606,30 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
     <div class="savebar"><button class="btn primary" :disabled="setBusy" @click="saveSettings">{{t('保存（立即生效）')}}</button>
      <button class="btn" :disabled="setBusy" @click="testSettings">{{t('测试连接')}}</button>
      <span v-if="setResult" class="small">{{setResult}}</span></div>
+    <h3 style="margin-top:22px">权限模式</h3>
+    <div class="permmode">
+     <label><input type="radio" value="readonly" v-model="S.permissions.mode" @change="savePermissions"> 只读模式（只读/搜索/访问网站）</label>
+     <label><input type="radio" value="approval" v-model="S.permissions.mode" @change="savePermissions"> 审批模式（默认：删除/修改/写脚本/执行/下载需审批；移动/只读/写代码/搜索/访问网站免批）</label>
+     <label><input type="radio" value="full" v-model="S.permissions.mode" @change="savePermissions"> 完全访问</label>
+     <p v-if="S.permissions.mode==='full'" class="permwarn">警告：完全访问权限可以让模型执行任何操作，谨慎打开。</p>
+    </div>
+    <h4>白名单（始终允许，可撤销）</h4>
+    <div v-for="(r,i) in S.permissions.whitelist||[]" :key="i" class="row small">
+     <span style="flex:1" class="num">{{r.action||'任意操作'}} · {{r.path||'任意路径'}}</span>
+     <button class="btn sm" @click="revokeWhitelist(i)">撤销</button></div>
+    <p v-if="!(S.permissions.whitelist||[]).length" class="muted small">暂无白名单。审批卡上点「始终允许此类」添加。</p>
+    <h3 style="margin-top:22px">Agent token</h3>
+    <p class="muted small">给小模型操作画布用，不能批审批/改权限。轮换后旧 token 立即失效。</p>
+    <div class="row">
+     <input class="inp num" style="flex:1" readonly
+      :value="agentToken.value?(agentToken.shown?agentToken.value:'••••••••'+agentToken.value.slice(-4)):(agentToken.busy?'载入中…':'未载入')"
+      aria-label="Agent token">
+     <button class="btn sm" :disabled="!agentToken.value" @click="agentToken.shown=!agentToken.shown">{{agentToken.shown?'隐藏':'显示'}}</button>
+     <button class="btn sm" :disabled="!agentToken.value" @click="copyAgentToken">复制</button>
+     <button class="btn sm" :disabled="agentToken.busy" @click="rotateAgentToken">轮换</button>
+     <button v-if="agentToken.err" class="btn sm" :disabled="agentToken.busy" @click="loadAgentToken">重新加载</button>
+    </div>
+    <p v-if="agentToken.err" class="small" style="color:var(--err)">{{agentToken.err}}</p>
     <h3 style="margin-top:22px">{{t('界面')}}</h3>
     <div class="field"><label>{{t('语言')}} / Language</label>
      <select class="inp" :value="lang" @change="setLang($event.target.value)" style="max-width:220px">
@@ -1018,8 +1860,7 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
 <div class="toast" :class="{show:toastMsg}">{{toastMsg}}</div>
 </template>
 <style scoped>
-.chatpage{height:calc(100dvh - 150px);min-height:480px}
-@media(max-width:820px){.chatpage{height:calc(100dvh - 196px);min-height:300px}}
+.chatpage{height:100%;min-height:0}
 .savebar{position:sticky;bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
  background:var(--glass);backdrop-filter:blur(14px);border:1px solid var(--line);
  border-radius:14px;padding:10px 12px;margin-top:14px;box-shadow:var(--shadow);z-index:5}

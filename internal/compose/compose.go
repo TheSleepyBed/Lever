@@ -27,6 +27,7 @@ import (
 	"lever/internal/memory"
 	"lever/internal/notify"
 	"lever/internal/obs"
+	"lever/internal/policy"
 	"lever/internal/provider"
 	"lever/internal/resource"
 	"lever/internal/scheduler"
@@ -84,9 +85,14 @@ type App struct {
 	started time.Time
 
 	mu            sync.Mutex
+	loopMu        sync.Mutex
+	loopProgress  map[string]*loopProgressRecord
 	syncSig       string // last capability set synced to dsh
 	closeOnce     sync.Once
 	lastWatchdog  watchdog.Report
+	wdSig         string // last published watchdog signature
+	wdPublishedAt time.Time
+	wdSuppressed  int
 	resourcePause bool
 }
 
@@ -110,6 +116,30 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 				return "", fmt.Errorf("模型 API 未配置完整（设置页填 base_url/model_name）")
 			}
 			return llm.Chat(ctx, system, user, cur.MaxOutputTokens)
+		}
+		core.Executor.DirectChatStream = func(ctx context.Context, system, user string, sink func(kind, text string)) (string, error) {
+			cur := llm.Settings()
+			if cur.BaseURL == "" || cur.Model == "" {
+				return "", fmt.Errorf("模型 API 未配置完整（设置页填 base_url/model_name）")
+			}
+			res, err := llm.ChatConversation(ctx, system, []provider.ConvMessage{{Role: "user", Content: user}},
+				provider.ConvOptions{Thinking: "medium", MaxOut: cur.MaxOutputTokens,
+					OnEvent: func(ev provider.ConvEvent) {
+						if sink == nil {
+							return
+						}
+						switch ev.Type {
+						case "text_delta":
+							sink("message", ev.Delta)
+						case "reasoning_delta":
+							sink("thought", ev.Delta)
+						case "tool_call":
+							if ev.ToolName != "" {
+								sink("tool", "工具："+ev.ToolName+"\n")
+							}
+						}
+					}})
+			return res.Text, err
 		}
 	}
 
@@ -223,6 +253,7 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 	mcpStore := openMCPStore(dataDir)
 	a.toggles = toggles{skills: skillStore, mcps: mcpStore}
 	a.skills = skill.NewManager(skillStore)
+	a.seedBuiltinSkills()
 	a.mcp = mcp.NewManager(mcpStore)
 	a.approvals = approval.NewEngine(openApprovalStore(dataDir))
 	if cfg.Approval.TimeoutMs > 0 {
@@ -263,9 +294,9 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 	// target PC, so available RAM sits near 5% by design. Danger
 	// must protect only the last ~1GB, not pause dispatch forever.
 	thresholds.WarningAvailPct = 8
-	thresholds.DangerAvailPct = 3
+	thresholds.DangerAvailPct = 1
 	thresholds.WarningCommitPct = 92
-	thresholds.DangerCommitPct = 98
+	thresholds.DangerCommitPct = 99
 	thresholds.ProcessRSSDangMB = int64(cfg.Limits.DaemonRSSHardMB)
 	gate, err := resource.NewGate(thresholds, func() (resource.Metrics, error) {
 		return resource.Collect(dataDir)
@@ -289,12 +320,32 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 	a.notify = notify.NewHub(5*time.Minute, senders...)
 
 	// Workflow executor (handler table) + serial scheduler adapter.
+	// Side-effect records persist in the data dir so loop rounds /
+	// approval resumes dedup across restarts, not just in-process.
 	a.executor = &workflow.Executor{Handlers: a.registerHandlers(), MaxParallel: 1}
+	if effects, err := workflow.NewFileSideEffectStore(
+		filepath.Join(dataDir, "side-effects.json")); err != nil {
+		// Fail closed is the store's job on corruption; here we
+		// log loudly and keep the in-process store so the daemon
+		// still starts for diagnosis. Idempotency across restarts
+		// is degraded until the file is repaired — say so.
+		a.log.Error("side_effect_store_unavailable", "err", err.Error(),
+			"detail", "loop idempotency is in-process only until side-effects.json is fixed")
+	} else {
+		a.executor.Effects = effects
+	}
 	a.sched = scheduler.New(store, &nodeExecutor{app: a, log: a.log}, log, metrics, bus,
 		scheduler.WithMemoryLimitBytes(int64(cfg.Limits.DaemonRSSHardMB)<<20),
 		scheduler.WithAdmissionGate(a.dispatchGate))
 	if core != nil && core.Tasks != nil {
 		core.Tasks.SetDispatchGate(a.dispatchGate)
+		// Permission modes gate the sub-agent task path too
+		// (readonly rejects write roles, approval cards them,
+		// full pre-approves) — read fresh so settings changes
+		// apply without restart.
+		core.Tasks.SetPermissionModeProvider(func() string {
+			return policy.LoadPermissions(dataDir).Mode
+		})
 	}
 
 	a.cron = openCronStore(dataDir, a)

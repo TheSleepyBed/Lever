@@ -278,6 +278,35 @@ func (s *Store) ListWorkflows(limit int) ([]*Workflow, error) {
 	return out, rows.Err()
 }
 
+// DeleteWorkflow removes a workflow with its node runs and events
+// in one transaction. Callers must ensure it is terminal first.
+func (s *Store) DeleteWorkflow(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`DELETE FROM events WHERE workflow_id = ?`,
+		`DELETE FROM node_runs WHERE workflow_id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return false, err
+		}
+	}
+	res, err := tx.Exec(`DELETE FROM workflows WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
 // SetWorkflowStatus moves a workflow through the state machine, rejecting
 // invalid transitions with ErrInvalidTransition. Setting the current
 // status again is a no-op. Every real transition is written to the event
@@ -591,9 +620,11 @@ func (s *Store) Events(workflowID string, limit int) ([]map[string]any, error) {
 		if err := rows.Scan(&id, &wf, &node, &kind, &detail, &at); err != nil {
 			return nil, fmt.Errorf("state: scan event: %w", err)
 		}
+		level, code, source := obs.Classify(kind, detail)
 		out = append(out, map[string]any{
 			"id": id, "workflow_id": wf, "node_id": node,
-			"kind": kind, "detail": detail, "at": at,
+			"kind": kind, "type": kind, "detail": detail, "at": at,
+			"level": level, "code": code, "source": source,
 		})
 	}
 	if err := rows.Err(); err != nil {

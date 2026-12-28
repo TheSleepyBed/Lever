@@ -536,7 +536,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: ui.listen %q is not host:port: %w", c.UI.Listen, err)
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
+	if err != nil || port < 1 || port > 65535 {
 		return fmt.Errorf("config: ui.listen %q has invalid port", c.UI.Listen)
 	}
 	if !isLoopbackHost(host) && !c.Security.AllowLAN {
@@ -738,6 +738,11 @@ func validateHTTPURL(s string) error {
 	if u.User != nil {
 		return fmt.Errorf("URL %q must not embed credentials", s)
 	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		// Callers append paths (/chat/completions, /search...);
+		// a query/fragment would silently corrupt the joined URL.
+		return fmt.Errorf("URL %q must not contain a query or fragment", s)
+	}
 	return nil
 }
 
@@ -756,7 +761,10 @@ func validateOrigin(s string) error {
 }
 
 func validID(s string) bool {
-	if s == "" || len(s) > 64 {
+	// "." / ".." pass the charset below but escape the profile
+	// root when joined into a path (dsh.profile) — reject pure
+	// dot strings outright.
+	if s == "" || len(s) > 64 || strings.Trim(s, ".") == "" {
 		return false
 	}
 	for _, r := range s {

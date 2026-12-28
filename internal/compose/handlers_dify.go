@@ -24,8 +24,10 @@ package compose
 // boundary; only approve code you would run yourself.
 
 import (
+	"lever/prompt"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -41,6 +43,7 @@ import (
 	"time"
 
 	"lever/internal/knowledge"
+	"lever/internal/tools"
 	"lever/internal/workflow"
 )
 
@@ -449,10 +452,10 @@ func (h *handlers) classifier(ctx context.Context, node workflow.Node, inputs ma
 			"分类规则未命中且模型未配置完整（base_url/model_name），无法用模型分类",
 			"在设置页配置模型，或补充 config.rules 关键词"), nil
 	}
-	system := "你是文本分类器。只能从给定分类中选一个，只输出分类名本身，不要输出任何其他文字、标点或解释。"
+	system := prompt.Get("node-classifier.md")
 	user := "分类：" + strings.Join(categories, "、") + "\n\n文本：\n" +
 		difyTruncRunes(text, 8000) + "\n\n只输出一个分类名。"
-	raw, err := h.app.llm.Chat(ctx, system, user, h.app.llm.Settings().MaxOutputTokens)
+	raw, err := h.chatWithLease(ctx, "workflow-"+node.ID, system, user, h.app.llm.Settings().MaxOutputTokens)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -506,29 +509,6 @@ const (
 	difyCodeMaxTimeoutMs     = 60_000
 	difyCodeMaxOutputBytes   = 64 << 10
 )
-
-// difyLimitedBuffer keeps the first cap bytes and counts the rest,
-// always consuming writes so the child never blocks on a full pipe.
-type difyLimitedBuffer struct {
-	buf   []byte
-	cap   int
-	total int
-}
-
-func (b *difyLimitedBuffer) Write(p []byte) (int, error) {
-	b.total += len(p)
-	if room := b.cap - len(b.buf); room > 0 {
-		if len(p) > room {
-			b.buf = append(b.buf, p[:room]...)
-		} else {
-			b.buf = append(b.buf, p...)
-		}
-	}
-	return len(p), nil
-}
-
-func (b *difyLimitedBuffer) String() string  { return string(b.buf) }
-func (b *difyLimitedBuffer) Truncated() bool { return b.total > b.cap }
 
 // code runs config.code with the public inputs as JSON on stdin.
 // Controlled, not sandboxed (see file header): approval first, temp
@@ -593,32 +573,51 @@ func (h *handlers) code(ctx context.Context, node workflow.Node, inputs map[stri
 		return failedWF("code_write_failed", "写入脚本失败："+err.Error(), ""), nil
 	}
 	stdinJSON, _ := json.Marshal(difyPublicInputs(inputs))
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, interp, scriptPath)
-	cmd.Dir = dir
-	// PATH only: no API keys or other secrets reach the child.
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	cmd.Stdin = strings.NewReader(string(stdinJSON))
-	stdout := &difyLimitedBuffer{cap: difyCodeMaxOutputBytes}
-	stderr := &difyLimitedBuffer{cap: difyCodeMaxOutputBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	runErr := cmd.Run()
-	exitCode := 0
-	if cmd.ProcessState != nil {
-		exitCode = cmd.ProcessState.ExitCode()
+	// Run through tools.RunLimitedOpts so timeout/cancel kills
+	// the whole process tree (Unix process group / Windows Job
+	// Object) and WaitDelay bounds pipe stragglers (R04-06: the
+	// old exec.CommandContext killed only the interpreter,
+	// leaving orphaned children holding the stdout pipe and
+	// blocking cmd.Run past the timeout). RunLimited has no
+	// stdin/separate-stderr support, so a tiny wrapper in the
+	// temp dir spawns the real script with stdin=input.json,
+	// stdout/stderr to files — script semantics (argv, stdin
+	// fd, separate streams, exit code) are preserved, and the
+	// wrapper+script+grandchildren all live inside the same
+	// containment.
+	if err := os.WriteFile(filepath.Join(dir, "input.json"), stdinJSON, 0o600); err != nil {
+		return failedWF("code_write_failed", "写入输入失败："+err.Error(), ""), nil
 	}
-	timedOut := runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	wrapperName, wrapperCode := difyCodeWrapper(lang, scriptName)
+	if err := os.WriteFile(filepath.Join(dir, wrapperName), []byte(wrapperCode), 0o600); err != nil {
+		return failedWF("code_write_failed", "写入运行包装失败："+err.Error(), ""), nil
+	}
+	res, runErr := tools.RunLimitedOpts(ctx, tools.RunOptions{
+		Name: interp,
+		Args: []string{wrapperName},
+		Dir:  dir,
+		// PATH only: no API keys or other secrets reach the child.
+		Env:       []string{"PATH=" + os.Getenv("PATH")},
+		Timeout:   time.Duration(timeoutMs) * time.Millisecond,
+		MaxOutput: difyCodeMaxOutputBytes,
+	})
+	stdoutText, stdoutTrunc := difyReadCapped(filepath.Join(dir, "stdout.txt"))
+	stderrText, stderrTrunc := difyReadCapped(filepath.Join(dir, "stderr.txt"))
+	if stderrText == "" && res.Output != "" && runErr != nil {
+		// Wrapper itself failed before spawning the script.
+		stderrText = res.Output
+	}
+	exitCode := res.ExitCode
+	timedOut := errors.Is(runErr, context.DeadlineExceeded) && ctx.Err() == nil
 	data := map[string]any{
-		"stdout": stdout.String(), "stderr": stderr.String(),
-		"output":    strings.TrimSpace(stdout.String()),
+		"stdout": stdoutText, "stderr": stderrText,
+		"output":    strings.TrimSpace(stdoutText),
 		"exit_code": exitCode, "language": lang,
-		"truncated": stdout.Truncated() || stderr.Truncated(),
+		"truncated": stdoutTrunc || stderrTrunc || res.Truncated,
 		"timed_out": timedOut, "timeout_ms": timeoutMs,
 		"sandbox": "受控执行非强沙箱：审批+超时+临时目录+PATH-only 环境，无文件系统/网络隔离保证",
 	}
-	if parsed := difyParseJSONValue(strings.TrimSpace(stdout.String())); parsed != nil {
+	if parsed := difyParseJSONValue(strings.TrimSpace(stdoutText)); parsed != nil {
 		data["parsed"] = parsed
 	}
 	if timedOut {
@@ -635,7 +634,7 @@ func (h *handlers) code(ctx context.Context, node workflow.Node, inputs map[stri
 	if runErr != nil || exitCode != 0 {
 		env := failedWF("code_exit_nonzero",
 			difySummary(fmt.Sprintf("%s 代码退出码 %d：%s", lang, exitCode,
-				difyTruncRunes(strings.TrimSpace(stderr.String()), 120))),
+				difyTruncRunes(strings.TrimSpace(stderrText), 120))),
 			"查看 data.stderr")
 		for k, v := range data {
 			env.Data[k] = v
@@ -645,6 +644,45 @@ func (h *handlers) code(ctx context.Context, node workflow.Node, inputs map[stri
 	return workflow.OKEnvelope(
 		difySummary(fmt.Sprintf("%s 代码执行完成 exit=0（受控执行，非强沙箱）", lang)),
 		data, nil), nil
+}
+
+// difyCodeWrapper returns the wrapper script that spawns the user
+// script with file-backed stdin/stdout/stderr inside RunLimited
+// containment (see code()). Exit status is propagated; a script
+// killed by a signal maps to 128+signal (Python) / 1 (Node).
+func difyCodeWrapper(lang, scriptName string) (string, string) {
+	if lang == "javascript" {
+		return "wrapper.js", "const {spawnSync}=require('child_process');const fs=require('fs');" +
+			"const inp=fs.openSync('input.json','r');" +
+			"const out=fs.openSync('stdout.txt','w');" +
+			"const err=fs.openSync('stderr.txt','w');" +
+			"const r=spawnSync(process.execPath,['" + scriptName + "'],{stdio:[inp,out,err]});" +
+			"if(r.error){fs.writeSync(err,String(r.error));process.exit(1);}" +
+			"process.exit(r.status===null?1:r.status);\n"
+	}
+	return "wrapper.py",
+		"import subprocess,sys\n" +
+			"with open('input.json','rb') as inp, open('stdout.txt','wb') as out, open('stderr.txt','wb') as err:\n" +
+			"    p=subprocess.run([sys.executable,'" + scriptName + "'],stdin=inp,stdout=out,stderr=err)\n" +
+			"sys.exit(p.returncode if p.returncode>=0 else 128-p.returncode)\n"
+}
+
+// difyReadCapped reads at most difyCodeMaxOutputBytes of a file,
+// reporting whether it was truncated.
+func difyReadCapped(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, difyCodeMaxOutputBytes+1))
+	if err != nil {
+		return "", false
+	}
+	if len(raw) > difyCodeMaxOutputBytes {
+		return string(raw[:difyCodeMaxOutputBytes]), true
+	}
+	return string(raw), false
 }
 
 // difyParseJSONValue parses s as a JSON object/array, else nil.
@@ -989,10 +1027,9 @@ func (h *handlers) extractor(ctx context.Context, node workflow.Node, inputs map
 				"规则提取缺字段（"+strings.Join(missing, "、")+"）且模型未配置完整，无法用模型提取",
 				"在设置页配置模型，或补充 config.patterns 正则"), nil
 		}
-		system := "你是参数提取器。从文本中提取指定字段，只输出一个 JSON 对象，键为字段名，" +
-			"提取不到的字段不要出现在 JSON 里。不要输出任何其他文字。"
+		system := prompt.Get("node-extractor.md")
 		user := "字段：" + strings.Join(missing, "、") + "\n\n文本：\n" + difyTruncRunes(text, 8000)
-		raw, err := h.app.llm.Chat(ctx, system, user, h.app.llm.Settings().MaxOutputTokens)
+		raw, err := h.chatWithLease(ctx, "workflow-"+node.ID, system, user, h.app.llm.Settings().MaxOutputTokens)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -1132,9 +1169,6 @@ func difyResolveWorkspacePath(root, p string) (string, error) {
 	if strings.ContainsRune(p, '\x00') {
 		return "", fmt.Errorf("path contains NUL")
 	}
-	if filepath.IsAbs(p) || difyIsWindowsAbs(p) {
-		return "", fmt.Errorf("absolute paths are not allowed: %q", p)
-	}
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return "", err
@@ -1142,7 +1176,12 @@ func difyResolveWorkspacePath(root, p string) (string, error) {
 	if real, err := filepath.EvalSymlinks(absRoot); err == nil {
 		absRoot = real
 	}
-	joined := filepath.Join(absRoot, filepath.Clean(p))
+	joined := ""
+	if filepath.IsAbs(p) || difyIsWindowsAbs(p) {
+		joined = filepath.Clean(p)
+	} else {
+		joined = filepath.Join(absRoot, filepath.Clean(p))
+	}
 	if !difyWithin(absRoot, joined) {
 		return "", fmt.Errorf("path escapes workspace: %q", p)
 	}
@@ -1166,6 +1205,10 @@ func difyIsWindowsAbs(p string) bool {
 }
 
 func difyWithin(root, path string) bool {
+	if strings.EqualFold(path, root) ||
+		strings.HasPrefix(strings.ToLower(path), strings.ToLower(root)+string(filepath.Separator)) {
+		return true
+	}
 	if path == root {
 		return true
 	}

@@ -74,6 +74,14 @@ type Server struct {
 
 	limitMu  sync.Mutex
 	attempts map[string]*loginAttempt
+
+	agentTokenMu sync.Mutex
+	agentToken   string
+
+	// approvalDecideMu serializes approval decisions end-to-end
+	// (engine + scheduler + task) so concurrent approve/reject
+	// cannot both succeed (P2-10).
+	approvalDecideMu sync.Mutex
 }
 
 // New creates a Server. If no password is set yet it ensures the
@@ -87,6 +95,9 @@ func New(cfg *config.Config, store *state.Store, sched *scheduler.Scheduler, llm
 	}
 	if err := ensureSetupCode(dataDir); err != nil && log != nil {
 		log.Error("setup_code_failed", "err", err.Error())
+	}
+	if _, err := s.ensureAgentToken(); err != nil && log != nil {
+		log.Error("agent_token_failed", "err", err.Error())
 	}
 	return s
 }
@@ -112,6 +123,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/settings/browser", s.requireAuth(s.handleGetBrowserSettings))
 	mux.HandleFunc("PUT /api/settings/browser", s.requireAuth(s.handlePutBrowserSettings))
 	mux.HandleFunc("POST /api/settings/browser", s.requireAuth(s.handlePutBrowserSettings))
+	mux.HandleFunc("GET /api/settings/agent-token", s.requireAuth(s.handleGetAgentToken))
+	mux.HandleFunc("POST /api/settings/agent-token/rotate", s.requireAuth(s.handleRotateAgentToken))
 	mux.HandleFunc("GET /api/capabilities", s.requireAuth(s.handleCapabilities))
 	mux.HandleFunc("GET /api/browser/status", s.requireAuth(s.handleBrowserStatus))
 	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.handleMetrics))
@@ -203,6 +216,22 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !HasPassword(s.dataDir) {
 			writeErr(w, http.StatusForbidden, "setup_required", "尚未设置密码，请先完成初始化设置")
+			return
+		}
+		// Scoped agent token (P0-1): allowlisted operation
+		// endpoints only, fail-closed for everything else —
+		// including when an owner cookie rides along.
+		if presentedAgentToken(r) != "" {
+			if !s.isAgentRequest(r) {
+				writeErr(w, http.StatusUnauthorized, "bad_agent_token", "agent token 不正确")
+				return
+			}
+			if !agentAllowed(r.Method, r.URL.Path) {
+				writeErr(w, http.StatusForbidden, "agent_token_scope",
+					"agent token 无权调用此接口（审批决定/权限设置/能力批准/设置类只能由主人会话操作）")
+				return
+			}
+			next(w, r)
 			return
 		}
 		if !s.sessionValid(r) {
@@ -415,6 +444,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.checkLoginRate(w, r) {
 		return
 	}
+	// Password first, second factor second (P2-1): verifying TOTP
+	// or a recovery code before the password gave attackers an
+	// independent oracle and let them burn the owner's code with a
+	// wrong password. The second factor is only consumed after
+	// the password has passed.
+	af, err := readAuthFile(s.dataDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "auth_unavailable", "无法读取密码文件")
+		return
+	}
+	s.authMu.Lock()
+	ok := len(body.Password) <= maxPasswordLen && verifyPassword(body.Password, af.PasswordHash)
+	s.authMu.Unlock()
+	if !ok {
+		s.recordLoginFail(r)
+		s.inc("auth_failures_total", map[string]string{"kind": "login"})
+		s.logWarn("login_failed", "ip", clientIP(r))
+		writeErr(w, http.StatusUnauthorized, "bad_credentials", "凭据不正确")
+		return
+	}
 	// Remote access requires an enrolled second factor (fail-closed).
 	if s.isRemoteRequest(r) {
 		d := s.dep()
@@ -423,40 +472,24 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 				"远程访问必须先在本机注册 TOTP 第二因素")
 			return
 		}
-		code := body.TOTP
-		if code == "" {
+		if body.TOTP == "" {
 			writeErr(w, http.StatusUnauthorized, "twofa_code_required", "请输入 TOTP 验证码")
 			return
 		}
-		if err := d.TwoFA.Verify(code); err != nil {
+		if err := d.TwoFA.Verify(body.TOTP); err != nil {
 			s.recordLoginFail(r)
-			writeErr(w, http.StatusUnauthorized, "bad_twofa_code", "TOTP 验证码不正确或已用过")
+			writeErr(w, http.StatusUnauthorized, "bad_credentials", "凭据不正确")
 			return
 		}
 	} else if body.Recovery != "" {
 		// Recovery codes are local-only.
 		if d := s.dep(); d.TwoFA != nil {
 			if err := d.TwoFA.UseRecovery(body.Recovery, true); err != nil {
-				writeErr(w, http.StatusUnauthorized, "bad_recovery_code", "恢复码不正确")
+				s.recordLoginFail(r)
+				writeErr(w, http.StatusUnauthorized, "bad_credentials", "凭据不正确")
 				return
 			}
 		}
-	}
-	af, err := readAuthFile(s.dataDir)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "auth_unavailable", "无法读取密码文件")
-		return
-	}
-	// Serialized: at most one 16MiB argon2id verification at a time.
-	s.authMu.Lock()
-	ok := len(body.Password) <= maxPasswordLen && verifyPassword(body.Password, af.PasswordHash)
-	s.authMu.Unlock()
-	if !ok {
-		s.recordLoginFail(r)
-		s.inc("auth_failures_total", map[string]string{"kind": "login"})
-		s.logWarn("login_failed", "ip", clientIP(r))
-		writeErr(w, http.StatusUnauthorized, "bad_password", "密码不正确")
-		return
 	}
 	s.recordLoginSuccess(r)
 	s.inc("auth_success_total", map[string]string{"kind": "login"})
@@ -848,8 +881,10 @@ func workflowDTOWithRuns(wf *state.Workflow, runs []*state.NodeRun) map[string]a
 		return nil
 	}
 	runStatus := map[string]string{}
-	for _, run := range runs {
+	latestRun := map[string]*state.NodeRun{}
+	for _, run := range runs { // NodeRuns is chronological: last wins
 		runStatus[run.NodeID] = string(run.Status)
+		latestRun[run.NodeID] = run
 	}
 	nodes := make([]any, 0, len(wf.Nodes))
 	edges := make([]any, 0)
@@ -870,7 +905,7 @@ func workflowDTOWithRuns(wf *state.Workflow, runs []*state.NodeRun) map[string]a
 		}
 		x, _ := n.Config["x"].(float64)
 		y, _ := n.Config["y"].(float64)
-		nodes = append(nodes, map[string]any{
+		nodeDTO := map[string]any{
 			"id": n.ID, "type": string(n.Type), "preset": n.Preset,
 			"role": n.Role, "goal": n.Goal, "name": name, "objective": objective,
 			"x": x, "y": y, "status": firstNonEmptyStr(runStatus[n.ID], "queued"),
@@ -878,15 +913,74 @@ func workflowDTOWithRuns(wf *state.Workflow, runs []*state.NodeRun) map[string]a
 			"permissions": n.Permissions, "success_criteria": n.SuccessCriteria,
 			"timeout_ms": n.TimeoutMs, "side_effect": string(n.SideEffect),
 			"depends_on": n.DependsOn, "idempotency_key": n.IdempotencyKey,
-		})
+		}
+		// exposed: missing in config means true; explicit false hides.
+		exposed := true
+		if v, ok := n.Config["exposed"].(bool); ok {
+			exposed = v
+		}
+		nodeDTO["exposed"] = exposed
+		// Failure identity on every node DTO (empty when healthy)
+		// so the canvas/detail never has to dig into runs.
+		nodeDTO["error_code"] = ""
+		nodeDTO["error_message"] = ""
+		nodeDTO["next_hint"] = ""
+		if run := latestRun[n.ID]; run != nil && run.Output != nil {
+			nodeDTO["next_hint"] = run.Output.NextHint
+			if run.Output.Error != nil {
+				nodeDTO["error_code"] = run.Output.Error.Code
+				nodeDTO["error_message"] = run.Output.Error.Message
+			}
+			if nodeDTO["error_code"] == "" {
+				nodeDTO["error_code"] = dataString(run.Output.Data, "error_code")
+			}
+			if nodeDTO["error_message"] == "" {
+				nodeDTO["error_message"] = dataString(run.Output.Data, "error")
+			}
+			if nodeDTO["error_message"] == "" &&
+				(run.Status == state.NodeStatusFailed || run.Status == state.NodeStatusUnknown) {
+				nodeDTO["error_message"] = run.Output.Summary
+			}
+			nodeDTO["reasoning"] = dataString(run.Output.Data, "reasoning", "thinking")
+			nodeDTO["content"] = dataString(run.Output.Data, "content", "output", "raw")
+			nodeDTO["output"] = dataString(run.Output.Data, "output", "content", "raw")
+		}
+		if run := latestRun[n.ID]; run != nil && nodeDTO["error_code"] == "" && run.ErrorCode != "" {
+			nodeDTO["error_code"] = run.ErrorCode
+		}
+		// Run timing for the canvas params panel (elapsed is shown
+		// there only, never inside the node card).
+		if run := latestRun[n.ID]; run != nil {
+			if run.StartedAt != nil {
+				nodeDTO["started_at"] = run.StartedAt.Format(time.RFC3339)
+			}
+			if run.FinishedAt != nil {
+				nodeDTO["finished_at"] = run.FinishedAt.Format(time.RFC3339)
+			}
+			if run.StartedAt != nil && run.FinishedAt != nil {
+				nodeDTO["duration_ms"] = run.FinishedAt.Sub(*run.StartedAt).Milliseconds()
+			}
+		}
+		nodes = append(nodes, nodeDTO)
 		for _, dep := range n.DependsOn {
 			edges = append(edges, map[string]any{"from": dep, "to": n.ID, "kind": "envelope"})
 		}
 	}
+	// Task-center fields ride along so canvas and task list agree.
+	agg := workflowTaskDTO(wf, runs)
 	return map[string]any{
 		"id": wf.ID, "title": wf.Title, "name": wf.Title, "template": wf.Template,
-		"status": string(wf.Status),
-		"nodes":  nodes, "edges": edges,
+		"status": string(wf.Status), "kind": "workflow", "workflow_id": wf.ID,
+		"progress": agg["progress"], "progress_label": agg["progress_label"],
+		"error": agg["error"], "error_code": agg["error_code"],
+		"error_message": agg["error_message"], "next_hint": agg["next_hint"],
+		"output": agg["output"], "content": agg["content"],
+		"reasoning": agg["reasoning"], "summary": agg["summary"],
+		"started_at": agg["started_at"], "finished_at": agg["finished_at"],
+		"duration_ms": agg["duration_ms"], "tokens_used": agg["tokens_used"],
+		"node_count": agg["node_count"], "nodes_done": agg["nodes_done"],
+		"nodes_failed": agg["nodes_failed"], "current_node": agg["current_node"],
+		"nodes": nodes, "edges": edges,
 		"created_at": wf.CreatedAt.Format(time.RFC3339),
 		"updated_at": wf.UpdatedAt.Format(time.RFC3339),
 	}
@@ -899,7 +993,14 @@ func nodeRunDTO(run *state.NodeRun) map[string]any {
 	dto := map[string]any{
 		"run_id": run.RunID, "workflow_id": run.WorkflowID, "node_id": run.NodeID,
 		"attempt": run.Attempt, "status": string(run.Status),
-		"error_code": run.ErrorCode, "side_effect_state": run.SideEffectState,
+		"error_code": run.ErrorCode, "error_message": "", "next_hint": "",
+		"reasoning": "", "content": "", "output_text": "",
+		"side_effect_state": run.SideEffectState,
+	}
+	if run.StartedAt != nil && run.FinishedAt != nil {
+		dto["duration_ms"] = run.FinishedAt.Sub(*run.StartedAt).Milliseconds()
+	} else {
+		dto["duration_ms"] = durationMs(run.StartedAt, run.FinishedAt)
 	}
 	if run.StartedAt != nil {
 		dto["started_at"] = run.StartedAt.Format(time.RFC3339)
@@ -915,7 +1016,22 @@ func nodeRunDTO(run *state.NodeRun) map[string]any {
 		}
 		if run.Output.Error != nil {
 			out["error"] = map[string]any{"code": run.Output.Error.Code, "message": run.Output.Error.Message}
+			if dto["error_code"] == "" {
+				dto["error_code"] = run.Output.Error.Code
+			}
+			dto["error_message"] = run.Output.Error.Message
 		}
+		if dto["error_code"] == "" {
+			dto["error_code"] = dataString(run.Output.Data, "error_code")
+		}
+		if dto["error_message"] == "" {
+			dto["error_message"] = dataString(run.Output.Data, "error")
+		}
+		dto["next_hint"] = run.Output.NextHint
+		dto["reasoning"] = dataString(run.Output.Data, "reasoning", "thinking")
+		dto["content"] = dataString(run.Output.Data, "content", "output", "raw")
+		dto["output_text"] = dataString(run.Output.Data, "output", "content", "raw")
+		dto["tokens_used"] = tokensFromData(run.Output.Data)
 		dto["output"] = out
 	}
 	return dto

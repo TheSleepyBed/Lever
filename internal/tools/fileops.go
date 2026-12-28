@@ -93,12 +93,17 @@ func (r *Runner) resolveNew(p string) (string, error) {
 	if p == "" || strings.ContainsRune(p, '\x00') {
 		return "", fmt.Errorf("path is empty or contains NUL")
 	}
-	if filepath.IsAbs(p) || isWindowsAbs(p) {
-		return "", fmt.Errorf("absolute paths are not allowed: %q", p)
-	}
 	clean := filepath.Clean(p)
-	joined := filepath.Join(r.workspace, clean)
-	if !within(r.workspace, joined) {
+	joined := ""
+	if filepath.IsAbs(p) || isWindowsAbs(p) {
+		joined = clean
+		if !r.withinAny(joined) {
+			return "", fmt.Errorf("absolute path outside workspace: %q (needs approval/whitelist for this path)", p)
+		}
+	} else {
+		joined = filepath.Join(r.workspace, clean)
+	}
+	if !r.withinAny(joined) {
 		return "", fmt.Errorf("path escapes workspace: %q", p)
 	}
 	// The parent may not exist yet (write creates it). Resolve the
@@ -109,7 +114,7 @@ func (r *Runner) resolveNew(p string) (string, error) {
 	for {
 		realAncestor, err := filepath.EvalSymlinks(ancestor)
 		if err == nil {
-			if !within(r.workspace, realAncestor) {
+			if !r.withinAny(realAncestor) {
 				return "", fmt.Errorf("path escapes workspace via symlink: %q", p)
 			}
 			parts := append([]string{realAncestor}, tail...)
@@ -237,7 +242,19 @@ func (f *FileOps) fileMove(inputs map[string]any) *state.Envelope {
 	if rawPlan, ok := inputs["plan"]; ok {
 		plan, ok := rawPlan.([]any)
 		if !ok {
+			if typed, tok := rawPlan.([]map[string]any); tok {
+				plan = make([]any, len(typed))
+				for i, m := range typed {
+					plan[i] = m
+				}
+				ok = true
+			}
+		}
+		if !ok {
 			return failed("invalid_input", "plan must be an array of {from,to}", "")
+		}
+		if len(plan) == 0 {
+			return failed("invalid_input", "plan is empty: model produced no moves", "check plan node output data.moves")
 		}
 		if len(plan) > MaxWalkEntries {
 			return failed("too_large", "plan exceeds entry cap", "")
@@ -315,20 +332,33 @@ func (f *FileOps) fileCopy(inputs map[string]any) *state.Envelope {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return failed("mkdir_failed", err.Error(), "")
 	}
+	if st, err := os.Lstat(dest); err == nil && st.IsDir() {
+		return failed("already_exists", fmt.Sprintf("destination %q is a directory", to), "")
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return failed("open_failed", err.Error(), "")
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	// Temp file + rename (like file_write): if dest is a symlink,
+	// rename replaces the link itself instead of following it and
+	// truncating a target outside the workspace (P1-4).
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".copy-*")
 	if err != nil {
 		return failed("write_failed", err.Error(), "")
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
 		return failed("copy_failed", err.Error(), "")
 	}
-	if err := out.Close(); err != nil {
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return failed("copy_failed", err.Error(), "")
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		os.Remove(tmpName)
 		return failed("copy_failed", err.Error(), "")
 	}
 	a := f.artifact(dest)

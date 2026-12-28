@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"lever/prompt"
 	"lever/internal/acp"
 	"lever/internal/storage"
 	"lever/internal/task"
@@ -33,6 +34,13 @@ type ACPExecutor struct {
 	// system prompt + user prompt and returns model text. Tool
 	// use is unavailable in this mode and the envelope says so.
 	DirectChat func(ctx context.Context, system, user string) (string, error)
+	// DirectChatStream is DirectChat with a live stream sink
+	// (kind message|thought|tool). Preferred when set.
+	DirectChatStream func(ctx context.Context, system, user string, sink func(kind, text string)) (string, error)
+	// StreamSink receives coalesced sub-agent stream output for
+	// the task centre (kind message|thought|tool). Wired by the
+	// daemon to durable task events; nil disables recording.
+	StreamSink func(taskID, kind, text string)
 	// DSHAvailable reports whether a dsh executable is
 	// currently discoverable; checked per task so installing /
 	// fixing the path switches back automatically.
@@ -61,6 +69,102 @@ func (e *ACPExecutor) LastUsageJSON() string {
 	return e.lastUsage
 }
 
+// attachSubAgentData records what the sub-agent actually produced
+// on the envelope Data so task detail can show reasoning/content/
+// output and the failure cause, instead of only a truncated
+// summary. Existing Data keys from the model envelope win.
+func attachSubAgentData(env task.Envelope, text, reasoning string) task.Envelope {
+	if env.Data == nil {
+		env.Data = map[string]any{}
+	}
+	set := func(k, v string) {
+		if v == "" {
+			return
+		}
+		if _, ok := env.Data[k]; !ok {
+			env.Data[k] = truncate(v, 60000)
+		}
+	}
+	set("content", text)
+	set("output", text)
+	set("raw", text)
+	set("reasoning", reasoning)
+	if env.Status == task.EnvelopeFailed {
+		if _, ok := env.Data["error_code"]; !ok {
+			env.Data["error_code"] = "subagent_failed"
+		}
+		set("error", env.Summary)
+	}
+	return env
+}
+
+func failedWithCode(code, summary, hint string) task.Envelope {
+	env := task.Failed(summary, hint)
+	env.Data = map[string]any{"error_code": code, "error": summary}
+	return env
+}
+
+// streamCoalescer batches token-level deltas into durable-event
+// sized chunks (flush at 2KiB, on kind switch, after 500ms, or
+// on close) so the task centre can show live output without a
+// database row per token.
+type streamCoalescer struct {
+	mu     sync.Mutex
+	sink   func(kind, text string)
+	kind   string
+	buf    strings.Builder
+	last   time.Time
+	closed bool
+}
+
+func (c *streamCoalescer) add(kind, text string) {
+	if c == nil || c.sink == nil || text == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if c.kind != "" && c.kind != kind {
+		c.flushLocked()
+	}
+	c.kind = kind
+	c.buf.WriteString(text)
+	if c.buf.Len() >= 2048 || time.Since(c.last) > 500*time.Millisecond {
+		c.flushLocked()
+	}
+}
+
+func (c *streamCoalescer) flushLocked() {
+	if c.buf.Len() == 0 {
+		return
+	}
+	c.sink(c.kind, c.buf.String())
+	c.buf.Reset()
+	c.last = time.Now()
+}
+
+func (c *streamCoalescer) close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.flushLocked()
+	c.closed = true
+}
+
+func (e *ACPExecutor) coalescerFor(taskID string) *streamCoalescer {
+	if e.StreamSink == nil {
+		return nil
+	}
+	return &streamCoalescer{
+		sink: func(kind, text string) { e.StreamSink(taskID, kind, text) },
+		last: time.Now(),
+	}
+}
+
 func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.RolePreset) (task.Envelope, error) {
 	if preset.PermissionLevel > e.AutoMaxLevel && !t.Approved {
 		return task.Envelope{}, &task.NeedsApprovalError{Request: task.ApprovalRequest{
@@ -73,17 +177,30 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 		return e.executeDirect(ctx, t, preset)
 	}
 	prompt := buildSubAgentPrompt(t, preset)
+	stream := e.coalescerFor(t.ID)
+	defer stream.close()
 	run := e.runTask
 	if run == nil {
-		run = e.Client.RunTask
+		if stream != nil {
+			run = func(ctx context.Context, cwd, prompt string) (*acp.Result, error) {
+				return e.Client.RunTaskObserved(ctx, cwd, prompt, stream.add)
+			}
+		} else {
+			run = e.Client.RunTask
+		}
 	}
 	// One retry on a transient failure, in a fresh session
-	// (RunTask always creates one): a single dsh crash, endpoint
-	// 5xx/tunnel blip, or empty completion used to fail the whole
-	// task outright. Non-transient errors (bad cwd, unknown model
-	// option, approval — handled above) still fail immediately,
-	// ctx cancellation never retries, and dsh_not_found still
-	// degrades to provider-direct instead of retrying.
+	// (RunTask always creates one) — but ONLY for read-only
+	// roles. For write-capable roles (writer/coder/operator) a
+	// transient error or empty reply cannot prove the first
+	// attempt did not already write files / run commands before
+	// the tunnel dropped; auto-retrying would repeat those side
+	// effects in a fresh context. Those fail visibly for a human
+	// to check and re-dispatch. Non-transient errors (bad cwd,
+	// unknown model option, approval — handled above) fail
+	// immediately, ctx cancellation never retries, and
+	// dsh_not_found still degrades to provider-direct (no tools,
+	// provably nothing executed).
 	for attempt := 0; ; attempt++ {
 		res, err := run(ctx, e.WorkspaceDir, prompt)
 		if err == nil && res != nil {
@@ -93,7 +210,7 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 				e.mu.Unlock()
 			}
 			if strings.TrimSpace(res.Text) != "" {
-				return ParseSubAgentEnvelope(res.Text), nil
+				return attachSubAgentData(ParseSubAgentEnvelope(res.Text), res.Text, res.Reasoning), nil
 			}
 		}
 		if ctx.Err() != nil {
@@ -108,14 +225,29 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 			}
 		}
 		empty := err == nil // ran, but produced no text at all
-		if attempt == 0 && (empty || isTransientACPError(err)) {
+		if attempt == 0 && readOnlyRole(preset) && (empty || isTransientACPError(err)) {
+			stream.add("tool", "（瞬时失败，换新会话重试一次）\n")
+			stream.close()
+			stream = e.coalescerFor(t.ID)
+			defer stream.close()
 			if !e.waitRetry(ctx) {
 				return task.Envelope{}, ctx.Err()
 			}
 			continue
 		}
 		if empty {
-			return ParseSubAgentEnvelope(""), nil
+			reasoning := ""
+			if res != nil {
+				reasoning = res.Reasoning
+			}
+			note := "空回复，未自动重试（写角色副作用不确定）"
+			if readOnlyRole(preset) {
+				note = "空回复，已重试一次"
+			}
+			env := failedWithCode("subagent_no_output",
+				"子 Agent 已启动但无输出（"+note+"）",
+				"人工核对副作用后可缩小任务重新派发；检查模型是否把预算耗在思考上")
+			return attachSubAgentData(env, "", reasoning), nil
 		}
 		// Structured ACP errors become failed envelopes with an
 		// actionable hint, not crashes.
@@ -131,8 +263,24 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 				hint = "检查 config.toml 的 workspace_dir 是否存在且可写（相对路径会按启动目录解析为绝对路径）"
 			}
 		}
-		return task.Failed("子 Agent 执行失败："+truncate(err.Error(), 400), hint), nil
+		code := "subagent_error"
+		if ae != nil && ae.Code != "" {
+			code = ae.Code
+		}
+		env := failedWithCode(code, "子 Agent 执行失败："+truncate(err.Error(), 4000), hint)
+		return env, nil
 	}
+}
+
+// readOnlyRole reports whether the preset cannot mutate anything
+// (no file_write / shell), making a fresh-session retry safe.
+func readOnlyRole(p task.RolePreset) bool {
+	for _, t := range p.Tools {
+		if t == "file_write" || t == "shell" || t == "run_command" {
+			return false
+		}
+	}
+	return true
 }
 
 // waitRetry sleeps the retry delay, returning false if ctx ended
@@ -187,27 +335,35 @@ func isTransientACPError(err error) bool {
 // why tool actions did not happen. Without a configured model
 // it fails with an actionable hint, never a bare dsh error.
 func (e *ACPExecutor) executeDirect(ctx context.Context, t *storage.Task, preset task.RolePreset) (task.Envelope, error) {
-	if e.DirectChat == nil {
-		return task.Failed("dsh 未找到且模型直连未配置",
+	stream := e.coalescerFor(t.ID)
+	defer stream.close()
+	if e.DirectChat == nil && e.DirectChatStream == nil {
+		return failedWithCode("subagent_not_started",
+			"子 Agent 未启动：dsh 未找到且模型直连未配置",
 			"在设置页填模型 API（base_url/model_name），或在环境检测页填 dsh 路径/下载 dsh"), nil
 	}
-	system := preset.SystemPrompt +
-		"\n\n当前为降级直连模式：DeepSeek Harness 未就绪，你没有工具、不能读写文件、不能派发子任务，只能基于对话内容回答。需要工具才能完成的部分请在 summary 中明确说明受限，不要假装已执行。"
-	user := "任务目标：\n" + t.Objective
-	if strings.TrimSpace(t.Context) != "" {
-		user += "\n\n上下文：\n" + t.Context
+	system := preset.SystemPrompt + "\n\n" + prompt.Get("subagent-direct.md")
+	user := subAgentUserText(t)
+	var raw string
+	var err error
+	if e.DirectChatStream != nil {
+		var sink func(kind, text string)
+		if stream != nil {
+			sink = stream.add
+		}
+		raw, err = e.DirectChatStream(ctx, system, user, sink)
+	} else {
+		raw, err = e.DirectChat(ctx, system, user)
 	}
-	user += "\n\n完成后只输出一个 JSON 对象作为最终答复，不要输出其他文字：" +
-		`{"status":"ok|failed|needs_approval","summary":"一句话总结","artifacts":[],"next_hint":""}`
-	raw, err := e.DirectChat(ctx, system, user)
 	if err != nil {
 		if ctx.Err() != nil {
 			return task.Envelope{}, ctx.Err()
 		}
-		return task.Failed("模型直连调用失败："+truncate(err.Error(), 400),
+		return failedWithCode("provider_error",
+			"模型直连调用失败："+truncate(err.Error(), 4000),
 			"检查设置页模型 API 与本地模型/隧道是否开启"), nil
 	}
-	env := ParseSubAgentEnvelope(raw)
+	env := attachSubAgentData(ParseSubAgentEnvelope(raw), raw, "")
 	if env.Status == task.EnvelopeOK {
 		env.NextHint = strings.TrimSpace("降级直连模式（dsh 未就绪，无工具）；装好/填好 dsh 路径后自动切回子 agent。" + env.NextHint)
 	}
@@ -215,19 +371,29 @@ func (e *ACPExecutor) executeDirect(ctx context.Context, t *storage.Task, preset
 }
 
 func buildSubAgentPrompt(t *storage.Task, preset task.RolePreset) string {
-	var b strings.Builder
-	b.WriteString(preset.SystemPrompt)
-	b.WriteString("\n\n可用工具白名单：")
-	b.WriteString(strings.Join(preset.Tools, ", "))
-	b.WriteString("。不要调用白名单外工具，不要派发子任务。\n\n任务目标：\n")
-	b.WriteString(t.Objective)
-	if strings.TrimSpace(t.Context) != "" {
-		b.WriteString("\n\n上下文：\n")
-		b.WriteString(t.Context)
+	return prompt.Render("subagent-task.md", map[string]string{
+		"role_prompt":   preset.SystemPrompt,
+		"tools":         strings.Join(preset.Tools, ", "),
+		"objective":     t.Objective,
+		"context_block": contextBlock(t),
+	})
+}
+
+func contextBlock(t *storage.Task) string {
+	if strings.TrimSpace(t.Context) == "" {
+		return ""
 	}
-	b.WriteString("\n\n完成后只输出一个 JSON 对象作为最终答复，不要输出其他文字：")
-	b.WriteString(`{"status":"ok|failed|needs_approval","summary":"一句话总结","artifacts":["文件路径"],"next_hint":""}`)
-	return b.String()
+	return "\n上下文：\n" + t.Context + "\n"
+}
+
+// subAgentUserText is the direct-mode user turn: objective +
+// context + envelope contract (the role/direct prompts ride in
+// the system turn there).
+func subAgentUserText(t *storage.Task) string {
+	user := "任务目标：\n" + t.Objective + contextBlock(t)
+	user += "\n完成后只输出一个 JSON 对象作为最终答复，不要输出其他文字：" +
+		`{"status":"ok|failed|needs_approval","summary":"一句话总结","artifacts":[],"next_hint":""}`
+	return user
 }
 
 // ParseSubAgentEnvelope extracts the envelope JSON from sub-agent
@@ -246,13 +412,14 @@ func ParseSubAgentEnvelope(text string) task.Envelope {
 				}
 				// JSON envelope with an invented status: fail
 				// closed, never reinterpret as a plain-text success.
-				return task.Failed("子 Agent 返回了无法识别的结果状态："+truncate(env.Status, 40),
+				return failedWithCode("subagent_bad_envelope",
+					"子 Agent 返回了无法识别的结果状态："+truncate(env.Status, 40),
 					"可重新派发并要求严格信封格式")
 			}
 		}
 	}
 	if trimmed == "" {
-		return task.Failed("子 Agent 无输出", "可缩小任务后重试")
+		return failedWithCode("subagent_no_output", "子 Agent 无输出", "可缩小任务后重试")
 	}
 	// Plain-text answer: treat as summary only if it looks like a
 	// completed report (non-trivial length); short fragments fail.

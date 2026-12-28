@@ -87,8 +87,12 @@ type Usage struct {
 }
 
 type Result struct {
-	SessionID  string
-	Text       string
+	SessionID string
+	Text      string
+	// Reasoning is the agent_thought_chunk stream, kept separate
+	// from Text so task detail can show thinking vs answer.
+	// Empty when dsh/the model exposes no thought chunks.
+	Reasoning  string
 	StopReason string
 	Usage      Usage
 }
@@ -97,12 +101,21 @@ type Client struct {
 	opts Options
 	log  obs.Logger
 
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	contained procContainment
+	stdin     io.WriteCloser
+	// poisoned holds session IDs whose turn could not be
+	// confirmed cancelled (dsh was killed instead) plus discarded
+	// one-shot sessions: late chunks for them are dropped, never
+	// resurrecting a builder (R04-01). Cleared when a new session
+	// reuses the ID or a new dsh generation starts.
+	poisoned map[string]bool
 	nextID   int64
 	pending  map[int64]chan rpcMessage
 	sessions map[string]*strings.Builder
+	observers map[string]func(kind, text string)
+	thoughts map[string]*strings.Builder
 	usage    map[string]Usage
 	closed   bool
 	// ready is true only after initialize completed for the
@@ -133,6 +146,11 @@ type startAttempt struct {
 // Reader loop tolerates lines up to this bound and fails pending
 // calls past it. A var so tests can shrink it.
 var maxACPLineBytes = 64 << 20
+
+// cancelConfirmTimeout bounds how long Prompt waits for dsh to
+// confirm session/cancel before killing the dsh process tree
+// (R04-01). A var so tests can shrink it.
+var cancelConfirmTimeout = 5 * time.Second
 
 type rpcMessage struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -168,7 +186,9 @@ func New(opts Options) *Client {
 	}
 	return &Client{opts: opts, log: obs.OrNop(opts.Logger),
 		pending: map[int64]chan rpcMessage{}, sessions: map[string]*strings.Builder{},
-		usage: map[string]Usage{}}
+		poisoned: map[string]bool{},
+		thoughts: map[string]*strings.Builder{},
+		usage:    map[string]Usage{}}
 }
 
 // SetPath updates the explicit dsh path (manual entry in the
@@ -246,13 +266,15 @@ func (c *Client) startLocked(ctx context.Context) error {
 	// before the new generation registers its own pending calls,
 	// so the old generation's late exit handlers (identity-checked
 	// in processExited) can never fail the new one's.
-	if c.cmd != nil && c.cmd.Process != nil && !c.exited {
-		_ = c.cmd.Process.Kill()
+	if c.cmd != nil && !c.exited {
+		c.killTreeLocked()
 	}
 	c.failPendingLocked(errCode("dsh_exit", "dsh process restarting"))
-	c.cmd, c.stdin, c.exited, c.closed, c.ready = nil, nil, false, false, false
+	c.cmd, c.contained, c.stdin, c.exited, c.closed, c.ready = nil, nil, nil, false, false, false
 	c.sessions = map[string]*strings.Builder{}
+	c.thoughts = map[string]*strings.Builder{}
 	c.usage = map[string]Usage{}
+	c.poisoned = map[string]bool{}
 	argv := c.opts.Command
 	if len(argv) == 0 {
 		path := DiscoverPath(c.opts.Path)
@@ -297,19 +319,24 @@ func (c *Client) startLocked(ctx context.Context) error {
 	} else {
 		cmd.Stderr = stderrBuf
 	}
-	if err := cmd.Start(); err != nil {
+	// Contained start (Unix process group / Windows Job Object)
+	// so killing dsh kills its whole tree — a dsh.cmd -> node
+	// orphan would keep holding the model (R04-08).
+	contained, err := startContained(cmd)
+	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) || os.IsNotExist(err) {
 			return errCode("dsh_not_found", "cannot start %s: %v", argv[0], err)
 		}
 		return errCode("dsh_exit", "cannot start %s: %v", argv[0], err)
 	}
-	c.cmd, c.stdin, c.closed, c.exited, c.ready = cmd, stdin, false, false, false
+	c.cmd, c.contained, c.stdin, c.closed, c.exited, c.ready = cmd, contained, stdin, false, false, false
 	c.pid = cmd.Process.Pid
 	c.done = make(chan struct{})
 	done := c.done
 	go c.readLoop(stdout, cmd, stderrBuf)
 	go func() {
 		_ = cmd.Wait()
+		contained.cleanup()
 		// Mark exited + fail pending before closing done, so a
 		// Close() waiter that wakes on done never observes a
 		// process that still looks alive with hanging calls.
@@ -367,6 +394,30 @@ func (c *Client) Done() <-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.done
+}
+
+// killTreeLocked kills the current dsh process tree. Caller
+// holds c.mu. Falls back to a direct kill if containment is
+// somehow absent.
+func (c *Client) killTreeLocked() {
+	if c.contained != nil {
+		_ = c.contained.killTree()
+	} else if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+}
+
+// killCurrentTree kills the current generation's process tree
+// without holding c.mu during the kill.
+func (c *Client) killCurrentTree() {
+	c.mu.Lock()
+	contained, cmd := c.contained, c.cmd
+	c.mu.Unlock()
+	if contained != nil {
+		_ = contained.killTree()
+	} else if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
 }
 
 // absPath returns the cleaned absolute form of p ("" stays "").
@@ -584,10 +635,19 @@ func (c *Client) newSessionOnce(ctx context.Context, cwd, provider, model string
 	}
 	c.mu.Lock()
 	c.sessions[res.SessionID] = &strings.Builder{}
+	delete(c.poisoned, res.SessionID) // ID reuse by a fresh session
 	c.mu.Unlock()
 	if _, err := c.Call(ctx, "session/set_config_option", map[string]any{
 		"sessionId": res.SessionID, "configId": "model", "value": value,
 	}); err != nil {
+		c.mu.Lock()
+		delete(c.sessions, res.SessionID)
+		delete(c.thoughts, res.SessionID)
+		if c.poisoned == nil {
+			c.poisoned = map[string]bool{}
+		}
+		c.poisoned[res.SessionID] = true
+		c.mu.Unlock()
 		// Advertised yet rejected (catalog changed under us):
 		// same stale-catalog signature, same one-restart retry.
 		if strings.Contains(err.Error(), "unknown model option") {
@@ -618,8 +678,25 @@ func (c *Client) SetRestartHook(restart func(ctx context.Context) error) {
 }
 
 // Prompt sends one prompt and waits for completion, collecting
-// streamed agent text. ctx cancellation sends session/cancel.
+// streamed agent text. ctx cancellation sends session/cancel and
+// waits for the pending prompt call to truly end before
+// returning: the caller releases the single-model lease on our
+// return, so returning while the old turn may still be
+// generating would let two turns hit the local model at once
+// (R04-01, the serial-lease hard rule). If dsh does not confirm
+// the cancel within cancelConfirmTimeout, the session is
+// poisoned and the dsh process tree is killed; killing it trips
+// the supervisor's crash-restart (supervised mode) or the next
+// Start respawns it (lazy mode). Prompt returns only after the
+// pending call ended AND the process exited.
 func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*Result, error) {
+	c.mu.Lock()
+	poisoned := c.poisoned[sessionID]
+	c.mu.Unlock()
+	if poisoned {
+		return nil, errCode("session_poisoned",
+			"session %s was poisoned by an unconfirmed cancel; create a fresh session", sessionID)
+	}
 	type outcome struct {
 		raw json.RawMessage
 		err error
@@ -636,13 +713,50 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*Result, e
 	select {
 	case <-ctx.Done():
 		c.Cancel(sessionID)
-		// Give dsh a bounded moment to acknowledge the cancel so
-		// the next task does not race a still-running turn.
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+			// Cancel confirmed: the turn is over.
+			return nil, errCode("cancelled", "prompt cancelled: %v", ctx.Err())
+		case <-time.After(cancelConfirmTimeout):
 		}
-		return nil, errCode("cancelled", "prompt cancelled: %v", ctx.Err())
+		// Unconfirmed: poison the session and kill dsh. Do not
+		// return (and so do not let the caller release the model
+		// lease) until the pending call ended and the process
+		// is confirmed exited; re-kill periodically in case the
+		// first kill raced a respawn.
+		c.mu.Lock()
+		if c.poisoned == nil {
+			c.poisoned = map[string]bool{}
+		}
+		c.poisoned[sessionID] = true
+		procDone := c.done
+		c.mu.Unlock()
+		c.log.Warn("acp_cancel_unconfirmed_killing_dsh",
+			"session", sessionID, "timeout", cancelConfirmTimeout.String())
+		c.killCurrentTree()
+		for {
+			select {
+			case <-done:
+				goto pendingEnded
+			case <-time.After(5 * time.Second):
+				c.killCurrentTree()
+			}
+		}
+	pendingEnded:
+		if procDone != nil {
+			for {
+				select {
+				case <-procDone:
+					goto processExited
+				case <-time.After(5 * time.Second):
+					c.killCurrentTree()
+				}
+			}
+		}
+	processExited:
+		return nil, errCode("cancelled",
+			"prompt cancelled: %v (dsh did not confirm cancel within %s; session poisoned and dsh process tree killed, supervisor will restart it)",
+			ctx.Err(), cancelConfirmTimeout)
 	case out := <-done:
 		if out.err != nil {
 			return nil, out.err
@@ -658,6 +772,10 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*Result, e
 	textOut := ""
 	if b := c.sessions[sessionID]; b != nil {
 		textOut = b.String()
+	}
+	reasoningOut := ""
+	if b := c.thoughts[sessionID]; b != nil {
+		reasoningOut = b.String()
 	}
 	usage := parseUsage(res.Usage)
 	if u, ok := c.usage[sessionID]; ok {
@@ -675,7 +793,7 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*Result, e
 	}
 	c.mu.Unlock()
 	return &Result{
-		SessionID: sessionID, Text: textOut,
+		SessionID: sessionID, Text: textOut, Reasoning: reasoningOut,
 		StopReason: res.StopReason, Usage: usage,
 	}, nil
 }
@@ -683,6 +801,14 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*Result, e
 // RunTask is the one-shot path: new session, prompt, discard
 // session (context destroyed). Used by the task executor.
 func (c *Client) RunTask(ctx context.Context, cwd, prompt string) (*Result, error) {
+	return c.RunTaskObserved(ctx, cwd, prompt, nil)
+}
+
+// RunTaskObserved is RunTask plus a live stream observer: kind is
+// "message" | "thought" | "tool", text is the delta (tool lines
+// are human-readable). The observer is called from the read loop
+// and must not block for long.
+func (c *Client) RunTaskObserved(ctx context.Context, cwd, prompt string, observe func(kind, text string)) (*Result, error) {
 	if err := c.Start(ctx); err != nil {
 		return nil, err
 	}
@@ -690,10 +816,26 @@ func (c *Client) RunTask(ctx context.Context, cwd, prompt string) (*Result, erro
 	if err != nil {
 		return nil, err
 	}
+	if observe != nil {
+		c.mu.Lock()
+		if c.observers == nil {
+			c.observers = map[string]func(kind, text string){}
+		}
+		c.observers[sid] = observe
+		c.mu.Unlock()
+	}
 	defer func() {
 		c.mu.Lock()
 		delete(c.sessions, sid)
+		delete(c.thoughts, sid)
 		delete(c.usage, sid)
+		delete(c.observers, sid)
+		if c.poisoned == nil {
+			c.poisoned = map[string]bool{}
+		}
+		// Tombstone: a late chunk must not resurrect a builder
+		// for this discarded one-shot session (R04-01).
+		c.poisoned[sid] = true
 		c.mu.Unlock()
 	}()
 	return c.Prompt(ctx, sid, prompt)
@@ -709,7 +851,7 @@ func (c *Client) Cancel(sessionID string) {
 // call repeatedly and concurrently with a crash.
 func (c *Client) Close() error {
 	c.mu.Lock()
-	cmd, stdin, done := c.cmd, c.stdin, c.done
+	cmd, stdin, done, contained := c.cmd, c.stdin, c.done, c.contained
 	c.closed = true
 	c.ready = false
 	c.mu.Unlock()
@@ -727,7 +869,9 @@ func (c *Client) Close() error {
 		case <-time.After(3 * time.Second):
 		}
 	}
-	if cmd.Process != nil {
+	if contained != nil {
+		_ = contained.killTree()
+	} else if cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
 	if done != nil {
@@ -752,17 +896,16 @@ func (c *Client) killLocked() {
 		c.ready = false
 		return
 	}
-	cmd, stdin := c.cmd, c.stdin
+	_, stdin := c.cmd, c.stdin
 	c.closed = true
 	c.ready = false
+	c.killTreeLocked()
 	c.cmd = nil
+	c.contained = nil
 	c.stdin = nil
 	c.exited = true
 	if stdin != nil {
 		stdin.Close()
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
 	}
 	c.failPendingLocked(errCode("dsh_exit", "dsh process terminated"))
 }
@@ -889,9 +1032,12 @@ func (c *Client) processExited(cmd *exec.Cmd, err error) {
 	}
 	c.exited = true
 	c.ready = false
+	contained := c.contained
 	c.failPendingLocked(err)
 	c.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
+	if contained != nil {
+		_ = contained.killTree()
+	} else if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
 }
@@ -996,8 +1142,17 @@ func (c *Client) handleUpdate(params json.RawMessage) {
 	if err := json.Unmarshal(params, &u); err != nil {
 		return
 	}
+	c.mu.Lock()
+	poisoned := c.poisoned[u.SessionID]
+	c.mu.Unlock()
+	if poisoned {
+		return // late chunk for a poisoned/discarded session
+	}
 	if u.Update.SessionUpdate == "usage_update" {
 		c.mu.Lock()
+		if c.usage == nil {
+			c.usage = map[string]Usage{}
+		}
 		c.usage[u.SessionID] = Usage{
 			InputTokens: u.Update.Used, TotalTokens: u.Update.Used,
 			ContextSize: u.Update.Size,
@@ -1005,20 +1160,99 @@ func (c *Client) handleUpdate(params json.RawMessage) {
 		c.mu.Unlock()
 		return
 	}
-	if u.Update.SessionUpdate != "agent_message_chunk" || u.Update.Content.Text == "" {
+	// Tool/plan updates: surface what the sub-agent is doing to
+	// the stream observer as human-readable lines.
+	if u.Update.SessionUpdate == "tool_call" || u.Update.SessionUpdate == "tool_call_update" ||
+		u.Update.SessionUpdate == "plan" {
+		c.mu.Lock()
+		observe := c.observers[u.SessionID]
+		c.mu.Unlock()
+		if observe != nil {
+			if line := toolUpdateLine(params); line != "" {
+				observe("tool", line)
+			}
+		}
+		return
+	}
+	if u.Update.Content.Text == "" ||
+		(u.Update.SessionUpdate != "agent_message_chunk" &&
+			u.Update.SessionUpdate != "agent_thought_chunk") {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	b := c.sessions[u.SessionID]
+	if c.sessions == nil {
+		c.sessions = map[string]*strings.Builder{}
+	}
+	store := c.sessions
+	if u.Update.SessionUpdate == "agent_thought_chunk" {
+		if c.thoughts == nil {
+			c.thoughts = map[string]*strings.Builder{}
+		}
+		store = c.thoughts
+	}
+	b := store[u.SessionID]
 	if b == nil {
 		b = &strings.Builder{}
-		c.sessions[u.SessionID] = b
+		store[u.SessionID] = b
 	}
 	// Bound retained text (context economy); summaries are short.
 	if b.Len() < 256<<10 {
 		b.WriteString(u.Update.Content.Text)
 	}
+	observe := c.observers[u.SessionID]
+	c.mu.Unlock()
+	if observe != nil {
+		kind := "message"
+		if u.Update.SessionUpdate == "agent_thought_chunk" {
+			kind = "thought"
+		}
+		observe(kind, u.Update.Content.Text)
+	}
+}
+
+// toolUpdateLine renders an ACP tool_call / tool_call_update /
+// plan notification as one human-readable line for the task
+// stream (what the sub-agent is doing, not just what it says).
+func toolUpdateLine(params json.RawMessage) string {
+	var u struct {
+		Update struct {
+			SessionUpdate string `json:"sessionUpdate"`
+			Title         string `json:"title"`
+			Kind          string `json:"kind"`
+			Status        string `json:"status"`
+			Entries       []struct {
+				Content string `json:"content"`
+				Status  string `json:"status"`
+			} `json:"entries"`
+		} `json:"update"`
+	}
+	if err := json.Unmarshal(params, &u); err != nil {
+		return ""
+	}
+	if u.Update.SessionUpdate == "plan" {
+		var parts []string
+		for _, e := range u.Update.Entries {
+			if e.Content != "" {
+				parts = append(parts, e.Content+"（"+e.Status+"）")
+			}
+		}
+		if len(parts) == 0 {
+			return ""
+		}
+		return "计划：" + truncate(strings.Join(parts, "；"), 500) + "\n"
+	}
+	title := u.Update.Title
+	if title == "" {
+		title = u.Update.Kind
+	}
+	if title == "" {
+		return ""
+	}
+	line := "工具：" + title
+	if u.Update.Status != "" {
+		line += "（" + u.Update.Status + "）"
+	}
+	return truncate(line, 500) + "\n"
 }
 
 func parseUsage(raw json.RawMessage) Usage {

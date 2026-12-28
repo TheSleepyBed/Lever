@@ -41,9 +41,51 @@ const (
 // Runner executes built-in tool presets inside one workspace.
 type Runner struct {
 	workspace string // absolute, symlink-resolved; "" if initErr != nil
-	initErr   error
-	log       obs.Logger
-	metrics   *obs.Metrics
+	// allowedRoots are extra absolute roots outside the workspace
+	// the human explicitly approved / whitelisted (v0.24). Empty
+	// by default: outside paths stay rejected.
+	allowedRoots []string
+	allowAny     bool // full-access mode only
+	initErr      error
+	log          obs.Logger
+	metrics      *obs.Metrics
+}
+
+// WithAllowedRoots returns a clone confined to workspace + roots
+// (or anywhere when allowAny, full-access mode). Roots are
+// symlink-resolved when they exist.
+func (r *Runner) WithAllowedRoots(roots []string, allowAny bool) *Runner {
+	c := *r
+	c.allowAny = allowAny
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+		c.allowedRoots = append(c.allowedRoots, filepath.Clean(abs))
+	}
+	return &c
+}
+
+func (r *Runner) withinAny(path string) bool {
+	if r.allowAny {
+		return true
+	}
+	if within(r.workspace, path) {
+		return true
+	}
+	for _, root := range r.allowedRoots {
+		if within(root, path) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewRunner resolves workspace to its real absolute path. It never
@@ -147,18 +189,25 @@ func (r *Runner) resolve(p string) (string, error) {
 	if strings.ContainsRune(p, '\x00') {
 		return "", fmt.Errorf("path contains NUL")
 	}
+	joined := ""
 	if filepath.IsAbs(p) || isWindowsAbs(p) {
-		return "", fmt.Errorf("absolute paths are not allowed: %q", p)
+		// Absolute paths INSIDE the workspace are allowed (v0.23
+		// real-device bug); outside still rejected.
+		joined = filepath.Clean(p)
+		if !r.withinAny(joined) {
+			return "", fmt.Errorf("absolute path outside workspace: %q (needs approval/whitelist for this path)", p)
+		}
+	} else {
+		joined = filepath.Join(r.workspace, filepath.Clean(p))
 	}
-	joined := filepath.Join(r.workspace, filepath.Clean(p))
-	if !within(r.workspace, joined) {
+	if !r.withinAny(joined) {
 		return "", fmt.Errorf("path escapes workspace: %q", p)
 	}
 	real, err := filepath.EvalSymlinks(joined)
 	if err != nil {
 		return "", err
 	}
-	if !within(r.workspace, real) {
+	if !r.withinAny(real) {
 		return "", fmt.Errorf("path escapes workspace via symlink: %q", p)
 	}
 	return real, nil
@@ -181,6 +230,10 @@ func isASCIILetter(b byte) bool {
 // within reports whether path is root itself or inside root.
 // Both must be absolute and cleaned.
 func within(root, path string) bool {
+	if strings.EqualFold(path, root) ||
+		strings.HasPrefix(strings.ToLower(path), strings.ToLower(root)+string(filepath.Separator)) {
+		return true
+	}
 	if path == root {
 		return true
 	}
@@ -194,6 +247,9 @@ func within(root, path string) bool {
 // relToWorkspace renders an absolute in-workspace path as a
 // slash-separated relative path for envelopes/artifacts.
 func (r *Runner) relToWorkspace(abs string) string {
+	if !within(r.workspace, abs) {
+		return filepath.ToSlash(abs) // approved outside root: keep absolute
+	}
 	rel, err := filepath.Rel(r.workspace, abs)
 	if err != nil {
 		return abs

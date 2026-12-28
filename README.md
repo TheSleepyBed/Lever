@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
-Current release: **v0.16** — see [RELEASE_NOTES.md](RELEASE_NOTES.md).
+Current release: **v0.30** — see [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 Lever lets a capability-limited local model complete complex work under strict
 resource limits, through reliable tool calling, task decomposition, state
@@ -16,18 +16,23 @@ This repository contains the full source code:
 
 - `cmd/agent/` — daemon entry point (single Go binary)
 - `internal/` — Go control plane: scheduler, single-model serial lease,
-  approvals (fail-closed), workflow DAG engine (28 node types), knowledge
+  approvals (fail-closed), workflow DAG engine (28 built-in node types + custom nodes), knowledge
   base / Wiki, browser tools, Skills-MCP registry, state and security
 - `frontend-src/` — Vue 3 + Vue Flow web UI source (`npm run build` rebuilds
   `frontend/dist`, which is embedded into the Go binary)
-- `templates/` — built-in workflow templates (JSON recipes)
+- `templates/` — 13 built-in workflow templates (JSON recipes); templates
+  needing extra capabilities (dsh, a non-bundled skill, SearXNG) say so
+  in the first line of their description
 - `dsh/` — DeepSeek Harness integration (profile template, collaboration MCP)
 - `deploy/` — SearXNG deployment (Docker and native variants)
 - `docs/` — design and feature documents
 
 Prebuilt packages are published on the
 [Releases page](https://github.com/TheSleepyBed/Lever/releases):
-`lever-windows.zip` and `lever-linux.zip`.
+`lever-windows-v0.30.zip` and `lever-linux-v0.30.zip`
+(versioned file names, single top-level `Lever/` folder; built by
+`scripts/package.sh` / `scripts/package.ps1`, which assert that no
+runtime data, secrets, node_modules or screenshots enter the package).
 
 ## Architecture
 
@@ -68,12 +73,12 @@ lever-windows.exe -config config.toml    # Windows
 Open `http://127.0.0.1:8787`. On first run, use the one-time code in
 `data/setup-code.txt` plus a new password to initialize login.
 
-Build from source: Go 1.24+ (`go build ./cmd/agent`) and Node for the
+Build from source: Go 1.23+ (see `go.mod`) (`go build ./cmd/agent`) and Node for the
 frontend (`cd frontend-src && npm install && npm run build`).
 
 ## Highlights
 
-- 28 workflow node types in 6 categories, loop / condition-loop containers,
+- 28 built-in workflow node types in 6 categories, plus custom nodes, loop / condition-loop containers,
   timers, cron triggers, prompt stacking, dispatch (one disposable subagent
   per iteration), saved recipes library, import/export with secret stripping.
 - Chat center: Markdown + LaTeX rendering, code blocks with copy, quote

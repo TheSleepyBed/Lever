@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -39,6 +40,9 @@ const (
 	maxZipTotalBytes   = 50 << 20
 	// capability import bodies carry base64 zip payloads.
 	maxCapabilityBodyBytes = 32 << 20
+	// Wall-clock budget for unpacking one package; past it the
+	// import fails explicitly instead of hanging the handler.
+	zipUnpackTimeout = 30 * time.Second
 )
 
 type zipEntryData struct {
@@ -56,6 +60,7 @@ type zipPackage struct {
 }
 
 func decodeCapabilityBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Minute))
 	r.Body = http.MaxBytesReader(w, r.Body, maxCapabilityBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_json", "请求体不是合法 JSON 或超过大小上限")
@@ -100,12 +105,17 @@ func extractCapabilityZip(kind, b64 string) (*zipPackage, error) {
 		return string(b)
 	}
 	var total uint64
+	var actualTotal uint64
+	deadline := time.Now().Add(zipUnpackTimeout)
 	type entry struct {
 		name string
 		data []byte
 	}
 	var entries []entry
 	for _, f := range zr.File {
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("zip_import_timeout: zip 解压超过 %s 时限，已拒绝整包（请减小包体积或拆分导入）", zipUnpackTimeout)
+		}
 		name := strings.ReplaceAll(decodeText([]byte(f.Name)), "\\", "/")
 		if strings.HasSuffix(name, "/") {
 			continue // directory entry
@@ -145,6 +155,10 @@ func extractCapabilityZip(kind, b64 string) (*zipPackage, error) {
 		rc.Close()
 		if err != nil || len(data) > maxZipEntryBytes {
 			return nil, fmt.Errorf("zip 内文件 %q 读取失败或超限", clean)
+		}
+		actualTotal += uint64(len(data))
+		if actualTotal > maxZipTotalBytes {
+			return nil, fmt.Errorf("zip 实际解压总大小超过 %dMB 上限（疑似 zip 炸弹），已拒绝整包", maxZipTotalBytes>>20)
 		}
 		entries = append(entries, entry{clean, data})
 		pkg.Entries = append(pkg.Entries, zipEntryData{clean, data})

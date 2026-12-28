@@ -10,10 +10,12 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -92,9 +94,13 @@ type Server struct {
 	Config       ServerConfig `json:"config"`
 	Hash         string       `json:"hash"`
 	ApprovedHash string       `json:"approved_hash,omitempty"`
-	Status       Status       `json:"status"`
-	Restarts     int          `json:"restarts"`
-	LastError    string       `json:"last_error,omitempty"`
+	// ApprovedPackageHash is the canonical managed-package
+	// content hash captured at approval (zip-imported servers);
+	// start/sync re-compute and compare (R04-03).
+	ApprovedPackageHash string `json:"approved_package_hash,omitempty"`
+	Status              Status `json:"status"`
+	Restarts            int    `json:"restarts"`
+	LastError           string `json:"last_error,omitempty"`
 }
 
 // Tool is one tool advertised by a server. Description is untrusted
@@ -225,7 +231,11 @@ func (m *Manager) Update(cfg ServerConfig) (*Server, error) {
 	return srv, nil
 }
 
-// Approve locks approval onto the current config hash.
+// Approve locks approval onto the current config hash. For a
+// zip-imported server it also captures the managed package's
+// content hash, so later tampering with the extracted files is
+// detected at start/sync (R04-03); a package that cannot be
+// hashed cannot be approved.
 func (m *Manager) Approve(name string) (*Server, error) {
 	srv, exists, err := m.store.Get(name)
 	if err != nil {
@@ -234,12 +244,76 @@ func (m *Manager) Approve(name string) (*Server, error) {
 	if !exists {
 		return nil, fmt.Errorf("mcp: server %s is not registered", name)
 	}
+	if srv.Config.PackageHash != "" {
+		if srv.Config.Cwd == "" {
+			return nil, fmt.Errorf("mcp: server %s has a package hash but no managed dir; refusing to approve", name)
+		}
+		sum, marker, err := hashManagedPackage(srv.Config.Cwd)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: server %s package cannot be verified, refusing to approve: %w", name, err)
+		}
+		if marker.PackageHash != srv.Config.PackageHash {
+			return nil, fmt.Errorf("mcp: server %s package marker hash %s does not match registered package hash %s; refusing to approve", name, marker.PackageHash, srv.Config.PackageHash)
+		}
+		srv.ApprovedPackageHash = sum
+	} else {
+		srv.ApprovedPackageHash = ""
+	}
 	srv.Status = StatusApproved
 	srv.ApprovedHash = srv.Hash
 	if err := m.store.Put(srv); err != nil {
 		return nil, err
 	}
 	return srv, nil
+}
+
+// VerifyPackage re-computes the managed package content hash and
+// compares it with the baseline captured at approval. On any
+// mismatch — including a missing baseline on a server approved
+// before this check existed — the server is marked needs_review,
+// any running process is stopped, and an error is returned.
+// Non-package servers (no PackageHash) verify trivially. Called
+// before start (approvedServer) and before dsh mount sync, since
+// dsh launches mounted servers itself, bypassing startProc.
+func (m *Manager) VerifyPackage(name string) error {
+	srv, exists, err := m.store.Get(name)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("mcp: server %s is not registered", name)
+	}
+	return m.verifyPackage(srv)
+}
+
+func (m *Manager) verifyPackage(srv *Server) error {
+	if srv.Config.PackageHash == "" {
+		return nil
+	}
+	fail := func(format string, args ...any) error {
+		srv.Status = StatusNeedsReview
+		srv.LastError = fmt.Sprintf(format, args...)
+		_ = m.store.Put(srv)
+		m.stopProc(srv.Config.Name)
+		return fmt.Errorf("mcp: server %s %s; marked needs_review, re-approve to run", srv.Config.Name, srv.LastError)
+	}
+	if srv.ApprovedPackageHash == "" {
+		return fail("was approved before package-content verification existed; package contents cannot be confirmed")
+	}
+	if srv.Config.Cwd == "" {
+		return fail("has a package hash but no managed dir")
+	}
+	sum, marker, err := hashManagedPackage(srv.Config.Cwd)
+	if err != nil {
+		return fail("package verification failed: %v", err)
+	}
+	if marker.PackageHash != srv.Config.PackageHash {
+		return fail("package marker hash changed since approval")
+	}
+	if sum != srv.ApprovedPackageHash {
+		return fail("package contents changed since approval (hash mismatch)")
+	}
+	return nil
 }
 
 // Reject marks the server rejected and stops it.
@@ -291,6 +365,9 @@ func (m *Manager) approvedServer(name string) (*Server, error) {
 	}
 	if srv.Status != StatusApproved || srv.Hash != srv.ApprovedHash {
 		return nil, fmt.Errorf("mcp: server %s is %s, not approved; refusing to start", name, srv.Status)
+	}
+	if err := m.verifyPackage(srv); err != nil {
+		return nil, err
 	}
 	return srv, nil
 }
@@ -359,12 +436,13 @@ func (m *Manager) CallTool(ctx context.Context, name, tool string, args map[stri
 // ---- stdio JSON-RPC process ----
 
 type proc struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	reader *bufio.Reader
-	mu     sync.Mutex // one request at a time per server
-	nextID int
-	done   chan struct{}
+	cmd       *exec.Cmd
+	contained procContainment
+	stdin     io.WriteCloser
+	reader    *bufio.Reader
+	mu        sync.Mutex // one request at a time per server
+	nextID    int
+	done      chan struct{}
 }
 
 func (m *Manager) stopProc(name string) {
@@ -373,7 +451,7 @@ func (m *Manager) stopProc(name string) {
 	delete(m.procs, name)
 	m.mu.Unlock()
 	if p != nil {
-		killTree(p.cmd)
+		p.kill()
 		_ = p.stdin.Close()
 		<-p.done
 	}
@@ -420,17 +498,18 @@ func startProc(cfg ServerConfig) (*proc, error) {
 	if err != nil {
 		return nil, err
 	}
-	prepareCmd(cmd)
-	if err := cmd.Start(); err != nil {
+	contained, err := startContained(cmd)
+	if err != nil {
 		return nil, fmt.Errorf("mcp: start %s: %w", cfg.Name, err)
 	}
 	p := &proc{
-		cmd: cmd, stdin: stdin,
+		cmd: cmd, contained: contained, stdin: stdin,
 		reader: bufio.NewReaderSize(stdout, 64<<10),
 		done:   make(chan struct{}),
 	}
 	go func() {
 		_ = cmd.Wait()
+		contained.cleanup()
 		close(p.done)
 	}()
 	// MCP initialize handshake.
@@ -439,11 +518,15 @@ func startProc(cfg ServerConfig) (*proc, error) {
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "lever", "version": "p1"},
 	}, 30*time.Second); err != nil {
-		killTree(cmd)
+		p.kill()
 		<-p.done
 		return nil, fmt.Errorf("mcp: %s initialize failed: %w", cfg.Name, err)
 	}
-	_ = p.notify("notifications/initialized", map[string]any{})
+	if err := p.notify("notifications/initialized", map[string]any{}); err != nil {
+		p.kill()
+		<-p.done
+		return nil, fmt.Errorf("mcp: %s initialize notify failed: %w", cfg.Name, err)
+	}
 	return p, nil
 }
 
@@ -458,9 +541,106 @@ type rpcResponse struct {
 	Method string `json:"method"` // server notification/request: skipped
 }
 
+// ErrOutcomeUnknown marks a tools/call whose request was sent but
+// whose outcome could not be confirmed (timeout/disconnect). The
+// tool may already have executed; it is never auto-resent (R04-04).
+var ErrOutcomeUnknown = errors.New("outcome_unknown")
+
+// OutcomeUnknownError is the structured form: errors.Is(err,
+// ErrOutcomeUnknown) is true and the underlying failure is kept.
+type OutcomeUnknownError struct {
+	Server string
+	Tool   string
+	Err    error
+}
+
+func (e *OutcomeUnknownError) Error() string {
+	return fmt.Sprintf("mcp: outcome_unknown: %s tool %s may already have executed (not resent): %v",
+		e.Server, e.Tool, e.Err)
+}
+func (e *OutcomeUnknownError) Is(target error) bool { return target == ErrOutcomeUnknown }
+func (e *OutcomeUnknownError) Unwrap() error        { return e.Err }
+
+// rpcServerError is a definite JSON-RPC error response: the server
+// answered, so the outcome is known and never retried.
+type rpcServerError struct {
+	code int
+	msg  string
+}
+
+func (e *rpcServerError) Error() string {
+	return fmt.Sprintf("mcp: server error %d: %s", e.code, e.msg)
+}
+
+// maxMCPLineBytes caps one JSON-RPC line from a server (R04-19):
+// an unbounded ReadBytes let a faulty/malicious server OOM the
+// daemon with a single newline-free flood. A var for tests.
+var maxMCPLineBytes = 8 << 20
+
+func readLineLimited(r *bufio.Reader, max int) ([]byte, error) {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(buf)+len(chunk) > max {
+			return nil, fmt.Errorf("mcp: server line exceeds %d bytes", max)
+		}
+		buf = append(buf, chunk...)
+		switch {
+		case err == nil:
+			return buf, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			return buf, err
+		}
+	}
+}
+
+// kill terminates the whole server process tree.
+func (p *proc) kill() {
+	if p.contained != nil {
+		_ = p.contained.killTree()
+	} else if p.cmd != nil && p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+}
+
+// writeWithDeadline writes payload to the server's stdin, killing
+// the process tree if the write blocks past the deadline (a server
+// that stops reading stdin must not wedge the caller forever,
+// R04-19). The write goroutine is abandoned only when even the
+// kill cannot unblock it; the proc is discarded by callers then.
+func (p *proc) writeWithDeadline(payload []byte, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.stdin.Write(payload)
+		done <- err
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("mcp: write to server: %w", err)
+		}
+		return nil
+	case <-timer.C:
+		p.kill()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		return fmt.Errorf("mcp: write to server timed out after %s (server not reading stdin; process killed)", timeout)
+	}
+}
+
 // request sends one JSON-RPC request and waits for its response,
-// skipping notifications. Timeout kills the process (a hung server
-// must not wedge the manager) and returns a structured error.
+// skipping notifications. Timeout kills the process tree (a hung
+// server must not wedge the manager) and returns a structured
+// error; the caller decides whether the method may be retried.
 func (p *proc) request(ctx context.Context, method string, params any, timeout time.Duration) (json.RawMessage, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -469,8 +649,8 @@ func (p *proc) request(ctx context.Context, method string, params any, timeout t
 	reqBody, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": id, "method": method, "params": params,
 	})
-	if _, err := p.stdin.Write(append(reqBody, '\n')); err != nil {
-		return nil, fmt.Errorf("mcp: write to server: %w", err)
+	if err := p.writeWithDeadline(append(reqBody, '\n'), timeout); err != nil {
+		return nil, err
 	}
 	type outcome struct {
 		raw json.RawMessage
@@ -479,24 +659,46 @@ func (p *proc) request(ctx context.Context, method string, params any, timeout t
 	ch := make(chan outcome, 1)
 	go func() {
 		for {
-			line, err := p.reader.ReadBytes('\n')
+			line, err := readLineLimited(p.reader, maxMCPLineBytes)
 			if err != nil {
-				ch <- outcome{err: fmt.Errorf("mcp: server closed connection: %w", err)}
-				return
+				if len(bytes.TrimSpace(line)) == 0 {
+					ch <- outcome{err: fmt.Errorf("mcp: server closed connection: %w", err)}
+					return
+				}
+				// Partial final line: try to parse it below,
+				// then the next read reports the close.
+				if !bytes.HasSuffix(line, []byte("\n")) {
+					// fall through to parse attempt
+				} else {
+					ch <- outcome{err: fmt.Errorf("mcp: server closed connection: %w", err)}
+					return
+				}
 			}
 			var resp rpcResponse
-			if err := json.Unmarshal(line, &resp); err != nil {
+			if uerr := json.Unmarshal(line, &resp); uerr != nil {
+				if err != nil {
+					ch <- outcome{err: fmt.Errorf("mcp: server closed connection: %w", err)}
+					return
+				}
 				continue // non-JSON noise on stdout: skip line
 			}
 			if resp.Method != "" && len(resp.ID) == 0 {
+				if err != nil {
+					ch <- outcome{err: fmt.Errorf("mcp: server closed connection: %w", err)}
+					return
+				}
 				continue // notification
 			}
 			var respID int
-			if err := json.Unmarshal(resp.ID, &respID); err != nil || respID != id {
+			if uerr := json.Unmarshal(resp.ID, &respID); uerr != nil || respID != id {
+				if err != nil {
+					ch <- outcome{err: fmt.Errorf("mcp: server closed connection: %w", err)}
+					return
+				}
 				continue
 			}
 			if resp.Error != nil {
-				ch <- outcome{err: fmt.Errorf("mcp: server error %d: %s", resp.Error.Code, resp.Error.Message)}
+				ch <- outcome{err: &rpcServerError{code: resp.Error.Code, msg: resp.Error.Message}}
 				return
 			}
 			ch <- outcome{raw: resp.Result}
@@ -507,12 +709,21 @@ func (p *proc) request(ctx context.Context, method string, params any, timeout t
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		killTree(p.cmd)
+		p.kill()
 		return nil, ctx.Err()
 	case <-timer.C:
-		killTree(p.cmd)
+		p.kill()
 		return nil, fmt.Errorf("mcp: request %s timed out after %s", method, timeout)
 	case out := <-ch:
+		if out.err != nil {
+			// Over-long line / closed connection: the process
+			// state is untrustworthy; kill the tree so no
+			// orphan keeps running.
+			var rpcErr *rpcServerError
+			if !errors.As(out.err, &rpcErr) {
+				p.kill()
+			}
+		}
 		return out.raw, out.err
 	}
 }
@@ -521,13 +732,26 @@ func (p *proc) notify(method string, params any) error {
 	body, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "method": method, "params": params,
 	})
-	_, err := p.stdin.Write(append(body, '\n'))
-	return err
+	return p.writeWithDeadline(append(body, '\n'), 10*time.Second)
 }
 
-// callWithRestartFlag retries once (or MaxRestarts) when the server
-// crashed / timed out, restarting the process. A tool-level error
-// response is not a crash and is returned as-is.
+// readOnlyMethod reports whether re-sending the method after a
+// crash/timeout is safe. tools/call is never read-only: the tool
+// may have executed before the response was lost (R04-04).
+func readOnlyMethod(method string) bool {
+	switch method {
+	case "tools/list", "prompts/list", "resources/list", "resources/read", "ping":
+		return true
+	}
+	return false
+}
+
+// callWithRestartFlag retries read-only methods once (or
+// MaxRestarts) when the server crashed / timed out, restarting the
+// process. A tools/call that was sent but not confirmed returns
+// OutcomeUnknownError and is NOT resent; only a failure to even
+// start the server (nothing sent) may retry a call. A JSON-RPC
+// error response is a definite outcome and is returned as-is.
 func (m *Manager) callWithRestartFlag(ctx context.Context, srv *Server, method string, params any) (json.RawMessage, bool, error) {
 	timeout := DefaultTimeout
 	if srv.Config.TimeoutMs > 0 {
@@ -542,6 +766,7 @@ func (m *Manager) callWithRestartFlag(ctx context.Context, srv *Server, method s
 	for attempt := 0; attempt <= maxRestarts; attempt++ {
 		p, err := m.getProc(srv)
 		if err != nil {
+			// Nothing was sent: safe to retry even tools/call.
 			lastErr = err
 			restarted = attempt > 0
 			continue
@@ -552,13 +777,24 @@ func (m *Manager) callWithRestartFlag(ctx context.Context, srv *Server, method s
 		}
 		lastErr = err
 		if ctx.Err() != nil {
+			m.stopProc(srv.Config.Name)
 			return nil, restarted, ctx.Err()
 		}
-		// Crash/timeout: drop the process, count the restart, retry.
+		var rpcErr *rpcServerError
+		if errors.As(err, &rpcErr) {
+			return nil, restarted, err
+		}
+		// Crash/timeout/disconnect after the request was sent:
+		// drop the process and count the restart.
 		m.stopProc(srv.Config.Name)
 		srv.Restarts++
 		srv.LastError = err.Error()
 		_ = m.store.Put(srv)
+		if !readOnlyMethod(method) {
+			tool, _ := params.(map[string]any)["name"].(string)
+			return nil, restarted, &OutcomeUnknownError{
+				Server: srv.Config.Name, Tool: tool, Err: err}
+		}
 		restarted = true
 	}
 	return nil, restarted, fmt.Errorf("mcp: %s %s failed after restart: %w", srv.Config.Name, method, lastErr)

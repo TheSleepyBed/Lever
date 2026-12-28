@@ -28,7 +28,7 @@ func enroll(t *testing.T) (*auth.TwoFA, string, []string) {
 	t.Helper()
 	dir := t.TempDir()
 	tf := auth.NewTwoFA(dir)
-	secret, uri, err := tf.BeginEnroll("private-agent", "owner")
+	secret, uri, err := tf.BeginEnroll("Lever", "owner")
 	if err != nil {
 		t.Fatal(err)
 	}

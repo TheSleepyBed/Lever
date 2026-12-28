@@ -9,6 +9,8 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -79,6 +81,7 @@ func normalizeNode(raw json.RawMessage, idx int) (state.Node, error) {
 	var permissions, outputs, criteria, depends []string
 	var timeoutMs int
 	var x, y float64
+	var exposed *bool
 	getField(nm, "id", &id)
 	getField(nm, "type", &typ)
 	getField(nm, "preset", &preset)
@@ -97,6 +100,7 @@ func normalizeNode(raw json.RawMessage, idx int) (state.Node, error) {
 	getField(nm, "timeoutms", &timeoutMs)
 	getField(nm, "x", &x)
 	getField(nm, "y", &y)
+	getField(nm, "exposed", &exposed)
 	if typ == "" {
 		return state.Node{}, fmt.Errorf("node %d: type is required", idx+1)
 	}
@@ -115,6 +119,15 @@ func normalizeNode(raw json.RawMessage, idx int) (state.Node, error) {
 	if x != 0 || y != 0 {
 		config["x"] = x
 		config["y"] = y
+	}
+	// exposed rides in config (state.Node has no field): missing
+	// defaults true, explicit false is preserved. Config may
+	// already carry it from a recipe round-trip; that wins when
+	// the top-level field is absent.
+	if exposed != nil {
+		config["exposed"] = *exposed
+	} else if _, ok := config["exposed"].(bool); !ok {
+		config["exposed"] = true
 	}
 	if typ == "prompt" && objective != "" {
 		// Prompt text may exceed the 500-rune goal limit; keep the
@@ -360,6 +373,12 @@ func buildWorkflow(title, templateID string, rawNodes []json.RawMessage,
 				branch = e.SourceHandle
 			}
 		}
+		// Only condition/classifier handles route; typed ports
+		// (text/envelope/...) arriving as branch would gate the
+		// downstream node on a branch value that never comes.
+		if src := nodes[byID[e.From]]; src.Type != "condition" && src.Type != "classifier" {
+			branch = ""
+		}
 		if branch != "" {
 			if nodes[to].Config == nil {
 				nodes[to].Config = map[string]any{}
@@ -411,4 +430,27 @@ func workflowToState(w *workflow.Workflow) *state.Workflow {
 	now := time.Now().UTC()
 	return &state.Workflow{ID: w.ID, Title: w.Title, Template: w.Template,
 		Status: state.WorkflowStatusDraft, Nodes: nodes, CreatedAt: now, UpdatedAt: now}
+}
+
+var paramPlaceholderRE = regexp.MustCompile(`\{\{param\.([\w-]+)\}\}`)
+
+// unresolvedParamPlaceholders lists {{param.x}} placeholders still
+// present in submitted nodes. Imported templates carry them until
+// the user fills parameters on the canvas; submitting them raw
+// would send the literal placeholder to the model, so run paths
+// reject with the missing names instead.
+func unresolvedParamPlaceholders(rawNodes []json.RawMessage) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, rn := range rawNodes {
+		for _, m := range paramPlaceholderRE.FindAllSubmatch(rn, -1) {
+			name := string(m[1])
+			if !seen[name] {
+				seen[name] = true
+				out = append(out, name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

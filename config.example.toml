@@ -1,18 +1,27 @@
+# Lever 配置示例：复制为 config.toml 后修改。所有默认值与代码
+# internal/config 的 Default() 一致（唯一真相源）；未知键/段会报错（fail-closed）。
 # 顶层键必须写在任何 [section] 之前
-data_dir = "./data"
-workspace_dir = "./workspace"
+data_dir = "data"
+workspace_dir = "workspace"
 
 [model]
-provider = "openai_compatible"
+provider = "openai-compatible"
 base_url = "http://127.0.0.1:8080/v1"
 name = ""
 request_timeout_ms = 0 # 0 = no deadline, generate until done
-max_input_tokens = 6000
+max_input_tokens = 8192
 max_output_tokens = 0 # 0 = unlimited (omit max_tokens); set >0 only to cap
 
 [dsh]
 # DeepSeek Harness（子 agent 执行体，固定版 0.3.0-rc.5）
 path = "" # 空=自动发现（PATH / data/tools/dsh / dsh/node_modules/.bin）
+version = "0.3.0-rc.5" # 固定验证版，改成其他版本会拒绝启动
+home = "" # DSH_HOME，空=<data_dir>/dsh-home
+profile = "acp"
+provider = "strata" # 写入 cordis.patch.yml 的 provider id
+api_key_env = "STRATA_API_KEY" # 只写环境变量名，绝不写 key 本身
+context_window = 131072
+collab_command = "" # 协作 MCP 命令，空=本二进制 collab-mcp 模式
 auto_start = true # 启动时自动拉起（设置页开关可改，持久化）
 max_restarts = 3 # 崩溃有限重启次数（退避 2/4/8…秒）
 # 缺失时首跑向导会询问是否下载固定版到 data/tools/dsh（校验 sha512）；
@@ -28,9 +37,9 @@ cf_origin = ""
 mode = "off"
 local_url = "http://127.0.0.1:8888"
 vps_url = ""
-timeout_ms = 8000
+timeout_ms = 10000
 retries = 1
-max_results = 8
+max_results = 10
 # env var NAMES only (never the secret itself)
 api_key_env = "SEARXNG_API_KEY"
 username = ""
@@ -57,6 +66,8 @@ allow_fake_ip = true
 no_sandbox = false
 # 浏览器代理（空=直连），如 http://127.0.0.1:7890
 proxy_url = ""
+# 额外 Chromium 启动参数（分号分隔），一般留空
+extra_args = ""
 
 [knowledge]
 # 知识库/Wiki 检索：默认纯 BM25（中文二元分词）；两个 embedding 键都填才启用
@@ -81,12 +92,23 @@ enabled = true
 interval_ms = 60000
 heal = true
 
+[approval]
+# 不高于此等级（L0-L3）的操作自动执行；更高等级等人工批准
+auto_max_level = 1
+timeout_ms = 0 # 0=无限等人工
+on_timeout = "reject" # reject | pause（超时自动批准被禁止）
+
 [limits]
 daemon_rss_hard_mb = 150
-normal_task_hard_mb = 400
+normal_task_hard_mb = 512
 max_llm_jobs = 1
 max_browser_instances = 1
 max_tool_processes = 2
+lease_ttl_ms = 60000 # 模型租约心跳过期
+heartbeat_ms = 10000
+task_timeout_ms = 0 # 0=不限
+max_queue_depth = 256
+tool_call_timeout_ms = 600000 # 协作 MCP toolCallTimeoutMs
 
 [security]
 default_deny = true

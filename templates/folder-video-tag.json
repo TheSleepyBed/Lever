@@ -1,5 +1,5 @@
 {
- "description": "主 agent 分配任务：遍历文件夹视频，每批最多 4 个派一个一次性子 agent（串行、隔离上下文）看完打标签+简短描述，子 agent 结构化结果放 data.items，主 agent 用确定性代码合并成一个 JSON 文件（不用 LLM 合并）。JSON 格式 {file,tags[],description} 可按需改模板 objective。需要 dsh 与 video-understanding 技能或 ffmpeg。",
+ "description": "【需自备：dsh 子 agent 执行体 + video-understanding 技能（或 ffmpeg）】主 agent 分配任务：遍历文件夹视频，每批最多 4 个派一个一次性子 agent（串行、隔离上下文）看完打标签+简短描述，子 agent 结构化结果放 data.items，主 agent 用确定性代码合并成一个 JSON 文件（不用 LLM 合并）。JSON 格式 {file,tags[],description} 可按需改模板 objective。需要 dsh 与 video-understanding 技能或 ffmpeg。",
  "id": "folder-video-tag",
  "keywords": [
   "视频打标签",

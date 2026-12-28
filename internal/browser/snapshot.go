@@ -121,8 +121,45 @@ func (m *Manager) Snapshot(ctx context.Context, offset, limit int) (*Snapshot, e
 	return m.snapshotLocked(ctx, offset, limit)
 }
 
+// enforceCurrentURLLocked re-validates the page the browser is
+// actually on (R04-02). On a policy violation it navigates to
+// about:blank, drops the stored snapshot, and returns the policy
+// error — no private page content is ever returned. A transient
+// DNS failure returns the error without blanking the page.
+// Caller holds mu and has ensured the browser is started.
+func (m *Manager) enforceCurrentURLLocked(ctx context.Context, action string) error {
+	var current string
+	if err := m.cdp.evaluate(ctx, m.sessionID,
+		`JSON.stringify(location.href)`, &current); err != nil {
+		return err
+	}
+	err := m.Policy().ValidateCurrentURL(ctx, current)
+	if err == nil {
+		return nil
+	}
+	var be *Error
+	if errors.As(err, &be) && be.Code != "browser_dns_failed" {
+		// Leave the violating page before reporting, so the
+		// browser does not sit on a private target and a later
+		// snapshot cannot read it.
+		_, _ = m.cdp.call(ctx, m.sessionID, "Page.navigate",
+			map[string]any{"url": "about:blank"})
+		m.snapshot = nil
+		m.appendLogLocked(ActionLogEntry{Action: "policy_block", OK: false,
+			Code: be.Code, URL: current,
+			Detail: "current URL blocked after " + action + "; navigated to about:blank"})
+		return &Error{Code: be.Code, Retryable: be.Retryable,
+			Message: "current page URL blocked after " + action +
+				" (redirect/click into a forbidden target); navigated to about:blank: " + be.Message}
+	}
+	return err
+}
+
 func (m *Manager) snapshotLocked(ctx context.Context, offset, limit int) (*Snapshot, error) {
 	if err := m.ensureStartedLocked(ctx); err != nil {
+		return nil, err
+	}
+	if err := m.enforceCurrentURLLocked(ctx, "snapshot"); err != nil {
 		return nil, err
 	}
 	var payload struct {
@@ -227,6 +264,9 @@ func (m *Manager) waitReadyLocked(ctx context.Context, timeout time.Duration) {
 
 func (m *Manager) afterActionLocked(ctx context.Context, action string, ref int) (*Snapshot, error) {
 	m.waitReadyLocked(ctx, 10*time.Second)
+	if err := m.enforceCurrentURLLocked(ctx, action); err != nil {
+		return nil, err
+	}
 	if q := checkDownloads(m.downloadDirLocked(), m.cfg.MaxDownloadBytes); len(q) > 0 {
 		m.appendLogLocked(ActionLogEntry{Action: "download_quarantine", OK: true,
 			Detail: "oversize downloads quarantined: " + strings.Join(q, ", ")})
@@ -263,6 +303,9 @@ func (m *Manager) Click(ctx context.Context, snapshotID string, ref int, approve
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureStartedLocked(ctx); err != nil {
+		return nil, err
+	}
+	if err := m.enforceCurrentURLLocked(ctx, "click"); err != nil {
 		return nil, err
 	}
 	el, err := m.resolveRefLocked(snapshotID, ref)
@@ -313,6 +356,9 @@ func (m *Manager) Type(ctx context.Context, snapshotID string, ref int, text str
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.ensureStartedLocked(ctx); err != nil {
+		return nil, err
+	}
+	if err := m.enforceCurrentURLLocked(ctx, "type"); err != nil {
 		return nil, err
 	}
 	el, err := m.resolveRefLocked(snapshotID, ref)
@@ -380,6 +426,9 @@ func (m *Manager) Press(ctx context.Context, key string) (*Snapshot, error) {
 	if err := m.ensureStartedLocked(ctx); err != nil {
 		return nil, err
 	}
+	if err := m.enforceCurrentURLLocked(ctx, "press"); err != nil {
+		return nil, err
+	}
 	for _, ev := range []string{"keyDown", "keyUp"} {
 		if _, err := m.cdp.call(ctx, m.sessionID, "Input.dispatchKeyEvent", map[string]any{
 			"type": ev, "key": key, "code": code,
@@ -408,6 +457,9 @@ func (m *Manager) Scroll(ctx context.Context, dy int) (*Snapshot, error) {
 	if err := m.ensureStartedLocked(ctx); err != nil {
 		return nil, err
 	}
+	if err := m.enforceCurrentURLLocked(ctx, "scroll"); err != nil {
+		return nil, err
+	}
 	js := fmt.Sprintf(`JSON.stringify(window.scrollBy(0, %d) || true)`, dy)
 	if err := m.cdp.evaluate(ctx, m.sessionID, js, nil); err != nil {
 		return nil, err
@@ -427,12 +479,18 @@ func (m *Manager) Wait(ctx context.Context, text string, timeout time.Duration) 
 	if err := m.ensureStartedLocked(ctx); err != nil {
 		return nil, err
 	}
+	if err := m.enforceCurrentURLLocked(ctx, "wait"); err != nil {
+		return nil, err
+	}
 	if text != "" {
 		arg, _ := json.Marshal(text)
 		js := fmt.Sprintf(`JSON.stringify(document.body && document.body.innerText.includes(%s))`, arg)
 		deadline := time.Now().Add(timeout)
 		found := false
 		for time.Now().Before(deadline) {
+			if err := m.enforceCurrentURLLocked(ctx, "wait"); err != nil {
+				return nil, err
+			}
 			var ok bool
 			if err := m.cdp.evaluate(ctx, m.sessionID, js, &ok); err == nil && ok {
 				found = true

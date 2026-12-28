@@ -31,25 +31,28 @@ const (
 // blind yes: exactly which files, which commands, and (for
 // generated code) which hash is being approved.
 type Request struct {
-	ID         string    `json:"id"`
-	WorkflowID string    `json:"workflow_id"`
-	NodeID     string    `json:"node_id"`
-	Title      string    `json:"title"`
-	Detail     string    `json:"detail,omitempty"` // what will happen, in human words
-	Risk       string    `json:"risk,omitempty"`   // L0..L4
-	Scope      string    `json:"scope,omitempty"`  // read/write/network boundary, human words
-	Files      []string  `json:"files,omitempty"`  // files that will be read/written
-	Commands   []string  `json:"commands,omitempty"`
-	Hash       string    `json:"hash,omitempty"` // sha256:... of code/config being approved
-	Role       string    `json:"role,omitempty"`
-	Budget     string    `json:"budget,omitempty"`
-	Reversible bool      `json:"reversible"`
-	Status     Status    `json:"status"`
-	CreatedAt  time.Time `json:"created_at"`
-	ExpiresAt  time.Time `json:"expires_at,omitempty"`
-	DecidedAt  time.Time `json:"decided_at,omitempty"`
-	DecidedBy  string    `json:"decided_by,omitempty"`
-	Reason     string    `json:"reason,omitempty"`
+	ID          string    `json:"id"`
+	WorkflowID  string    `json:"workflow_id"`
+	NodeID      string    `json:"node_id"`
+	Title       string    `json:"title"`
+	Detail      string    `json:"detail,omitempty"` // what will happen, in human words
+	Risk        string    `json:"risk,omitempty"`   // L0..L4
+	Scope       string    `json:"scope,omitempty"`  // read/write/network boundary, human words
+	Files       []string  `json:"files,omitempty"`  // files that will be read/written
+	Commands    []string  `json:"commands,omitempty"`
+	Hash        string    `json:"hash,omitempty"`         // sha256:... of code/config being approved
+	ContentHash string    `json:"content_hash,omitempty"` // server-computed sha256 of normalized resolved inputs+config
+	Role        string    `json:"role,omitempty"`
+	Action      string    `json:"action,omitempty"` // permission action for always-allow
+	Path        string    `json:"path,omitempty"`   // primary path for always-allow
+	Budget      string    `json:"budget,omitempty"`
+	Reversible  bool      `json:"reversible"`
+	Status      Status    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+	ExpiresAt   time.Time `json:"expires_at,omitempty"`
+	DecidedAt   time.Time `json:"decided_at,omitempty"`
+	DecidedBy   string    `json:"decided_by,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
 }
 
 // Store is the persistence interface for approval requests.
@@ -106,10 +109,14 @@ type LeaseRelease func()
 
 // Engine creates requests and waits for decisions.
 type Engine struct {
-	store   Store
-	mu      sync.Mutex
-	waiters map[string][]chan struct{} // request id -> wake channels
-	seq     int
+	store Store
+	mu    sync.Mutex
+	// decideMu serializes Create/Decide/Cancel/expire transitions
+	// so concurrent decisions cannot both succeed or overwrite
+	// each other (P2-10); the store itself is Get/Put only.
+	decideMu sync.Mutex
+	waiters  map[string][]chan struct{} // request id -> wake channels
+	seq      int
 	// DefaultTimeout applies when a request sets no expiry.
 	// <=0 means requests do not expire by default.
 	DefaultTimeout time.Duration
@@ -139,8 +146,29 @@ func (e *Engine) Create(req Request) (*Request, error) {
 		req.ID = fmt.Sprintf("apr-%d-%d", time.Now().Unix(), e.seq)
 	}
 	e.mu.Unlock()
+	e.decideMu.Lock()
+	defer e.decideMu.Unlock()
+	if existing, found, err := e.store.Get(req.ID); err == nil && found {
+		if existing.Status == StatusPending {
+			// Same deterministic id re-created while pending:
+			// refresh the card content (new blast radius) but
+			// keep original creation/expiry.
+			req.CreatedAt = existing.CreatedAt
+			req.ExpiresAt = existing.ExpiresAt
+		} else {
+			// A decided/expired/cancelled card is never
+			// resurrected by Create (P1-6/P2-10). Callers that
+			// legitimately re-run a node after rejection get a
+			// fresh card only via a new workflow/node attempt
+			// id; deterministic-id reuse returns the old card
+			// so decideApproval surfaces already-decided.
+			return existing, fmt.Errorf("approval: request %q already %s", req.ID, existing.Status)
+		}
+	}
 	req.Status = StatusPending
-	req.CreatedAt = time.Now()
+	if req.CreatedAt.IsZero() {
+		req.CreatedAt = time.Now()
+	}
 	if req.ExpiresAt.IsZero() && e.DefaultTimeout > 0 {
 		req.ExpiresAt = req.CreatedAt.Add(e.DefaultTimeout)
 	}
@@ -155,6 +183,8 @@ func (e *Engine) Create(req Request) (*Request, error) {
 // Decide records a human decision. Deciding an already-decided
 // request is an error (the first decision stands).
 func (e *Engine) Decide(id string, approved bool, by, reason string) (*Request, error) {
+	e.decideMu.Lock()
+	defer e.decideMu.Unlock()
 	req, exists, err := e.store.Get(id)
 	if err != nil {
 		return nil, err
@@ -192,6 +222,8 @@ func (e *Engine) Decide(id string, approved bool, by, reason string) (*Request, 
 
 // Cancel withdraws a pending request (workflow cancelled).
 func (e *Engine) Cancel(id string) (*Request, error) {
+	e.decideMu.Lock()
+	defer e.decideMu.Unlock()
 	req, exists, err := e.store.Get(id)
 	if err != nil {
 		return nil, err
@@ -240,12 +272,22 @@ func (e *Engine) Wait(ctx context.Context, id string, releaseLease LeaseRelease)
 		if !req.ExpiresAt.IsZero() {
 			remaining := time.Until(req.ExpiresAt)
 			if remaining <= 0 {
-				req.Status = StatusExpired
-				req.DecidedAt = time.Now()
-				req.Reason = "approval timed out (fail-closed)"
-				_ = e.store.Put(req)
-				e.wake(id)
-				e.notify(req)
+				e.decideMu.Lock()
+				cur, found, _ := e.store.Get(id)
+				if found && cur.Status == StatusPending {
+					cur.Status = StatusExpired
+					cur.DecidedAt = time.Now()
+					cur.Reason = "approval timed out (fail-closed)"
+					_ = e.store.Put(cur)
+					e.decideMu.Unlock()
+					e.wake(id)
+					e.notify(cur)
+				} else {
+					e.decideMu.Unlock()
+					if found && cur.Status == StatusApproved {
+						return true, nil
+					}
+				}
 				return false, nil
 			}
 			t := time.NewTimer(remaining)

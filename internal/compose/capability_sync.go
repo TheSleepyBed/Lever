@@ -35,6 +35,13 @@ func (a *App) syncCapabilitiesToDSH() map[string]any {
 	mcpNames := []string{}
 	skillIDs := []string{}
 	var mounts []daemon.MCPMount
+	// Verification failures (R04-03) exclude the capability from
+	// the synced set and surface in the note; they never sync
+	// silently on the strength of the registry hash alone.
+	var verifyNotes []string
+	if a.skills != nil {
+		a.skills.SetPackageBaseDir(filepath.Join(a.dataDir, "capabilities"))
+	}
 	if a.mcp != nil {
 		list, err := a.mcp.List()
 		if err != nil {
@@ -43,6 +50,13 @@ func (a *App) syncCapabilitiesToDSH() map[string]any {
 		}
 		for _, srv := range list {
 			if srv.Status == mcp.StatusApproved && a.toggles.MCPEnabled(srv.Config.Name) {
+				// dsh launches mounted servers itself, so the
+				// package-content check must happen here, not
+				// only in mcp startProc (R04-03).
+				if err := a.mcp.VerifyPackage(srv.Config.Name); err != nil {
+					verifyNotes = append(verifyNotes, err.Error())
+					continue
+				}
 				mounts = append(mounts, daemon.MCPMount{
 					Name: srv.Config.Name, Command: srv.Config.Command,
 					Args: srv.Config.Args, EnvAllowlist: srv.Config.EnvAllowlist,
@@ -65,6 +79,22 @@ func (a *App) syncCapabilitiesToDSH() map[string]any {
 		}
 		for _, sk := range list {
 			if sk.Loadable() && a.toggles.SkillEnabled(sk.Manifest.ID) {
+				// Re-verify what is about to be materialized:
+				// the stored content must hash to the approved
+				// hash, and a zip package's files must match
+				// the baseline captured at approval (R04-03).
+				content, _ := a.toggles.SkillContent(sk.Manifest.ID)
+				if _, err := a.skills.CheckLoadable(sk.Manifest.ID, []byte(content)); err != nil {
+					verifyNotes = append(verifyNotes, err.Error())
+					continue
+				}
+				pkgDir := filepath.Join(a.dataDir, "capabilities", "skill-"+sk.Manifest.ID)
+				if _, err := os.Stat(filepath.Join(pkgDir, ".lever-package.json")); err == nil {
+					if err := a.skills.VerifyPackageDir(sk.Manifest.ID, pkgDir); err != nil {
+						verifyNotes = append(verifyNotes, err.Error())
+						continue
+					}
+				}
 				skillIDs = append(skillIDs, sk.Manifest.ID)
 				entries = append(entries, skillEntry{
 					sk.Manifest.ID, sk.Manifest.Name, sk.Manifest.Version,
@@ -82,6 +112,10 @@ func (a *App) syncCapabilitiesToDSH() map[string]any {
 
 	note := "已同步到 dsh：批准+启用的 MCP 挂载进 cordis.patch.yml，Skill 物化到 dsh profile/skills/"
 	ok := true
+	if len(verifyNotes) > 0 {
+		ok = false
+		note = "能力包校验失败，已排除同步并打回复审：" + strings.Join(verifyNotes, "；")
+	}
 	consumeSig := true
 	if a.core != nil {
 		if _, err := a.core.SyncMCPMounts(mounts); err != nil {
@@ -139,7 +173,11 @@ func (a *App) syncCapabilitiesToDSH() map[string]any {
 		}
 	} else {
 		ok = false
-		note = "core 未就绪，尚未同步到 dsh"
+		if len(verifyNotes) > 0 {
+			note += "；core 未就绪，尚未同步到 dsh"
+		} else {
+			note = "core 未就绪，尚未同步到 dsh"
+		}
 	}
 	if consumeSig && ok {
 		a.mu.Lock()
@@ -153,7 +191,8 @@ func (a *App) syncCapabilitiesToDSH() map[string]any {
 
 // materializeSkill writes one skill into the dsh profile: the whole
 // managed package dir when the skill came from a zip (scripts/
-// references included), else a synthesized SKILL.md.
+// references included), else a synthesized SKILL.md. Callers must
+// have verified content/package hashes first (syncCapabilitiesToDSH).
 func (a *App) materializeSkill(dir, id, name, version, hash string, perms []string) error {
 	pkgDir := filepath.Join(a.dataDir, "capabilities", "skill-"+id)
 	if _, err := os.Stat(filepath.Join(pkgDir, ".lever-package.json")); err == nil {

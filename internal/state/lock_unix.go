@@ -8,10 +8,19 @@ import (
 	"syscall"
 )
 
-// processAlive reports whether pid exists. Signal 0 performs the
-// permission/existence check without delivering a signal; EPERM means the
-// process exists but belongs to another user.
-func processAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM) || errors.Is(err, os.ErrPermission)
+// tryLockFile takes a non-blocking exclusive flock. locked=false
+// (with nil error) means another open file description holds it.
+func tryLockFile(f *os.File) (bool, error) {
+	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return false, nil
+	}
+	return false, err
+}
+
+func unlockFile(f *os.File) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }

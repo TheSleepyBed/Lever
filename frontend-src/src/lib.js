@@ -65,16 +65,16 @@ export function portShort(port){
    A line only connects same-kind ports (envelope to envelope). */
 export const NODE_PORTS={
  llm:{inn:["text","image","file","json"],out:["text","json","envelope"]},
- dispatch:{inn:["text","file","json"],out:["text","json","envelope"]},
+ dispatch:{inn:["text","file","json","approval"],out:["text","json","envelope"]},
  skill:{inn:["text","file","json"],out:["text","json","envelope"]},
  mcp:{inn:["text","json"],out:["text","json","tool"]},
- tool:{inn:["text","json","code"],out:["text","json","tool"]},
+ tool:{inn:["text","json","code","approval"],out:["text","json","tool"]},
  search:{inn:["text"],out:["text","url","json"]},
  fetch:{inn:["url","text"],out:["text","json"]},
  browser:{inn:["url","text"],out:["text","image","json"]},
  approval:{inn:["envelope","text","file"],out:["approval","envelope"]},
  memory:{inn:["text","json","envelope"],out:["text","json"]},
- file:{inn:["text","file","json","envelope"],out:["file","text"]},
+ file:{inn:["text","file","json","envelope","approval"],out:["file","text"]},
  timer:{inn:["envelope"],out:["envelope"]},
  schedule:{inn:["envelope"],out:["envelope"]},
  prompt:{inn:["text","json"],out:["text"]},
@@ -106,20 +106,24 @@ export const TASK_ST={queued:["排队中","info"],pending:["待运行","info"],r
  completed:["已完成","ok"],succeeded:["已完成","ok"],ok:["已完成","ok"],
  failed:["失败","err"],skipped:["已跳过",""],cancelled:["已取消",""],unknown:["待确认","err"]};
 export async function api(path,opts={}){
- const r=await fetch(path,{headers:{"Content-Type":"application/json"},...opts});
+ let r
+ try{r=await fetch(path,{headers:{"Content-Type":"application/json"},...opts})}
+ catch(e){if(e?.name!=='AbortError')
+   dispatchEvent(new CustomEvent('lever:backend-down'));throw e}
+ dispatchEvent(new CustomEvent('lever:backend-up'))
  let data=null;try{data=await r.json()}catch(e){}
  return{ok:r.ok,status:r.status,data};}
 export const asList=(d,k)=>Array.isArray(d)?d:(d&&Array.isArray(d[k])?d[k]:(d&&Array.isArray(d.items)?d.items:null));
 export const DEMO={
  workflowName:"探索→改码→验证.json",
  nodes:[
-  {id:"n1",type:"llm",name:"规划拆解",x:30,y:190,status:"completed",objective:"把一句话目标拆成可派发的子任务清单",preset:"planner",exposed:true,meta:"步数 3/8 · 12s"},
-  {id:"n2",type:"search",name:"联网查资料",x:330,y:40,status:"completed",objective:"搜索 refreshToken 轮换的官方说明",preset:"researcher",exposed:false,meta:"步数 5/10 · 41s"},
-  {id:"n3",type:"browser",name:"浏览器核实",x:330,y:360,status:"running",objective:"打开文档页核对参数名（编号元素点击）",preset:"researcher",exposed:false,meta:"步数 4/12 · 正在点击 [7]"},
-  {id:"n4",type:"dispatch",name:"子 agent 代码探索",x:630,y:200,status:"completed",objective:"定位 refreshToken 的全部调用点",preset:"researcher",exposed:true,meta:"命中 14 处 · 38s"},
+  {id:"n1",type:"llm",name:"规划拆解",x:30,y:190,status:"completed",objective:"把一句话目标拆成可派发的子任务清单",preset:"planner",exposed:true,meta:"步数 3/8",duration_ms:12000},
+  {id:"n2",type:"search",name:"联网查资料",x:330,y:40,status:"completed",objective:"搜索 refreshToken 轮换的官方说明",preset:"researcher",exposed:false,meta:"步数 5/10",duration_ms:41000},
+  {id:"n3",type:"browser",name:"浏览器核实",x:330,y:360,status:"running",objective:"打开文档页核对参数名（编号元素点击）",preset:"researcher",exposed:false,meta:"步数 4/12 · 正在点击 [7]",started_at:new Date(Date.now()-65000).toISOString()},
+  {id:"n4",type:"dispatch",name:"子 agent 代码探索",x:630,y:200,status:"completed",objective:"定位 refreshToken 的全部调用点",preset:"researcher",exposed:true,meta:"命中 14 处",duration_ms:38000},
   {id:"n5",type:"approval",name:"改码前审批",x:930,y:200,status:"waiting_approval",objective:"批准后才允许写入 internal/auth/",preset:"operator",exposed:true,meta:"不占模型租约"},
   {id:"n6",type:"dispatch",name:"子 agent 改码",x:1230,y:60,status:"queued",objective:"子 agent 串行改码，主 agent 休眠等待信封",preset:"dispatch",exposed:false,meta:"排位 2"},
-  {id:"n7",type:"tool",name:"跑测试 go test",x:1230,y:350,status:"queued",objective:"确定性工具直调，不经模型",preset:"operator",exposed:false,meta:"排位 3"},
+  {id:"n7",type:"tool",name:"跑测试 go test",x:1230,y:350,status:"failed",duration_ms:8300,objective:"确定性工具直调，不经模型",preset:"operator",exposed:false,meta:"排位 3"},
   {id:"n8",type:"file",name:"产出报告",x:1530,y:205,status:"queued",objective:"汇总信封写成 Markdown 报告",preset:"writer",exposed:true,meta:"排位 4"}],
  edges:[{from:"n1",to:"n2",kind:"envelope"},{from:"n1",to:"n3",kind:"envelope"},
   {from:"n2",to:"n4",kind:"text"},{from:"n3",to:"n7",kind:"text"},
@@ -228,7 +232,7 @@ export function parseRecipeLocal(text){
   if(ids.has(id))return{err:'节点 id '+JSON.stringify(id)+' 重复，已拒绝导入'};ids.add(id)
   nodes.push({id,type:n.type,name:n.name||n.title||id,x:n.x??40+i*300,y:n.y??160,
    status:'queued',objective:n.objective||n.goal||n.config?.prompt||'',preset:n.preset||'',
-   config:n.config||{},outputs:n.outputs||undefined,exposed:!!n.exposed,meta:'',
+   config:n.config||{},outputs:n.outputs||undefined,exposed:n.exposed!==false,meta:'',error_code:n.error_code||n.error?.code||'',error_message:n.error_message||n.error?.message||'',next_hint:n.next_hint||'',
    /* template-style params live in inputs; dropping them ran the
       imported workflow on goal text alone (mirror of recipe.go) */
    ...(n.inputs&&Object.keys(n.inputs).length?{inputs:n.inputs}:{}),
@@ -241,14 +245,30 @@ export function parseRecipeLocal(text){
  for(const e of rawEdges){const from=e.from||e.source,to=e.to||e.target
   if(!ids.has(from)||!ids.has(to))return{err:'连线 '+from+' → '+to+' 指向不存在的节点，已拒绝导入'}
   if(from===to)return{err:'节点 '+from+' 不能连自己'}
-  const branch=e.branch||e.source_port
-   ||(e.sourceHandle&&e.sourceHandle!=='out'?e.sourceHandle:'')
+  /* Only condition/classifier handles are routing branches;
+     typed ports (text/envelope/...) must not become branch gates
+     or the downstream node waits forever for a branch value. */
+  const srcType=nodes.find(n=>n.id===from)?.type
+  const branch=(srcType==='condition'||srcType==='classifier')
+   ?(e.branch||e.source_port||(e.sourceHandle&&e.sourceHandle!=='out'?e.sourceHandle:'')):''
   const key=from+'→'+to+'→'+branch
   if(seen.has(key)){warnings.push('重复连线 '+from+'→'+to+' 已忽略');continue}
   seen.add(key);edges.push({from,to,kind:e.kind||'',
-   ...(branch?{branch,source_port:branch,sourceHandle:e.sourceHandle||branch}:{}),
+   ...(branch?{branch,source_port:branch}:{}),
+   ...(e.sourceHandle?{sourceHandle:e.sourceHandle}:branch?{sourceHandle:branch}:{}),
    ...(e.targetHandle?{targetHandle:e.targetHandle}:{})})}
+ /* Param definitions ride along (mirror of recipe.go): dropping
+    them left exported-then-reimported templates with literal
+    {{param.x}} placeholders and no red-frame missing marks. */
+ const params=(Array.isArray(root.params)?root.params:[])
+  .filter(p=>p&&typeof p.name==='string'&&p.name.trim())
+  .map(p=>({name:p.name,...(p.label?{label:p.label}:{}),
+   ...(p.type?{type:p.type}:{}),...(p.required?{required:true}:{}),
+   ...(p.description?{description:p.description}:{}),
+   ...(p.default!==undefined?{default:strip(p.default,'params.'+p.name+'.default')}:{}),
+   ...(Array.isArray(p.enum)?{enum:p.enum.filter(e=>typeof e==='string')}:{})}))
  return{preview:{name:root.name||root.title||'导入的配方',version:1,nodes,edges,
+  ...(params.length?{params}:{}),
   models:(root.models||[]).filter(m=>typeof m==='string'),
   dependencies:root.dependencies||[],warnings,stripped}}}
 
@@ -265,7 +285,9 @@ export function templateToCanvas(tpl){
   if(typeof v==='string')return v.replace(/\{\{param\.([\w-]+)\}\}/g,(m,name)=>{
    const p=byName[name]
    if(p&&p.default!==undefined&&p.default!==null)return String(p.default)
-   if(p?.required){(missingByNode[nodeId]??=[]).push({name,label:p.label||name})}
+   if(!p||p.required){(missingByNode[nodeId]??=[]).push({name,label:p?.label||name})
+    return m} /* keep placeholder: one fill in the params panel
+    replaces it across every node; run paths reject it until then */
    return ''})
   if(Array.isArray(v))return v.map(x=>sub(x,nodeId))
   if(v&&typeof v==='object'){const o={}
@@ -281,7 +303,7 @@ export function templateToCanvas(tpl){
     if(m.config[k]===undefined)m.config[k]=v
   return m})
  const parsed=parseRecipeLocal(JSON.stringify({version:1,
-  name:tpl?.name||tpl?.title||tpl?.id||'模板',nodes,edges:tpl?.edges||[]}))
+  name:tpl?.name||tpl?.title||tpl?.id||'模板',nodes,edges:tpl?.edges||[],params}))
  if(parsed.err)return parsed
  for(const n of parsed.preview.nodes){
   const miss=missingByNode[n.id]
@@ -289,3 +311,14 @@ export function templateToCanvas(tpl){
  parsed.preview.missingParams=parsed.preview.nodes
   .flatMap(n=>(n.missingParams||[]).map(m=>({...m,node:n.id,nodeName:n.name})))
  return parsed}
+
+/* Imported template-as-recipe: preview may carry params definitions
+   and/or literal {{param.x}} placeholders. Route through the same
+   direct-load path as templates (defaults filled, required params
+   red-framed as missingParams) instead of running placeholders.
+   Plain recipes pass through unchanged. */
+export function previewToCanvas(p){
+ if(!p||!Array.isArray(p.nodes))return{preview:p}
+ const hasPlaceholder=JSON.stringify(p.nodes).includes('{{param.')
+ if(!hasPlaceholder&&!(p.params||[]).length)return{preview:p}
+ return templateToCanvas({name:p.name,params:p.params||[],nodes:p.nodes,edges:p.edges||[]})}

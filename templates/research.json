@@ -1,5 +1,5 @@
 {
- "description": "搜索并抓取资料，模型汇总成带来源的报告，审批后落盘。",
+ "description": "【需自备：SearXNG 搜索——默认关闭，需先部署 SearXNG 并在配置/设置中开启 [search]（mode=local 或 vps），否则第一步搜索会失败】搜索并抓取资料，模型汇总成带来源的报告，审批后落盘。",
  "id": "research",
  "keywords": [
   "研究",

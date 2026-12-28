@@ -1,9 +1,37 @@
 <!-- Chat center: discuss/task modes, Markdown+LaTeX rendering,
      collapsible deep thinking, floating history rail, attachments. -->
 <script setup>
-import {ref,reactive,computed,onMounted,onUnmounted,nextTick} from 'vue'
+import {ref,reactive,computed,onMounted,onUnmounted,nextTick,watch,defineComponent,h} from 'vue'
 import {api} from '../lib.js'
 import {renderMd} from '../markdown.js'
+/* StreamMd: smooth word-reveal for streaming text. The backend
+   delivers deltas in bursts; a rAF catch-up reveals them at a
+   steady rate (proportional to backlog) so words flow instead of
+   jumping, with a blinking caret while live. Markdown renders the
+   revealed prefix; final (non-live) text shows in full at once. */
+const StreamMd=defineComponent({props:{text:{type:String,default:''},
+ live:{type:Boolean,default:false}},
+ setup(props){
+  const shown=ref(props.live?0:(props.text||'').length)
+  let raf=0
+  const tick=()=>{
+   const full=(props.text||'').length
+   if(shown.value<full){
+    shown.value=Math.min(full,shown.value+Math.max(2,Math.ceil((full-shown.value)/9)))
+    raf=requestAnimationFrame(tick)}}
+  watch(()=>props.text,(v,old)=>{
+   if(!props.live){shown.value=(v||'').length;return}
+   if(!old||!(v||'').startsWith(old.slice(0,Math.min(old.length,shown.value))))
+    shown.value=Math.min(shown.value,(v||'').length)
+   cancelAnimationFrame(raf);raf=requestAnimationFrame(tick)})
+  watch(()=>props.live,v=>{if(!v){cancelAnimationFrame(raf)
+   shown.value=(props.text||'').length}})
+  onUnmounted(()=>cancelAnimationFrame(raf))
+  return()=>{
+   const full=props.text||'',part=full.slice(0,shown.value)
+   return h('div',{class:'streammd'+(props.live?' live':'')},[
+    h('div',{class:'md',innerHTML:renderMd(part)}),
+    props.live?h('span',{class:'streamcaret','aria-hidden':'true'}):null])}}})
 const props=defineProps({demo:{type:Boolean,default:false},modelName:{type:String,default:''}})
 const emit=defineEmits(['toast','refresh'])
 const LEVELS=[['low','low · 快速'],['medium','medium · 均衡'],['high','high · 深入'],['max','max · 极致']]
@@ -35,7 +63,11 @@ const thinkStart=ref(0),thinkNow=ref(0);let thinkTimer=null
 const fmtSecs=s=>s>=60?Math.floor(s/60)+'分'+(s%60)+'秒':s+'秒'
 const thinkSecs=computed(()=>thinkStart.value?Math.max(0,Math.round((thinkNow.value-thinkStart.value)/1000)):0)
 const live=reactive({phase:'',reasoning:'',text:'',tool:'',attempt:0,message:'',
- reasoningChars:0,textChars:0,phaseAt:0,lastAt:0,open:true,taskMode:false})
+ reasoningChars:0,textChars:0,phaseAt:0,lastAt:0,open:true,taskMode:false,restored:false})
+/* 等待生成上限：只卡「等待」阶段（排队等租约/连接/等首 token/刷新后
+   恢复的等待），思考与回答流式输出中不设上限，长思考不被误杀。 */
+const WAIT_LIMIT_MS=120000
+const WAITING_PHASES=['queued','connecting','waiting_first_token','searching','']
 const PHASE_LABEL={queued:'等待模型空闲（串行租约）',searching:'智能搜索中',
  connecting:'连接模型',waiting_first_token:'等待模型首 token',
  thinking:'深度思考中',answering:'生成回答中',tool_call:'模型请求工具调用',
@@ -43,6 +75,7 @@ const PHASE_LABEL={queued:'等待模型空闲（串行租约）',searching:'智�
 const phaseSecs=computed(()=>live.phaseAt?Math.max(0,Math.round((thinkNow.value-live.phaseAt)/1000)):0)
 const silentSecs=computed(()=>live.lastAt?Math.max(0,Math.round((thinkNow.value-live.lastAt)/1000)):0)
 const liveLabel=computed(()=>{
+ if(live.restored)return'等待模型生成（刷新恢复）'
  if(live.taskMode)return'派发子 agent'
  let base=PHASE_LABEL[live.phase]||'模型生成'
  if(live.phase==='thinking'&&!opt.deepThink)base='模型生成中（思考已关，服务端仍在推理）'
@@ -59,8 +92,29 @@ const liveDetail=computed(()=>{
  return bits.join(' · ')})
 function resetLive(taskMode){Object.assign(live,{phase:taskMode?'':'queued',
  reasoning:'',text:'',tool:'',attempt:0,message:'',reasoningChars:0,textChars:0,
- phaseAt:Date.now(),lastAt:Date.now(),open:true,taskMode:!!taskMode})}
-function onLiveEvent(ev){live.lastAt=Date.now()
+ phaseAt:Date.now(),lastAt:Date.now(),open:true,taskMode:!!taskMode,restored:false})}
+/* 租约一致性：讨论模式卡在「等待模型空闲」时定期核对后端租约，
+   租约已空闲（或已被本轮 chat 持有）就清掉等待提示，状态与后端一致，
+   不再出现租约空闲却一直显示排队等待。连续两次确认才切换，防抖动。 */
+let leaseTimer=null,leaseIdleHits=0
+function stopLeaseWatch(){clearInterval(leaseTimer);leaseTimer=null;leaseIdleHits=0}
+function startLeaseWatch(){stopLeaseWatch();if(props.demo)return
+ leaseTimer=setInterval(async()=>{
+  if(!busy.value||live.taskMode||live.phase!=='queued'){leaseIdleHits=0;return}
+  if(Date.now()-live.phaseAt<4000)return
+  let r=null;try{r=await api('/api/system')}catch(e){}
+  if(!r?.ok)return
+  const holder=r.data?.lease_detail?.holder
+  const idle=holder!==undefined?!holder:(r.data?.lease==='空闲'||!r.data?.lease)
+  if(idle||holder==='chat'){if(++leaseIdleHits>=2){
+   live.phase='connecting';live.phaseAt=Date.now()
+   live.message='租约已空闲，等待模型响应';leaseIdleHits=0}}
+  else leaseIdleHits=0},4000)}
+function onLiveEvent(ev){
+ /* Heartbeats prove the connection is alive, not that the model is
+    progressing: they must not refresh the wait watchdog (P1-5). */
+ if(ev.type==='heartbeat')return
+ live.lastAt=Date.now()
  if(ev.phase&&ev.phase!==live.phase){live.phase=ev.phase;live.phaseAt=Date.now()}
  if(ev.type==='reasoning_delta'&&ev.delta)live.reasoning+=ev.delta
  if(ev.type==='text_delta'&&ev.delta)live.text+=ev.delta
@@ -70,10 +124,14 @@ function onLiveEvent(ev){live.lastAt=Date.now()
  if(ev.attempt)live.attempt=ev.attempt
  if(ev.message)live.message=ev.message
  scrollBottom()}
-function startThink(taskMode){thinkStart.value=Date.now();thinkNow.value=Date.now()
- resetLive(taskMode)
- clearInterval(thinkTimer);thinkTimer=setInterval(()=>thinkNow.value=Date.now(),250)}
-function stopThink(){clearInterval(thinkTimer);const s=thinkSecs.value;thinkStart.value=0;return s}
+function startThink(taskMode,startedAt){thinkStart.value=startedAt||Date.now()
+ thinkNow.value=Date.now();resetLive(taskMode)
+ clearInterval(thinkTimer);thinkTimer=setInterval(()=>thinkNow.value=Date.now(),250)
+ startLeaseWatch()}
+function stopThink(){clearInterval(thinkTimer);stopLeaseWatch()
+ const s=thinkSecs.value;thinkStart.value=0
+ Object.assign(live,{phase:'',message:'',tool:'',attempt:0,restored:false})
+ return s}
 const callLabel=computed(()=>opt.taskMode?'派发子 agent':opt.smartSearch?'智能搜索 · SearXNG':'模型生成')
 const modeLabel=computed(()=>opt.taskMode?'工作流任务':'讨论项目')
 const canSend=computed(()=>!busy.value&&(input.value.trim()||pending.value.some(p=>p.id||p.localUrl))
@@ -100,6 +158,19 @@ function relTime(ts){if(!ts)return''
  const y=new Date(now);y.setDate(now.getDate()-1)
  if(d.toDateString()===y.toDateString())return'昨天 '+hm
  return(d.getMonth()+1)+'月'+d.getDate()+'日'}
+/* ---- 等待生成状态持久化（刷新恢复） ----
+   发送即落盘 {sessionId,startedAt,mode,idemKey,taskId}；讨论模式刷新后
+   无法重接 SSE，恢复为等待态，超 2 分钟报错并给重试；任务模式凭
+   taskId 继续轮询后端任务（结论/思考/正文照常回填）。完成即清除。 */
+const PENDING_KEY='pa-chat-pending-v1'
+function setPending(v){if(props.demo)return
+ try{v?localStorage.setItem(PENDING_KEY,JSON.stringify(v))
+  :localStorage.removeItem(PENDING_KEY)}catch(e){}}
+function getPending(){try{return JSON.parse(localStorage.getItem(PENDING_KEY)||'null')}
+ catch(e){return null}}
+function clearPending(idemKey){const cur=getPending()
+ if(!idemKey||cur?.idemKey===idemKey)setPending(null)}
+let restoreTimer=null
 function syncActive(){const s=sessions.value.find(x=>x.id===activeId.value);if(!s)return
  const next=msgs.value.slice(-60)
  const changed=next.length!==(s.msgs||[]).length||
@@ -222,7 +293,9 @@ const isDispatchMsg=m=>!!m?.taskId&&(m.taskDispatch||/^已建任务 /.test(m.tex
 const isTaskNotice=m=>!!m&&(m.taskDispatch||m.taskNotice||isDispatchMsg(m)||
  /^任务等你审批/.test(m.text||''))
 function history(list){return (list||msgs.value)
- .filter(m=>!m.system&&!isErrorMsg(m)&&!isTaskNotice(m)).slice(-40).map(m=>({
+ .filter(m=>!m.system&&!isErrorMsg(m)&&(!isTaskNotice(m)||
+  (m.taskDone&&['completed','succeeded'].includes(m.taskStatus)&&
+   m.text&&!/^已建任务 /.test(m.text)))).slice(-40).map(m=>({
  role:m.who==='user'?'user':'assistant',
  content:(m.quote?('> '+m.quote.text.replace(/\n/g,'\n> ')+'\n\n'):'')+m.text,
  attachments:(m.attachments||[]).filter(a=>a.id).map(a=>({id:a.id}))}))}
@@ -244,29 +317,118 @@ function notifyApprovalOnce(id,sessionId){const list=sessionMsgs(sessionId);if(!
  if(appendMsg(sessionId,{who:'agent',taskId:id,taskNotice:true,
   text:'任务等你审批，去审批中心看一眼，批完结论回这里。'})){
   save();if(sessionId===activeId.value)scrollBottom()}}
-function finishTask(id,sessionId,r,st){const list=sessionMsgs(sessionId);if(!list)return
- const concluded=list.some(m=>m.taskId===id&&!isDispatchMsg(m)&&!m.taskNotice)
- list.forEach(m=>{if(m.taskId===id&&isDispatchMsg(m))m.taskDone=true})
- if(!concluded)appendMsg(sessionId,{who:'agent',taskId:id,taskDone:true,
-  text:r.data?.result?.summary||r.data?.task?.action||st})
+/* ---- 任务快照归一化：任务模式与普通模式同等显示 ----
+   后端字段（缺失优雅降级）：reasoning/content/output/error/error_code/
+   progress/duration_ms/tokens_used/kind；同时兼容旧形状
+   result.summary/next_hint、elapsed、tokens、events[].detail。 */
+const asText=v=>typeof v==='string'?v:(v==null?'':(typeof v==='number'?String(v):''))
+function errTextOf(...vals){for(const v of vals){
+  if(typeof v==='string'&&v.trim())return v
+  if(v&&typeof v==='object'&&(v.message||v.code))
+   return [v.code,v.message].filter(Boolean).join('：')}return ''}
+function outputTextOf(out){if(!out)return''
+ if(typeof out==='string')return out
+ if(typeof out==='object')return asText(out.content)||asText(out.text)||
+  asText(out.summary)||asText(out.result)||
+  (Object.keys(out).length?JSON.stringify(out,null,2):'')
+ return ''}
+function taskSnapshot(data){
+ const task=data?.task||data||{},result=data?.result||task.result||{}
+ const output=task.output??data?.output??result.output
+ const events=Array.isArray(data?.events)?data.events:[]
+ const evPick=k=>{for(let i=events.length-1;i>=0;i--){
+   const v=events[i]?.[k]??events[i]?.data?.[k]
+   if(typeof v==='string'&&v)return v}return ''}
+ const stream=data?.stream||{}
+ const reasoning=asText(stream.thought)||asText(task.reasoning)||asText(result.reasoning)||
+  asText(output?.reasoning)||evPick('reasoning')
+ const streamMsg=asText(stream.message)
+ const content=asText(task.content)||outputTextOf(output)||
+  asText(result.content)||asText(result.summary)||evPick('content')||
+  (streamMsg.trim().startsWith('{')?'':streamMsg)
+ const error=errTextOf(task.error,data?.error,output?.error,result.error)
+ const errorCode=asText(task.error_code)||asText(data?.error_code)||
+  asText(output?.error?.code)||asText(result.error?.code)||evPick('error_code')
+ let progress=task.progress??data?.progress??result.progress
+ progress=typeof progress==='number'&&isFinite(progress)
+  ?Math.round(Math.min(1,Math.max(0,progress>1?progress/100:progress))*100):null
+ const durationMs=task.duration_ms??data?.duration_ms??result.duration_ms
+ const tokensUsed=task.tokens_used??data?.tokens_used??result.tokens_used??
+  (task.tokens&&task.tokens!=='—'?task.tokens:null)
+ return{status:task.status||data?.status||'',reasoning,content,tool:asText(stream.tool),error,errorCode,
+  progress,durationMs:typeof durationMs==='number'?durationMs:null,
+  tokensUsed:tokensUsed==null||tokensUsed===''?'':String(tokensUsed),
+  kind:asText(task.kind)||asText(data?.kind),
+  action:asText(task.action),elapsed:asText(task.elapsed),
+  nextHint:asText(result.next_hint)||asText(task.next_hint),
+  event:events[0]?(events[0].kind+(events[0].detail?'：'+events[0].detail:'')):''}}
+const TASK_STATUS_LABEL={queued:'排队中（串行租约）',planning:'规划中',
+ running:'子 agent 执行中',waiting_approval:'等你审批（不占租约）',
+ completed:'已完成',succeeded:'已完成',failed:'失败',cancelled:'已取消',
+ unknown:'结果待确认，需人工核对'}
+function applyTaskSnapshot(m,snap,terminal){
+ if(snap.status)m.taskStatus=snap.status
+ if(snap.kind)m.taskKind=snap.kind
+ if(snap.action)m.taskAction=snap.action
+ if(snap.event)m.taskEvent=snap.event
+ if(snap.elapsed&&snap.elapsed!=='—')m.taskElapsed=snap.elapsed
+ if(snap.progress!=null)m.taskProgress=snap.progress
+ if(snap.durationMs!=null){m.taskDurationMs=snap.durationMs;m.thinkMs=snap.durationMs}
+ if(snap.tokensUsed)m.taskTokens=snap.tokensUsed
+ if(snap.errorCode)m.taskErrorCode=snap.errorCode
+ if(snap.reasoning){const first=!m.reasoning;m.reasoning=snap.reasoning
+  if(first&&!terminal)m.thinkOpen=true}
+ if(snap.tool)m.taskTool=snap.tool
+ if(snap.content)m.text=snap.content
+ if(snap.error)m.taskError=snap.error
+ if(snap.nextHint)m.taskNextHint=snap.nextHint}
+function finishTask(id,sessionId,r,st){
+ const list=sessionMsgs(sessionId);if(!list)return
+ const snap=taskSnapshot(r.data);snap.status=st
+ const m=list.find(x=>x.taskId===id&&isDispatchMsg(x))
+ const concluded=list.some(x=>x.taskId===id&&!isDispatchMsg(x)&&!x.taskNotice)
+ list.forEach(x=>{if(x.taskId===id&&isDispatchMsg(x))x.taskDone=true})
+ if(m&&!concluded){
+  /* 结论原地回填派发消息：深度思考（可展开）+ 正文，与普通模式一致，
+     不再另起一条只有摘要的消息；失败给完整原因 + 重试按钮。 */
+  applyTaskSnapshot(m,snap,true)
+  m.taskDone=true;m.thinkOpen=false
+  if(st==='failed'||st==='unknown'){
+   m.error=true
+   m.text='任务'+(st==='failed'?'失败':'结果待确认')+'：'+
+    (snap.error||snap.content||snap.action||st)+
+    (snap.errorCode&&!(snap.error||'').includes(snap.errorCode)
+     ?'（'+snap.errorCode+'）':'')+
+    (snap.nextHint?'\n'+snap.nextHint:'')}
+  else if(st==='cancelled'){m.error=true
+   m.text=snap.content||'任务已取消。'+(snap.error?'\n'+snap.error:'')}
+  else if(!m.text)m.text=snap.action||TASK_STATUS_LABEL[st]||st
+  if(m.taskProgress==null&&(st==='completed'||st==='succeeded'))m.taskProgress=100
+ }else if(!concluded){
+  appendMsg(sessionId,{who:'agent',taskId:id,taskDone:true,
+   reasoning:snap.reasoning,thinkOpen:false,
+   error:st==='failed'||st==='unknown'||st==='cancelled',
+   text:snap.content||snap.error||snap.action||st})}
+ {const pend=getPending();if(pend?.taskId===id)setPending(null)}
  save();if(sessionId===activeId.value)scrollBottom();emit('refresh')}
 async function pollTask(id,sessionId=activeId.value,immediate=false){
  if(!id||props.demo)return
  const key=sessionId+':'+id;if(polling.has(key))return;polling.add(key)
- let fails=0,wait=immediate?0:3000
+ let fails=0,wait=immediate?0:800
  try{while(alive){
   if(wait)await sleep(wait)
   if(!alive||!sessionMsgs(sessionId))return
   let r=null;try{r=await api('/api/tasks/'+encodeURIComponent(id))}catch(e){}
   if(!alive)return
-  const st=r?.ok?r.data?.task?.status:null
+  const st=r?.ok?(r.data?.task?.status||r.data?.status):null
   if(!st){fails++;wait=Math.min(3000*2**(fails-1),30000);continue}
-  fails=0;wait=3000
-  {const list=sessionMsgs(sessionId),m=list?.find(x=>x.taskId===id&&isDispatchMsg(x))
-   if(m){const ev=(r.data?.events||[])[0]
-    m.taskStatus=st;m.taskAction=r.data?.task?.action||''
-    m.taskEvent=ev?(ev.kind+(ev.detail?'：'+ev.detail:'')):''
-    m.taskElapsed=r.data?.task?.elapsed||'';save()}}
+  fails=0;wait=800
+  const list=sessionMsgs(sessionId),m=list?.find(x=>x.taskId===id&&isDispatchMsg(x))
+  if(m){applyTaskSnapshot(m,taskSnapshot(r.data),
+    ['completed','succeeded','failed','cancelled','unknown'].includes(st))
+   save();if(sessionId===activeId.value&&(m.reasoning||m.text)){
+    const el=scrollBox.value
+    if(el&&el.scrollHeight-el.scrollTop-el.clientHeight<160)scrollBottom()}}
   if(st==='waiting_approval'){notifyApprovalOnce(id,sessionId);continue}
   if(['completed','succeeded','failed','cancelled','unknown'].includes(st)){
    finishTask(id,sessionId,r,st);return}
@@ -281,7 +443,32 @@ function resumePendingTask(){if(props.demo)return
    m.taskDone=true;dirty=true;continue}
   cand=m;break}
  if(dirty)save()
- if(cand)pollTask(cand.taskId,activeId.value,true)}
+ if(cand){pollTask(cand.taskId,activeId.value,true);return}
+ restorePendingGeneration()}
+function restorePendingGeneration(){
+ if(props.demo||busy.value)return
+ const pend=getPending();if(!pend||pend.sessionId!==activeId.value)return
+ if(pend.mode==='task'){if(pend.taskId)pollTask(pend.taskId,activeId.value,true)
+  return}
+ /* 讨论模式：回复已落盘（pending 没来得及清）就直接清掉，不假等待。 */
+ let ui=-1;for(let i=msgs.value.length-1;i>=0;i--)
+  if(msgs.value[i].who==='user'&&msgs.value[i].idemKey===pend.idemKey){ui=i;break}
+ if(ui<0){setPending(null);return}
+ if(msgs.value.slice(ui+1).some(m=>m.who==='agent')){setPending(null);return}
+ const age=Date.now()-(pend.startedAt||Date.now())
+ const fail=()=>{clearTimeout(restoreTimer);restoreTimer=null
+  if(!busy.value||!live.restored)return
+  busy.value=false;stopThink();setPending(null)
+  msgs.value.push({who:'agent',error:true,
+   text:'出错了：等待模型生成超过 2 分钟仍无结果（刷新后无法恢复原连接）。点重试重新发送上一条提问。'})
+  save();scrollBottom()}
+ busy.value=true;startThink(false,pend.startedAt)
+ live.restored=true;live.phase='waiting_first_token'
+ live.message='已恢复刷新前的等待生成状态'
+ scrollBottom()
+ clearTimeout(restoreTimer)
+ if(age>=WAIT_LIMIT_MS)fail()
+ else restoreTimer=setTimeout(fail,WAIT_LIMIT_MS-age)}
 async function copyText(txt,ok='已复制'){try{await navigator.clipboard.writeText(txt)}
  catch(e){const ta2=document.createElement('textarea');ta2.value=txt;document.body.appendChild(ta2)
   ta2.select();document.execCommand('copy');ta2.remove()}
@@ -294,10 +481,13 @@ function quoteMsg(m){quoted.value={who:m.who,text:m.text};nextTick(()=>ta.value?
    重试时传到被重试那条用户消息为止，避免把后面的对话也塞进历史。 */
 /* 讨论模式走 SSE：逐事件更新 live 状态（阶段/reasoning/回答/工具），
    done 事件即最终结果，形状与旧 JSON 响应一致。 */
-async function streamChat(payload){
- const resp=await fetch('/api/chat',{method:'POST',
+async function streamChat(payload,signal){
+ let resp;try{resp=await fetch('/api/chat',{method:'POST',signal,
   headers:{'Content-Type':'application/json',Accept:'text/event-stream'},
-  body:JSON.stringify(payload)})
+  body:JSON.stringify(payload)})}
+ catch(e){if(e?.name!=='AbortError')
+  dispatchEvent(new CustomEvent('lever:backend-down'));throw e}
+ dispatchEvent(new CustomEvent('lever:backend-up'))
  const ct=resp.headers.get('content-type')||''
  if(!resp.ok||!ct.includes('text/event-stream')||!resp.body){
   let data=null;try{data=await resp.json()}catch(e){}
@@ -317,6 +507,7 @@ async function streamChat(payload){
  return{ok:false,status:502,data:{error:{message:'流式响应中断，未收到完成事件'}}}}
 async function dispatchSend(rawText,q,atts,taskMode,histList,idemKey){
  const text=q?('> '+q.text.replace(/\n/g,'\n> ')+'\n\n'+rawText):rawText
+ const sessionId=activeId.value
  if(props.demo){busy.value=true;startThink(taskMode)
   setTimeout(()=>{busy.value=false;const secs=stopThink()
    applyUsage(null,120,700)
@@ -328,21 +519,39 @@ async function dispatchSend(rawText,q,atts,taskMode,histList,idemKey){
       +(atts.length?' 附件路径已收到：'+atts.map(a=>a.path).join('、'):'')})
    save();scrollBottom()},700);return}
  busy.value=true;startThink(taskMode);const sendStart=Date.now()
+ setPending({sessionId,startedAt:sendStart,mode:taskMode?'task':'discuss',
+  idemKey:idemKey||'',taskId:''})
+ /* 等待超时看门狗：等待阶段（排队/连接/等首 token）累计超 2 分钟
+    且仍无首 token 即中断报错给重试——从 sendStart 起算，heartbeat
+    与阶段切换都不刷新计时（P1-5）；已进入思考/回答流则不限时。 */
+ const ctrl=new AbortController();let timedOut=false
+ const watchdog=setInterval(()=>{
+  if(WAITING_PHASES.includes(live.phase)&&!live.reasoning&&!live.text&&
+   Date.now()-sendStart>=WAIT_LIMIT_MS){
+   timedOut=true;ctrl.abort()}},1000)
  try{
   const payload={mode:taskMode?'task':'discuss',task_mode:taskMode,text,
    messages:history(histList),attachments:atts.filter(a=>a.id).map(a=>({id:a.id})),
    thinking:opt.thinking,deep_think:opt.deepThink,
    smart_search:opt.smartSearch,workspace:opt.workspace,idempotency_key:idemKey||''}
   const r=taskMode
-   ?await api('/api/chat',{method:'POST',body:JSON.stringify(payload)})
-   :await streamChat(payload)
+   ?await api('/api/chat',{method:'POST',body:JSON.stringify(payload),signal:ctrl.signal})
+   :await streamChat(payload,ctrl.signal)
+  if(timedOut)throw Object.assign(new Error('wait_timeout'),{waitTimeout:true})
   if(!r.ok){msgs.value.push({who:'agent',error:true,
-   text:'出错了：'+(r.data?.error?.message||('HTTP '+r.status))})}
+   text:'出错了：'+(errTextOf(r.data?.error)||('HTTP '+r.status))})
+   clearPending(idemKey)}
   else if(taskMode){
-   msgs.value.push({who:'agent',thinkMs:(Date.now()-sendStart),callLabel:'派发子 agent',
-    text:'已建任务 '+(r.data?.id||'')+'，串行排队中…结论回这里，任务中心可看进度。',
-    taskId:r.data?.id,taskDispatch:true})
-   emit('refresh');if(r.data?.id)pollTask(r.data.id,activeId.value)}
+   const taskId=r.data?.id||r.data?.task?.id||''
+   const m={who:'agent',callLabel:'派发子 agent',text:'',reasoning:'',
+    thinkOpen:false,taskId,taskDispatch:true,taskStatus:'queued',
+    taskKind:r.data?.task?.kind||r.data?.kind||''}
+   applyTaskSnapshot(m,taskSnapshot(r.data),false)
+   if(!m.taskStatus)m.taskStatus='queued'
+   msgs.value.push(m)
+   setPending({sessionId,startedAt:sendStart,mode:'task',
+    idemKey:idemKey||'',taskId})
+   emit('refresh');if(taskId)pollTask(taskId,sessionId,true)}
   else{applyUsage(r.data?.usage,(r.data?.reply||'').length+(r.data?.reasoning||'').length,Date.now()-sendStart)
    msgs.value.push({who:'agent',text:r.data?.reply||'（模型无回复）',
     thinkMs:r.data?.usage?.duration_ms||(Date.now()-sendStart),
@@ -350,9 +559,16 @@ async function dispatchSend(rawText,q,atts,taskMode,histList,idemKey){
     reasoning:r.data?.reasoning||'',searchNote:r.data?.search_note||'',
     thinkOpen:false,
     reasoningNote:(!r.data?.reasoning&&opt.deepThink)
-     ?'服务端未返回 reasoning_content（模型可能把思考并入正文，或该端点不暴露思考流）':''})}
- }catch(e){msgs.value.push({who:'agent',error:true,text:'请求失败：'+e.message})}
- busy.value=false;stopThink();estimateCtx();save();scrollBottom()}
+     ?'服务端未返回 reasoning_content（模型可能把思考并入正文，或该端点不暴露思考流）':''})
+   clearPending(idemKey)}
+ }catch(e){
+  msgs.value.push({who:'agent',error:true,outcomeUnknown:true,
+   text:(timedOut||e?.waitTimeout||e?.name==='AbortError')
+    ?'出错了：等待模型生成超过 2 分钟仍无进展，已中断。点重试重新发送上一条提问。'
+    :'请求失败：'+e.message})
+  clearPending(idemKey)}
+ finally{clearInterval(watchdog);busy.value=false;stopThink()
+  estimateCtx();save();scrollBottom()}}
 async function send(){if(!canSend.value)return
  const rawText=input.value.trim()
  const atts=pending.value.filter(p=>p.id||p.localUrl)
@@ -369,12 +585,25 @@ async function send(){if(!canSend.value)return
 function hasPrevUser(i){for(let j=i-1;j>=0;j--)if(msgs.value[j].who==='user')return true
  return false}
 async function retryMsg(i){if(busy.value)return emit('toast','正在生成回复，等这条完成再重试')
+ clearTimeout(restoreTimer);restoreTimer=null;setPending(null)
  let j=-1;for(let k=i-1;k>=0;k--)if(msgs.value[k].who==='user'){j=k;break}
  if(j<0)return emit('toast','找不到可重试的上一条提问')
- const u=msgs.value[j]
+ const u=msgs.value[j],errMsg=msgs.value[i]
  const taskMode=u.sendMode?u.sendMode==='task':opt.taskMode
- msgs.value.splice(i,1);save();scrollBottom()
+ /* Idempotency (P1-4): a known terminal failure/cancellation (or a
+    definite HTTP rejection, where no task was created) must retry
+    under a NEW key, or the backend returns the old failed task.
+    Only an unknown outcome (network error/abort, result unconfirmed)
+    reuses the key so an already-created task is found, not doubled. */
+ const knownTerminal=msgs.value.slice(j+1,i+1).some(m=>m.taskDone&&
+  ['failed','cancelled'].includes(m.taskStatus))
+ const outcomeUnknown=!!errMsg?.outcomeUnknown||
+  msgs.value.slice(j+1,i+1).some(m=>m.taskStatus==='unknown')
+ msgs.value.splice(i,1)
+ if(taskMode&&!outcomeUnknown&&(knownTerminal||errMsg?.error||!u.idemKey))
+  u.idemKey='chat-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)
  if(!u.idemKey)u.idemKey='chat-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)
+ save();scrollBottom()
  await dispatchSend(u.text||'',u.quote||null,u.attachments||[],taskMode,
   msgs.value.slice(0,j+1),u.idemKey)}
 function onKey(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}}
@@ -413,11 +642,11 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
    <div v-if="m.reasoning||m.reasoningNote" class="reasoning">
     <button class="thinkhead" :title="m.thinkOpen?'收起思考输出':'展开思考输出'"
      @click="m.thinkOpen=!m.thinkOpen">
-     <span>已思考{{m.thinkMs?'（用时 '+fmtSecs(Math.round(m.thinkMs/1000))+'）':''}}{{m.reasoning?' · '+m.reasoning.length+' 字':''}}</span>
+     <span>{{m.taskId&&!m.taskDone?'深度思考中':'已思考'}}{{m.thinkMs?'（用时 '+fmtSecs(Math.round(m.thinkMs/1000))+'）':''}}{{m.reasoning?' · '+m.reasoning.length+' 字':''}}</span>
      <span class="chev" :class="{open:m.thinkOpen}">›</span>
      <span v-if="!m.thinkOpen&&m.callLabel" class="calltag">{{m.callLabel}}</span>
     </button>
-    <div v-if="m.thinkOpen" class="thinkbody">{{m.reasoning||m.reasoningNote}}</div></div>
+    <div v-if="m.thinkOpen" class="thinkbody"><StreamMd :text="m.reasoning||m.reasoningNote" :live="!!(m.taskId&&!m.taskDone)"/><pre v-if="m.taskTool" class="tasktool">{{m.taskTool}}</pre></div></div>
    <div v-if="m.attachments?.length" class="attrow">
     <template v-for="a in m.attachments" :key="a.id||a.name">
      <img v-if="a.kind==='image'" class="attimg" :src="a.url" :alt="a.name" :title="a.path">
@@ -425,7 +654,11 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
      <span v-else class="attchip" :title="a.path">{{a.kind==='audio'?'♪':'▣'}} {{a.name}} · {{fmtSize(a.size)}}</span>
     </template></div>
    <div v-if="m.quote" class="quotebar">引用{{m.quote.who==='user'?'自己':'主 agent'}}：{{m.quote.text.slice(0,120)}}{{m.quote.text.length>120?'…':''}}</div>
-   <div class="bubble md" :class="{err:isErrorMsg(m)}" v-html="renderMd(m.text)"></div>
+   <div v-if="m.text" class="bubble" :class="{err:isErrorMsg(m)}"><StreamMd :text="m.text" :live="!!(m.taskId&&!m.taskDone)"/></div>
+   <div v-else-if="m.taskId&&!m.taskDone" class="bubble taskwait">
+    {{({queued:'已建任务，串行排队中…',planning:'规划中…',running:'子 agent 执行中…',
+     waiting_approval:'等你审批，批完继续…'})[m.taskStatus]||'任务执行中…'}}
+    <span class="msgnote">深度思考与正文生成后显示在这里，任务中心可看进度。</span></div>
    <div v-if="isErrorMsg(m)&&hasPrevUser(i)" class="retryrow">
     <button class="retrybtn" :disabled="busy" title="重发上一条提问（含附件）"
      @click="retryMsg(i)">重试</button>
@@ -435,7 +668,8 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
     <button title="引用这条消息回复" @click="quoteMsg(m)">引用</button>
    </div>
    <div v-if="m.searchNote" class="msgnote">{{m.searchNote}}</div>
-   <div v-if="m.taskId" class="msgnote">任务 {{m.taskId}}<span v-if="m.taskStatus&&!m.taskDone"> · {{m.taskAction||m.taskStatus}}{{m.taskElapsed&&m.taskElapsed!=='—'?' · 已运行 '+m.taskElapsed:''}}{{m.taskEvent?' · 最近事件 '+m.taskEvent:''}}</span></div>
+   <div v-if="m.taskId" class="msgnote num">任务 {{m.taskId}}<span v-if="m.taskKind"> · {{m.taskKind==='workflow'?'工作流':m.taskKind}}</span><span v-if="m.taskStatus"> · {{m.taskAction&&!m.taskDone?m.taskAction:({queued:'排队中',planning:'规划中',running:'执行中',waiting_approval:'等审批',completed:'已完成',succeeded:'已完成',failed:'失败',cancelled:'已取消',unknown:'待确认'})[m.taskStatus]||m.taskStatus}}</span><span v-if="m.taskProgress!=null"> · 进度 {{m.taskProgress}}%</span><span v-if="m.taskDurationMs!=null"> · 用时 {{fmtSecs(Math.round(m.taskDurationMs/1000))}}</span><span v-else-if="m.taskElapsed"> · 已运行 {{m.taskElapsed}}</span><span v-if="m.taskTokens"> · {{m.taskTokens}} tok</span><span v-if="m.taskErrorCode&&!m.taskDone"> · {{m.taskErrorCode}}</span><span v-if="m.taskEvent&&!m.taskDone"> · 最近事件 {{m.taskEvent}}</span></div>
+   <div v-if="m.taskId&&!m.taskDone&&m.taskProgress!=null" class="taskbar"><i :style="{width:m.taskProgress+'%'}"></i></div>
   </div>
   <div v-if="busy" class="msg agent">
    <div class="reasoning live">
@@ -445,11 +679,11 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
      <span class="chev" :class="{open:live.open}">›</span>
      <span class="calltag">{{callLabel}}</span></button>
     <div v-if="liveDetail" class="livedetail num">{{liveDetail}}</div>
-    <div v-if="live.open&&live.reasoning" class="thinkbody livebody">{{live.reasoning.slice(-4000)}}</div>
+    <div v-if="live.open&&live.reasoning" class="thinkbody livebody"><StreamMd :text="live.reasoning.slice(-8000)" live/></div>
     <div v-else-if="live.open&&!live.taskMode&&opt.deepThink&&live.phase==='thinking'"
      class="thinkbody">已检测到思考流，等待 reasoning 文本…</div>
    </div>
-   <div v-if="live.text" class="bubble livetext">{{live.text}}</div>
+   <div v-if="live.text" class="bubble livetext"><StreamMd :text="live.text" live/></div>
    <div v-else class="bubble typing"><i></i><i></i><i></i></div></div>
  </div>
 
@@ -505,33 +739,43 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 </div>
 </template>
 <style scoped>
-.chatwrap{position:relative;max-width:840px;margin:0 auto;display:flex;flex-direction:column;
- height:100%;min-height:0;padding:4px 2px 0}
+.chatwrap{position:relative;width:100%;display:flex;flex-direction:column;
+ height:100%;min-height:0;padding:0}
 .dropmask{position:absolute;inset:0;z-index:5;display:grid;place-items:center;border:2px dashed var(--accent);
  border-radius:24px;background:color-mix(in srgb,var(--accent) 10%,transparent);font-weight:700;
  color:var(--accent);pointer-events:none}
-.msgs{flex:1;overflow:auto;padding:10px 6px 18px;display:flex;flex-direction:column;gap:16px}
-.msg{max-width:88%;display:flex;flex-direction:column;gap:6px}
-.msg.user{align-self:flex-end;align-items:flex-end}
-.msg.agent{align-self:flex-start;align-items:flex-start;width:100%}
-.bubble{white-space:pre-wrap;word-break:break-word;line-height:1.65}
+.msgs{flex:1;min-height:0;width:100%;overflow-y:auto;overflow-x:hidden;
+ scrollbar-gutter:stable;padding:12px 14px 16px;display:flex;flex-direction:column;
+ align-items:center;gap:16px}
+.msg{width:min(880px,100%);max-width:100%;min-width:0;display:flex;flex-direction:column;gap:6px}
+.msg.user{align-items:flex-end}
+.msg.agent{align-items:flex-start}
+.msg.user .bubble{max-width:min(88%,760px)}
+.bubble{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;
+ line-height:1.65;min-width:0;max-width:100%}
+.taskwait{color:var(--muted)}
+.taskbar{width:min(420px,100%);height:6px;border-radius:99px;background:var(--surface2);overflow:hidden}
+.taskbar i{display:block;height:100%;border-radius:99px;background:var(--accent);
+ transition:width .5s var(--ease)}
 .msg.user .bubble{background:var(--surface2);border-radius:22px;padding:10px 16px}
 .msg.agent .bubble{padding:2px 4px}
 .reasoning{font-size:12.5px;color:var(--muted);background:var(--surface2);border-radius:14px;
- padding:8px 12px;max-width:100%}
+ padding:8px 12px;max-width:100%;min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .thinkhead{display:flex;align-items:center;gap:6px;border:0;background:transparent;
  color:var(--muted);font-weight:650;font-size:12.5px;padding:2px 0;text-align:left}
 .thinkhead .chev{display:inline-block;transition:transform .35s var(--spring);font-size:15px;line-height:1}
 .thinkhead .chev.open{transform:rotate(90deg)}
 .calltag{margin-left:8px;font-weight:600;color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent);
  border-radius:999px;padding:1px 9px;font-size:11.5px;white-space:nowrap}
-.thinkbody{white-space:pre-wrap;margin-top:6px;max-height:240px;overflow:auto}
+.thinkbody{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;
+ margin-top:6px;max-height:240px;overflow-y:auto;overflow-x:hidden}
 .livedetail{font-size:11.5px;color:var(--muted);margin-top:2px}
 .livebody{max-height:200px}
 .livetext{white-space:pre-wrap}
 .reasoning.live .thinkhead{cursor:pointer}
 .statstag{font-size:12px;color:var(--muted);white-space:nowrap}
-.msgnote{font-size:12px;color:var(--muted)}
+.msgnote{font-size:12px;color:var(--muted);max-width:100%;
+ overflow-wrap:anywhere;word-break:break-word}
 .msg.agent .bubble.err{color:var(--err)}
 .retryrow{display:flex;align-items:center;gap:8px}
 .retrybtn{border:1px solid color-mix(in srgb,var(--err) 45%,transparent);background:var(--surface);
@@ -543,12 +787,14 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .attimg{max-width:260px;max-height:200px;border-radius:16px;border:1px solid var(--line)}
 .attvid{max-width:340px;width:100%;border-radius:16px;background:#000}
 .attchip{background:var(--surface2);border:1px solid var(--line);border-radius:12px;
- padding:8px 12px;font-size:12.5px;font-weight:600}
+ padding:8px 12px;font-size:12.5px;font-weight:600;max-width:100%;
+ overflow-wrap:anywhere;word-break:break-word}
 .typing{display:inline-flex;gap:5px;padding:10px 6px}
 .typing i{width:7px;height:7px;border-radius:50%;background:var(--muted);animation:blink 1.2s infinite}
 .typing i:nth-child(2){animation-delay:.2s}.typing i:nth-child(3){animation-delay:.4s}
 @keyframes blink{0%,80%,100%{opacity:.25}40%{opacity:1}}
-.composer{background:var(--surface);border:1px solid var(--line);border-radius:28px;
+.composer{flex:none;width:min(880px,calc(100% - 28px));margin:0 auto;
+ background:var(--surface);border:1px solid var(--line);border-radius:28px;
  box-shadow:var(--shadow);padding:14px 16px 10px}
 .composer:focus-within{border-color:color-mix(in srgb,var(--accent) 55%,var(--line))}
 .composer textarea{width:100%;border:0;outline:none;resize:none;background:transparent;
@@ -583,7 +829,8 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .roundbtn.send{background:var(--accent);color:#fff}
 .roundbtn.send:hover{filter:brightness(1.1);color:#fff}
 .roundbtn.send:disabled{background:var(--surface2);color:var(--muted);cursor:not-allowed;filter:none}
-.compfoot{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 6px 4px}
+.compfoot{flex:none;width:min(880px,calc(100% - 28px));margin:0 auto;
+ display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 6px 8px}
 .footsel{max-width:300px;border:1px solid var(--line);background:var(--surface);color:var(--muted);
  border-radius:999px;padding:5px 12px;font-size:12.5px;font-weight:600}
 .modeltag{font-size:12px;color:var(--muted)}
@@ -664,7 +911,8 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 @media(max-width:640px){.msg{max-width:96%}.footsel{max-width:170px}.hint{display:none}
  .histrail.open{width:min(252px,78vw)}
  .attimg{max-width:min(260px,78vw)}.composer{padding:11px 12px 8px;border-radius:22px}
- .capsule{padding:5px 11px;font-size:12px}.msgs{padding:8px 2px 14px;gap:12px}
+ .capsule{padding:5px 11px;font-size:12px}.msgs{padding:8px 10px 12px;gap:12px}
+ .composer,.compfoot{width:calc(100% - 16px)}
  .trayitem{max-width:min(250px,82vw)}.roundbtn{width:34px;height:34px}}
 </style>
 <style>
@@ -672,15 +920,16 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .md h1,.md h2,.md h3,.md h4{margin:.7em 0 .35em;line-height:1.3}
 .md h1{font-size:1.35em}.md h2{font-size:1.22em}.md h3{font-size:1.1em}
 .md ul,.md ol{margin:.35em 0;padding-left:1.4em}.md li{margin:.18em 0}
-.md code{background:color-mix(in srgb,var(--ink) 9%,transparent);border-radius:6px;padding:.1em .38em;font-size:.92em}
-.md pre{background:color-mix(in srgb,var(--ink) 8%,transparent);border-radius:12px;padding:12px 14px;overflow:auto;margin:.5em 0}
-.md pre code{background:none;padding:0}
+.md{min-width:0;max-width:100%;overflow-wrap:anywhere;word-break:break-word}
+.md code{background:color-mix(in srgb,var(--ink) 9%,transparent);border-radius:6px;padding:.1em .38em;font-size:.92em;overflow-wrap:anywhere;word-break:break-word}
+.md pre{background:color-mix(in srgb,var(--ink) 8%,transparent);border-radius:12px;padding:12px 14px;overflow-x:auto;overflow-y:hidden;margin:.5em 0;max-width:100%}
+.md pre code{background:none;padding:0;white-space:pre;overflow-wrap:normal;word-break:normal}
 .md blockquote{margin:.5em 0;padding:.2em 0 .2em 12px;border-left:3px solid var(--accent);color:var(--muted)}
 .md a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
 .md hr{border:0;border-top:1px solid var(--line);margin:.8em 0}
 .md .mdtable{overflow-x:auto;margin:.55em 0;border:1px solid var(--line);border-radius:12px;scrollbar-width:thin}
 .md table{border-collapse:collapse;width:100%;font-size:.94em}
-.md th,.md td{padding:7px 11px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}
+.md th,.md td{padding:7px 11px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
 .md thead th{background:color-mix(in srgb,var(--ink) 6%,transparent);font-weight:700}
 .md tbody tr:last-child td{border-bottom:0}
 .md tbody tr{transition:background .2s}.md tbody tr:hover{background:color-mix(in srgb,var(--ink) 4%,transparent)}
@@ -694,9 +943,10 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
  border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer}
 .msgactions button:hover{color:var(--ink);filter:brightness(.96)}
 .quotebar{border-left:3px solid var(--accent);background:color-mix(in srgb,var(--accent) 8%,transparent);
- border-radius:8px;padding:6px 10px;font-size:12.5px;color:var(--muted);max-width:100%}
+ border-radius:8px;padding:6px 10px;font-size:12.5px;color:var(--muted);max-width:100%;
+ overflow-wrap:anywhere;word-break:break-word;white-space:pre-wrap}
 .quotebar.comp{display:flex;align-items:center;gap:8px;margin-bottom:6px}
-.md .codeblock{border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:.5em 0;
+.md .codeblock{border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:.5em 0;max-width:100%;
  background:color-mix(in srgb,var(--ink) 6%,transparent)}
 .md .codehead{display:flex;align-items:center;justify-content:space-between;padding:5px 12px;
  font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
@@ -704,4 +954,13 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
  border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer}
 .md .codecopy:hover{color:var(--ink)}
 .md .codeblock pre{margin:0;border-radius:0;background:none}
+.streammd{position:relative;min-width:0}
+.streammd.live .md{animation:streamfade .45s ease both}
+@keyframes streamfade{from{opacity:.55;filter:blur(1.5px)}to{opacity:1;filter:none}}
+.streamcaret{display:inline-block;width:8px;height:1.05em;margin-left:2px;
+ vertical-align:text-bottom;border-radius:2px;background:var(--accent);
+ animation:caretblink 1s steps(2,start) infinite}
+@keyframes caretblink{to{visibility:hidden}}
+.tasktool{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--mono);
+ font-size:11.5px;color:var(--muted);margin:8px 0 0;max-height:140px;overflow:auto}
 </style>

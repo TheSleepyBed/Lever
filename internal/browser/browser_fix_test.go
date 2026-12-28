@@ -221,8 +221,8 @@ func TestDailyProfileDetectionAndResolve(t *testing.T) {
 		}
 	}
 	for _, dir := range []string{
-		`C:\private-agent\data\browser-profile`,
-		"/home/u/private-agent/data/browser-profile",
+		`C:\Lever\data\browser-profile`,
+		"/home/u/Lever/data/browser-profile",
 	} {
 		if isDailyProfilePath(dir, roots) {
 			t.Errorf("%q wrongly flagged as daily profile", dir)

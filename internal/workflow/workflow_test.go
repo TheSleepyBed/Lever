@@ -454,7 +454,7 @@ func TestBuiltinTemplatesInstantiate(t *testing.T) {
 		"video-analysis":       {"path": "videos/a.mp4"},
 		"data-extract":         {"source": "data.txt", "fields": "name,price"},
 		"multi-review":         {"topic": "发布计划"},
-		"scheduled-patrol":     {"url": "https://example.com/health", "interval_minutes": 30},
+		"scheduled-patrol":     {"url": "https://example.com/health"},
 		"daily-memory-digest":  {"time": "23:30"},
 		"knowledge-search":     {"question": "PowerShell 脚本为什么乱码"},
 		"loop-dispatch-demo":   {},
@@ -489,13 +489,22 @@ func TestBuiltinTemplatesInstantiate(t *testing.T) {
 		t.Fatal("unknown param accepted")
 	}
 	// int param keeps JSON type through whole-string placeholder.
-	patrol, _ := store.Get("scheduled-patrol")
-	wf, err := patrol.Instantiate("x", map[string]any{"url": "https://e.com", "interval_minutes": 15})
+	kb, _ := store.Get("knowledge-search")
+	wf, err := kb.Instantiate("x", map[string]any{"question": "q", "top_k": 15})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := wf.Nodes[0].Config["interval_minutes"]; got != float64(15) {
-		t.Fatalf("interval_minutes type lost: %T %v", got, got)
+	found := false
+	for _, n := range wf.Nodes {
+		if got, ok := n.Config["top_k"]; ok {
+			found = true
+			if got != float64(15) {
+				t.Fatalf("top_k type lost: %T %v", got, got)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("top_k config not found after instantiate")
 	}
 }
 

@@ -255,7 +255,8 @@ func TestIntegrationEndToEnd(t *testing.T) {
 	e.mustJSON(t, "POST", "/api/capabilities/echo-skill/approve", map[string]any{}, 200)
 	e.mustJSON(t, "POST", "/api/capabilities/echo-skill/toggle", map[string]any{"enabled": true}, 200)
 	caps := e.mustJSON(t, "GET", "/api/capabilities", nil, 200)
-	if skills, _ := caps["skills"].([]any); len(skills) != 1 {
+	// echo-skill + factory workflow-api skill
+	if skills, _ := caps["skills"].([]any); len(skills) != 2 {
 		t.Fatalf("capabilities skills = %v", caps["skills"])
 	}
 

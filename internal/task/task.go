@@ -13,6 +13,7 @@
 package task
 
 import (
+	"lever/prompt"
 	"errors"
 	"fmt"
 	"strings"
@@ -158,27 +159,28 @@ type RolePreset struct {
 	TimeoutMs       int      `json:"timeout_ms,omitempty"`
 }
 
-// DefaultRoles mirrors configs/roles.yaml; the file, when present,
-// overrides these after validation.
+// DefaultRoles: role system prompts live in prompt/subagent-<role>.md
+// (editable, embedded fallback); configs/roles.yaml carries tools/
+// permission levels and may override a prompt explicitly.
 func DefaultRoles() map[string]RolePreset {
-	mk := func(name, desc, prompt string, tools []string, level int) RolePreset {
-		return RolePreset{Name: name, Description: desc, SystemPrompt: prompt,
+	mk := func(name, desc, sysPrompt string, tools []string, level int) RolePreset {
+		return RolePreset{Name: name, Description: desc, SystemPrompt: sysPrompt,
 			Tools: tools, PermissionLevel: level}
 	}
 	roles := []RolePreset{
-		mk("researcher", "资料搜集与核实", "你是研究子 Agent：搜集并核实资料，结论必须给出处；不确定的明确标注未核实。只做被派发的子任务，不再派发子任务。",
+		mk("researcher", "资料搜集与核实", prompt.Get("subagent-researcher.md"),
 			[]string{"search", "fetch", "file_read"}, 1),
-		mk("analyst", "数据分析", "你是分析子 Agent：对给定数据做计算与对比，给出数值依据和口径；不编造数据。只做被派发的子任务。",
+		mk("analyst", "数据分析", prompt.Get("subagent-analyst.md"),
 			[]string{"file_read", "file_list"}, 1),
-		mk("coder", "代码编写与修改", "你是编码子 Agent：在指定范围内改代码，先读后写，改完自测并报告改动文件。只做被派发的子任务，不再派发子任务。",
+		mk("coder", "代码编写与修改", prompt.Get("subagent-coder.md"),
 			[]string{"file_read", "file_write", "shell"}, 2),
-		mk("reviewer", "审查与挑错", "你是审查子 Agent：只读审查，逐条列出问题、严重程度和证据；不直接修改。只做被派发的子任务。",
+		mk("reviewer", "审查与挑错", prompt.Get("subagent-reviewer.md"),
 			[]string{"file_read", "file_list"}, 1),
-		mk("planner", "任务拆解与计划", "你是规划子 Agent：把目标拆成可串行执行的子任务清单，标明依赖与验收标准；不执行。只做被派发的子任务。",
+		mk("planner", "任务拆解与计划", prompt.Get("subagent-planner.md"),
 			[]string{"file_read"}, 0),
-		mk("operator", "受控本机操作", "你是操作子 Agent：只执行被明确授权的本机操作，危险动作先停下等审批。只做被派发的子任务，不再派发子任务。",
+		mk("operator", "受控本机操作", prompt.Get("subagent-operator.md"),
 			[]string{"file_read", "file_write", "shell"}, 3),
-		mk("writer", "写作与整理成文", "你是写作子 Agent：基于给定材料成文，不引入材料外事实；结构清晰。只做被派发的子任务。",
+		mk("writer", "写作与整理成文", prompt.Get("subagent-writer.md"),
 			[]string{"file_read", "file_write"}, 1),
 	}
 	out := make(map[string]RolePreset, len(roles))

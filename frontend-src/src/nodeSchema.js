@@ -244,7 +244,7 @@ const DEFAULT_OBJECTIVE={llm:'',skill:'',dispatch:'处理 {{_item}}（第 {{iter
 
 export function defaultNode(type){
  const n={type,preset:DEFAULT_PRESET[type]||'',objective:DEFAULT_OBJECTIVE[type]||'',
-  config:JSON.parse(JSON.stringify(DEFAULT_CONFIG[type]||{}))}
+  config:JSON.parse(JSON.stringify(DEFAULT_CONFIG[type]||{})),exposed:true}
  return normalizeNodeParams(n)
 }
 
@@ -278,7 +278,12 @@ export const composeExpression=(op,arg)=>op==='status_ok'?'status_ok':`${op||'co
    role-as-preset, string maps, doc_extract.source, code shell, ...)
    into the schema shape, then defaults + derived objective. */
 export function normalizeNodeParams(n){
- if(!n||!NODE_TYPES[n.type])return n
+ if(!n)return n
+ /* Form exposure defaults ON for every node (new / template /
+    imported): only an explicit false (user switched it off, or a
+    saved recipe recorded false) stays off. */
+ if(n.exposed===undefined)n.exposed=true
+ if(!NODE_TYPES[n.type])return n
  n.config=n.config||{};const c=n.config,obj=String(n.objective||'')
  if(ROLES.includes(n.preset)&&!['skill','mcp','custom'].includes(n.type)){
   if(!c.role)c.role=n.preset;n.preset=''}
@@ -416,6 +421,21 @@ export function setFieldValue(n,f,v){
  if(n.type==='condition_loop')n.config.condition=composeExpression(n.config.op,n.config.arg)
  return n}
 
+/* Path fields filled with a sentence ("帮我把桌面那个文件…") used
+   to pass the canvas and only fail at execution. Conservative
+   heuristic: bindings/placeholders and real paths (separator,
+   drive letter, extension) never flag; sentence punctuation or
+   instruction phrasing without any path shape does. Existence is
+   checked server-side in canvas problems (bad_path). */
+export function looksLikeNaturalLanguagePath(v){
+ const t=v.trim()
+ if(!t||t.includes('{{')||t.includes('${'))return false
+ if(/[\n\r]/.test(t))return true
+ const pathLike=/[\\/]/.test(t)||/^[a-zA-Z]:/.test(t)||
+  /\.[a-zA-Z0-9]{1,8}$/.test(t)||t.startsWith('~')||t.startsWith('.')
+ if(pathLike&&!/[。？！；]/.test(t))return false
+ return /[。？！；]/.test(t)||
+  /(请|帮我|麻烦|把.+?(移动|删除|复制|整理|打开)|这个文件|那个文件|桌面上|文件夹里)/.test(t)}
 export function validateNodeParams(n){
  const errs=[]
  for(const f of visibleFields(n)){
@@ -424,7 +444,11 @@ export function validateNodeParams(n){
    ||(Array.isArray(v)&&!v.length)||(v&&typeof v==='object'&&!Object.keys(v).length)
   if(f.req&&empty)errs.push(`「${f.label}」未填`)
   if(f.kind==='url'&&v&&!/^https?:\/\/\S+$/.test(String(v).trim()))
-   errs.push(`「${f.label}」不是 http(s) URL`)}
+   errs.push(`「${f.label}」不是 http(s) URL`)
+  if(f.kind==='path'&&v&&looksLikeNaturalLanguagePath(String(v)))
+   errs.push(`「${f.label}」看起来是自然语言，不是路径（填具体文件/目录路径）`)
+  if(f.kind==='number'&&v!==undefined&&v!==null&&v!==''&&isNaN(Number(v)))
+   errs.push(`「${f.label}」须是数字`)}
  const c=n.config||{}
  if(n.type==='schedule'&&n.preset==='cron'&&c.cron&&c.cron.trim().split(/\s+/).length!==5)
   errs.push('cron 须为 5 段表达式')

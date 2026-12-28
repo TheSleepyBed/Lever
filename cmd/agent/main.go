@@ -17,6 +17,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -37,8 +38,31 @@ import (
 )
 
 func main() {
+	// Last-resort crash capture: a double-clicked console window
+	// closes on exit, so leave the panic + stack in lever-crash.log
+	// next to the working directory instead of vanishing silently
+	// (the browser then only shows Failed to fetch everywhere).
+	defer func() {
+		if rec := recover(); rec != nil {
+			msg := fmt.Sprintf("%s panic: %v\n%s\n",
+				time.Now().Format(time.RFC3339), rec, debug.Stack())
+			fmt.Fprint(os.Stderr, "lever crash: ", msg)
+			if f, err := os.OpenFile("lever-crash.log",
+				os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString(msg)
+				_ = f.Close()
+			}
+			os.Exit(1)
+		}
+	}()
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "lever:", err)
+		if f, ferr := os.OpenFile("lever-crash.log",
+			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
+			_, _ = fmt.Fprintf(f, "%s exit: %v\n",
+				time.Now().Format(time.RFC3339), err)
+			_ = f.Close()
+		}
 		os.Exit(1)
 	}
 }
@@ -55,7 +79,7 @@ func run() error {
 
 	// Soft memory limit (v3 §16.2). Respect an explicit GOMEMLIMIT env.
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(128 << 20) // 128MiB
+		debug.SetMemoryLimit(384 << 20) // 384MiB: zip import (20MB/50MB) + ACP lines must not GC-thrash/OOM beside the local model
 	}
 
 	cfg, err := config.Load(*configPath)
@@ -85,9 +109,21 @@ func run() error {
 
 	// Single-instance lock before touching the DB or password file:
 	// two daemons must never double-write SQLite (v3 §16.3).
-	release, err := state.AcquireInstanceLock(dataDir)
-	if err != nil {
-		return fmt.Errorf("another instance is running (or stale lock): %w", err)
+	// Self-heal restart race: the previous instance may still be
+	// shutting down (lock held, port closing) when the launcher
+	// restarts us. Wait briefly instead of exiting into a dead UI;
+	// a genuinely running instance still fails after the window.
+	var release func()
+	for deadline := time.Now().Add(15 * time.Second); ; {
+		release, err = state.AcquireInstanceLock(dataDir)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("another instance is running (or stale lock): %w", err)
+		}
+		fmt.Fprintln(os.Stderr, "等待旧实例退出…")
+		time.Sleep(500 * time.Millisecond)
 	}
 	defer release()
 
@@ -181,6 +217,15 @@ func run() error {
 		MaxHeaderBytes:    16 << 10,
 	}
 
+	// Bind before starting anything else and before printing
+	// "已启动": a port conflict must fail fast with the real
+	// error, not print success and then exit (R04-21), and must
+	// not launch dsh/scheduler for a UI that cannot listen.
+	listener, err := net.Listen("tcp", listen)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", listen, err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -205,8 +250,8 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("http_listen", "addr", listen)
-		errCh <- httpSrv.ListenAndServe()
+		log.Info("http_listen", "addr", listener.Addr().String())
+		errCh <- httpSrv.Serve(listener)
 	}()
 
 	fmt.Fprintf(os.Stderr, "Lever 已启动：http://%s\n", listen)

@@ -7,15 +7,15 @@ import '@xyflow/vue/dist/style.css'
 import NodeCard from './NodeCard.vue'
 import NodeParams from './NodeParams.vue'
 import {defaultNode,normalizeNodeParams,syncBranchGates,portsFor,edgeBranch,validateNodeParams} from '../nodeSchema.js'
-import {NODE_TYPES,NODE_CATEGORIES,PORT_COLOR,PORT_LABEL,api,parseRecipeLocal} from '../lib.js'
+import {NODE_TYPES,NODE_CATEGORIES,PORT_COLOR,PORT_LABEL,api,parseRecipeLocal,previewToCanvas} from '../lib.js'
 import {t} from '../i18n.js'
 /* JSON clone: structuredClone throws DataCloneError on Vue reactive
    proxies (import preview, props) — that silently killed confirm. */
 const clone=v=>v===undefined?undefined:JSON.parse(JSON.stringify(v))
-const props=defineProps({nodes:Array,edges:Array,selected:String,missing:Array,models:Array,demo:Boolean,sideOpen:{type:Boolean,default:false}})
-const emit=defineEmits(['update:nodes','update:edges','select','run','toast','install','make','templates','example','update:sideOpen'])
+const props=defineProps({nodes:Array,edges:Array,selected:String,missing:Array,models:Array,demo:Boolean,sideOpen:{type:Boolean,default:false},workflowParams:{type:Array,default:()=>[]},canvasEpoch:{type:Number,default:0},subgraphStack:{type:Array,default:()=>[]}})
+const emit=defineEmits(['update:nodes','update:edges','select','run','toast','install','make','templates','example','update:sideOpen','update:workflowParams','update:subgraphStack'])
 const mode=ref(new URLSearchParams(location.search).get('mode')==='form'?'form':'graph')
-const tab=ref(new URLSearchParams(location.search).get('tab')||'missing')
+const tab=ref(new URLSearchParams(location.search).get('tab')||'params')
 const search=ref('')
 const pickerOpen=ref(false),pickerCat=ref(NODE_CATEGORIES[0].id)
 /* Capability panel: same liquid-glass pop-out as saved recipes —
@@ -100,20 +100,39 @@ const flowNodes=ref([]),flowEdges=ref([])
 function syncNodes(){props.nodes.forEach(normalizeNodeParams)
  flowNodes.value=props.nodes.map(n=>({id:n.id,type:'card',
   position:{x:n.x,y:n.y},data:n,selected:n.id===props.selected}))}
-function syncEdges(){flowEdges.value=props.edges.map((e,i)=>{const src=props.nodes.find(n=>n.id===e.from)
-  const dst=props.nodes.find(n=>n.id===e.to)
-  const kind=e.kind||NODE_TYPES[src?.type]?.out||'text'
-  const branch=e.branch||e.source_port||edgeBranch(src,e.sourceHandle)
-  return{id:'e'+i,source:e.from,target:e.to,animated:src?.status==='running',
-   ...(()=>{const outs=portsFor(src||{}).outputs,ins=portsFor(dst||{}).inputs
-    let sh=e.sourceHandle||branch,th=e.targetHandle
-    if(!sh||!th){const pair=outs.flatMap(o=>ins.filter(i=>i.kind===o.kind).map(i=>[o,i]))
-      .sort((a,b)=>(a[0].kind==='envelope')-(b[0].kind==='envelope'))[0]
-     if(pair){sh=sh||pair[0].id;th=th||pair[1].id}}
-    return{sourceHandle:sh||outs[0]?.id,targetHandle:th||ins[0]?.id}})(),
-   label:branch||undefined,
-   style:(()=>{const k=portKinds({source:e.from,target:e.to,sourceHandle:e.sourceHandle,targetHandle:e.targetHandle})
-    return k&&!k.ok?{stroke:'#d92d20',strokeWidth:2.2,strokeDasharray:'6 4'}:{stroke:PORT_COLOR[kind],strokeWidth:2.2}})(),
+/* Resolve an edge's concrete ports. Backend/template edges often
+   carry only kind (e.g. envelope) with no handles: pick the
+   same-kind port pair (preferring the declared kind) instead of
+   falling back to each node type's default out/inn, which falsely
+   flagged loaded workflows as type-mismatched. Explicit handles
+   are honoured as-is, so a genuinely mismatched user edge still
+   reports. */
+function resolveEdge(e){const src=props.nodes.find(n=>n.id===e.from)
+ const dst=props.nodes.find(n=>n.id===e.to)
+ if(!src||!dst)return null
+ const outs=portsFor(src).outputs,ins=portsFor(dst).inputs
+ const branch=e.branch||e.source_port||edgeBranch(src,e.sourceHandle)
+ let sh=e.sourceHandle||(outs.some(o=>o.id===branch)?branch:null),th=e.targetHandle
+ if(!sh||!th){const pairs=outs.flatMap(o=>ins.filter(i=>i.kind===o.kind).map(i=>[o,i]))
+   .filter(([o,i])=>(!sh||o.id===sh)&&(!th||i.id===th))
+   .sort((a,b)=>((b[0].kind===e.kind)-(a[0].kind===e.kind))
+    ||((a[0].kind==='envelope')-(b[0].kind==='envelope')))
+  if(pairs[0]){sh=sh||pairs[0][0].id;th=th||pairs[0][1].id}}
+ sh=sh||outs[0]?.id;th=th||ins[0]?.id
+ const out=outs.find(o=>o.id===sh)?.kind||NODE_TYPES[src.type]?.out
+ const inn=ins.find(i=>i.id===th)?.kind||NODE_TYPES[dst.type]?.inn
+ return{src,dst,branch,sourceHandle:sh,targetHandle:th,out,inn,ok:out===inn}}
+function syncEdges(){flowEdges.value=props.edges.map((e,i)=>{const r=resolveEdge(e)
+  const src=r?.src,dst=r?.dst
+  const kind=(r?.ok?r.out:e.kind)||NODE_TYPES[src?.type]?.out||'text'
+  const flowing=src?.status==='running'||dst?.status==='running'
+  return{id:'e'+i,source:e.from,target:e.to,animated:flowing,
+   sourceHandle:r?.sourceHandle,targetHandle:r?.targetHandle,
+   label:r?.branch||undefined,
+   style:(()=>{if(r&&!r.ok)return{stroke:'#d92d20',strokeWidth:2.2,strokeDasharray:'6 4'}
+    /* flowing edge: dashed + Vue Flow animated dash march */
+    return flowing?{stroke:PORT_COLOR[kind],strokeWidth:3,strokeDasharray:'7 5'}
+     :{stroke:PORT_COLOR[kind],strokeWidth:2.2}})(),
    markerEnd:{type:'arrowclosed',color:PORT_COLOR[kind]}}})}
 syncNodes();syncEdges()
 watch(()=>props.nodes,syncNodes);watch(()=>props.edges,syncEdges)
@@ -121,6 +140,14 @@ watch(()=>props.selected,id=>flowNodes.value.forEach(f=>f.selected=f.id===id))
 function onDragStop(e){const n=props.nodes.find(x=>x.id===e.node.id)
  if(n){n.x=e.node.position.x;n.y=e.node.position.y}}
 const stats=computed(()=>`${props.nodes.length} 个节点 · ${new Set(props.nodes.map(n=>n.type)).size} 种类型 · ${props.edges.length} 条连接`)
+/* Top overall progress: terminal nodes / total, plus live counts. */
+const progress=computed(()=>{const n=props.nodes
+ const done=n.filter(x=>['completed','succeeded','ok','skipped'].includes(x.status)).length
+ const failed=n.filter(x=>x.status==='failed').length
+ const running=n.filter(x=>x.status==='running').length
+ const active=running>0||done>0||failed>0
+ return{done,failed,running,total:n.length,active,
+  pct:n.length?Math.round((done+failed)/n.length*100):0}})
 const paramMissing=computed(()=>props.nodes.reduce((a,n)=>a+(n.missingParams?.length||0)+validateNodeParams(n).length,0))
 const sel=computed(()=>props.nodes.find(n=>n.id===props.selected))
 function createsCycle(from,to){const adj={};props.edges.forEach(e=>{(adj[e.from]??=[]).push(e.to)})
@@ -137,8 +164,7 @@ function portKinds(c){const s=props.nodes.find(n=>n.id===c.source),t=props.nodes
 function isValidConnection(c){const k=portKinds(c)
  return !!k&&k.ok&&c.source!==c.target&&!createsCycle(c.source,c.target)}
 const mismatched=computed(()=>props.edges.filter(e=>{
- const k=portKinds({source:e.from,target:e.to,sourceHandle:e.sourceHandle,targetHandle:e.targetHandle})
- return k&&!k.ok}).length)
+ const r=resolveEdge(e);return r&&!r.ok}).length)
 function onConnect(c){
  const s=props.nodes.find(n=>n.id===c.source),t=props.nodes.find(n=>n.id===c.target)
  if(!s||!t)return
@@ -264,20 +290,29 @@ async function deleteCustomDef(def){
   emit('toast','已删除自定义节点「'+def.name+'」')
  }catch(e){customErr.value=e.message}finally{customBusy.value=false}}
 watch(sel,n=>{if(n&&!n.config)n.config={}})
-const stack=ref([])
+/* Subgraph stack lives in App state (prop), not in this component:
+   leaving the canvas unmounts Canvas, and a component-local stack
+   took the parent graph with it (P1-3). App folds it back into the
+   container on view leave and never syncs a subgraph as top level. */
+const stack=computed(()=>props.subgraphStack||[])
 function enterSubgraph(n){if(!['loop','condition_loop'].includes(n.type))return
- stack.value.push({nodes:props.nodes,edges:props.edges,id:n.id,name:n.name})
+ emit('update:subgraphStack',[...stack.value,
+  {nodes:props.nodes,edges:props.edges,id:n.id,name:n.name}])
  const sg=n.config?.subgraph||{nodes:[],edges:[]}
  emit('update:nodes',clone(sg.nodes||[]));emit('update:edges',clone(sg.edges||[]))
  emit('toast','已进入子图「'+n.name+'」，编辑完点返回上层保存')}
-function exitSubgraph(){const top=stack.value.pop();if(!top)return
+function exitSubgraph(){const top=stack.value[stack.value.length-1];if(!top)return
+ emit('update:subgraphStack',stack.value.slice(0,-1))
  const parent=top.nodes.map(n=>n.id===top.id?{...n,config:{...(n.config||{}),
    subgraph:{nodes:clone(props.nodes),edges:clone(props.edges)}}}:n)
  emit('update:nodes',parent);emit('update:edges',top.edges);emit('select',top.id)
  emit('toast','子图已保存回容器节点')}
 function exportSubgraph(n){const a=document.createElement('a')
+ const sgNodes=n.config?.subgraph?.nodes||[]
+ const sgParams=deriveParams(sgNodes)
  a.href=URL.createObjectURL(new Blob([JSON.stringify({name:n.name+' 子图',version:1,
-  nodes:stripSecrets(n.config?.subgraph?.nodes||[]),edges:n.config?.subgraph?.edges||[]},null,2)],{type:'application/json'}))
+  ...(sgParams.length?{params:sgParams}:{}),
+  nodes:stripSecrets(sgNodes),edges:n.config?.subgraph?.edges||[]},null,2)],{type:'application/json'}))
  a.download='subgraph-recipe.json';a.click();emit('toast','子图配方已导出，可拖入画布复用')}
 function delNode(){if(!sel.value)return
  const id=sel.value.id
@@ -296,26 +331,79 @@ function stripSecrets(v){
     o[k]=val.split('\n').filter(l=>!/api[_-]?key|password|secret|token|authorization|cookie/i.test(l)).join('\n');continue}
    o[k]=stripSecrets(val)}return o}
  return v}
+/* Param definitions for export: prefer the definitions the canvas
+   was loaded with (label/type/default/enum intact); fall back to
+   reconstructing required params from surviving {{param.x}}
+   placeholders + red-frame marks, so an unfilled template never
+   exports as bare placeholders with no definition. Filled values
+   already live in node objective/config/inputs and export as-is. */
+function deriveParams(nodes){
+ const byName={}
+ const scan=v=>{if(typeof v==='string')
+   for(const m of v.matchAll(/\{\{param\.([\w-]+)\}\}/g))
+    byName[m[1]]??={name:m[1],required:true}
+  else if(Array.isArray(v))v.forEach(scan)
+  else if(v&&typeof v==='object')Object.values(v).forEach(scan)}
+ for(const n of nodes||[]){scan(n.objective);scan(n.config);scan(n.inputs)
+  for(const m of n.missingParams||[])
+   byName[m.name]={name:m.name,label:m.label||m.name,required:true}}
+ return Object.values(byName)}
+function exportParams(){
+ return props.workflowParams?.length?clone(props.workflowParams):deriveParams(props.nodes)}
 /* Shared recipe JSON for export + library save: same node projection
    and stripSecrets pass, so a saved recipe is exactly what export
-   would have written. */
+   would have written. Node inputs/role/timeout_ms and top-level
+   params definitions must ride along — dropping them made
+   export -> reimport lose the parameters (template nodes ran on
+   goal text alone, placeholders unmarked). */
 function buildRecipe(name){
+ const params=exportParams()
  return stripSecrets({name,version:1,
-  nodes:props.nodes.map(n=>({id:n.id,type:n.type,name:n.name,x:n.x,y:n.y,objective:n.objective,preset:n.preset,config:n.config||{},outputs:n.outputs,exposed:n.exposed})),
+  ...(params.length?{params}:{}),
+  nodes:props.nodes.map(n=>({id:n.id,type:n.type,name:n.name,x:n.x,y:n.y,objective:n.objective,preset:n.preset,config:n.config||{},outputs:n.outputs,exposed:n.exposed!==false,
+   ...(n.inputs&&Object.keys(n.inputs).length?{inputs:n.inputs}:{}),
+   ...(n.role?{role:n.role}:{}),
+   ...(n.timeout_ms?{timeout_ms:n.timeout_ms}:{})})),
   edges:props.edges,models:props.models.map(m=>m.name),
   dependencies:props.missing.map(m=>({name:m.name,version:m.version||''}))})}
-function exportRecipe(){
+function exportCurrent(){
+ if(stack.value.length)return emit('toast','先返回上层保存子图再导出当前画布')
  const recipe=buildRecipe(props.nodes.length?'workflow':'')
  const a=document.createElement('a')
  a.href=URL.createObjectURL(new Blob([JSON.stringify(recipe,null,2)],{type:'application/json'}))
- a.download='recipe.json';a.click();emit('toast','配方已导出（密钥与本机路径已剔除）')}
+ a.download='recipe.json';a.click();emit('toast','当前画布配方已导出')}
+async function exportRecipe(){exportMode.value=true;exportSel.value=new Set()
+ if(!recipesOpen.value)await toggleRecipes();else loadRecipes()
+ emit('toast','勾选已保存工作流后点「导出所选 zip」，或导出当前画布')}
+function toggleExportSel(id){const n=new Set(exportSel.value)
+ n.has(id)?n.delete(id):n.add(id);exportSel.value=n}
+async function exportSelectedZip(){
+ const ids=[...exportSel.value]
+ if(!ids.length)return emit('toast','请先勾选要导出的工作流')
+ exportBusy.value=true
+ try{
+  if(props.demo){emit('toast','演示模式：已选 '+ids.length+' 个（真机打包 zip）');return}
+  const r=await fetch('/api/recipes/export-zip',{method:'POST',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({ids})})
+  if(!r.ok)throw new Error('HTTP '+r.status)
+  const blob=await r.blob(),a=document.createElement('a')
+  a.href=URL.createObjectURL(blob);a.download='lever-workflows.zip';a.click()
+  emit('toast','已导出 '+ids.length+' 个工作流 zip')
+ }catch(e){emit('toast','导出失败：'+e.message)}
+ finally{exportBusy.value=false}}
 /* ===== Saved-recipe library =====
    Backend: /api/recipes CRUD (see contract). Demo mode mirrors it in
    localStorage, storing the same preview shape the backend returns.
    currentRecipe remembers which library entry the canvas came from
    (loaded / first saved / imported) so Save overwrites it in place. */
 const recipesOpen=ref(false),recipes=ref([]),recipesBusy=ref(false),recipesErr=ref('')
+const exportMode=ref(false),exportSel=ref(new Set()),exportBusy=ref(false)
 const currentRecipe=ref(null) /* {id,name} | null */
+/* External canvas loads (template/example/agent-ui/draft restore)
+   bump canvasEpoch in App: the canvas no longer comes from the
+   remembered recipe, so Save must not overwrite it (P1-1). Recipe
+   loads from this panel set currentRecipe directly, no epoch bump. */
+watch(()=>props.canvasEpoch,()=>{currentRecipe.value=null})
 const menuFor=ref(null),menuPos=ref({top:0}),renameId=ref(null),renameText=ref('')
 const deleteId=ref(null),recipeBusyId=ref(null),saveBusy=ref(false)
 const saveNameOpen=ref(false),saveNameText=ref('')
@@ -366,14 +454,14 @@ async function recipesCall(method,path,body){
   if(method==='PUT'){if(body.name)r.name=body.name;r.preview=clone(body.recipe)}
   if(method==='DELETE'){demoWrite(list.filter(x=>x!==r));return{ok:true,data:{}}}
   r.updated_at=Date.now();demoWrite(list);return{ok:true,data:{recipe:recipeMeta(r)}}}
- const r=await api(path,{method,body:body?JSON.stringify(body):undefined})
- return r.ok&&r.data?.ok!==false?{ok:true,data:r.data}
-  :{ok:false,err:r.data?.error?.message||r.data?.error||'请求失败（'+r.status+'）'}}
+ try{const r=await api(path,{method,body:body?JSON.stringify(body):undefined})
+  return r.ok&&r.data?.ok!==false?{ok:true,data:r.data}
+   :{ok:false,err:r.data?.error?.message||r.data?.error||'请求失败（'+r.status+'）'}}
+ catch(e){return{ok:false,err:'网络错误：'+e.message+'（后端可能已断开，恢复后重试）'}}}
 async function loadRecipes(){
  recipesBusy.value=true;recipesErr.value=''
- const r=await recipesCall('GET','/api/recipes')
- recipesBusy.value=false
- if(r.ok)recipes.value=(r.data.recipes||[]).map(recipeMeta)
+ let r;try{r=await recipesCall('GET','/api/recipes')}finally{recipesBusy.value=false}
+ if(r?.ok)recipes.value=(r.data.recipes||[]).map(recipeMeta)
  else recipesErr.value=typeof r.err==='string'?r.err:'配方库载入失败'}
 function measureDock(){
  if(!dockRef.value||!wrapRef.value)return
@@ -426,15 +514,38 @@ function fmtWhen(ts){
  if(mins<1440)return Math.floor(mins/60)+' 小时前'
  if(mins<10080)return Math.floor(mins/1440)+' 天前'
  return d.toLocaleDateString()}
+/* One param fill replaces {{param.x}} in every node and clears the
+   red-frame missing marks for that param. */
+function fillParam({name,value}){
+ const ph='{{param.'+name+'}}'
+ const sub=v=>typeof v==='string'?v.split(ph).join(value)
+  :Array.isArray(v)?v.map(sub)
+  :v&&typeof v==='object'?Object.fromEntries(Object.entries(v).map(([k,x])=>[k,sub(x)])):v
+ for(const n of props.nodes){
+  for(const k of['objective','config','inputs'])if(n[k]!==undefined)n[k]=sub(n[k])
+  if(n.missingParams){n.missingParams=n.missingParams.filter(m=>m.name!==name)
+   if(!n.missingParams.length)delete n.missingParams}}
+ emit('update:nodes',[...props.nodes])
+ emit('toast','参数「'+name+'」已填入所有引用节点')}
 function applyPreview(p){
- const nodes=clone(p.nodes||[]).map(n=>({config:{},exposed:false,meta:'',preset:'',objective:'',...n,status:'queued'}))
- emit('update:nodes',nodes);emit('update:edges',clone(p.edges||[]))
- if(nodes[0])emit('select',nodes[0].id)}
+ const r=previewToCanvas(p)
+ if(r.err){emit('toast','载入失败：'+r.err);return null}
+ const pv=r.preview
+ /* exposed defaults ON for template/import loads; an explicit
+    false recorded in the recipe is respected (spread wins). */
+ const nodes=clone(pv.nodes||[]).map(n=>({config:{},exposed:true,meta:'',preset:'',objective:'',...n,status:'queued'}))
+ emit('update:nodes',nodes);emit('update:edges',clone(pv.edges||[]))
+ emit('update:workflowParams',clone(pv.params||[]))
+ if(nodes[0])emit('select',nodes[0].id)
+ const mp=pv.missingParams||[]
+ if(mp.length)emit('toast','缺失参数 '+mp.length+' 处：'+
+  [...new Set(mp.map(m=>m.nodeName+' 缺「'+m.label+'」'))].join('；')+'（红框节点，点开在参数里填）')
+ return pv}
 async function useRecipe(r){
  if(recipeBusyId.value)return
  recipeBusyId.value=r.id
- const res=await recipesCall('GET','/api/recipes/'+encodeURIComponent(r.id))
- recipeBusyId.value=null
+ let res;try{res=await recipesCall('GET','/api/recipes/'+encodeURIComponent(r.id))}
+ finally{recipeBusyId.value=null}
  const p=res.data?.recipe?.preview
  if(!res.ok||!p)return emit('toast','载入失败：'+(res.err||'配方内容缺失'))
  applyPreview(p)
@@ -451,24 +562,24 @@ function openMenu(r,ev){
 async function renameRecipe(r){
  const name=renameText.value.trim();if(!name)return emit('toast','名称不能为空')
  recipeBusyId.value=r.id
- const res=await recipesCall('PATCH','/api/recipes/'+encodeURIComponent(r.id),{name})
- recipeBusyId.value=null
+ let res;try{res=await recipesCall('PATCH','/api/recipes/'+encodeURIComponent(r.id),{name})}
+ finally{recipeBusyId.value=null}
  if(!res.ok)return emit('toast','改名失败：'+res.err)
  r.name=name;renameId.value=null
  if(currentRecipe.value?.id===r.id)currentRecipe.value.name=name
  emit('toast','已改名为「'+name+'」')}
 async function deleteRecipe(r){
  recipeBusyId.value=r.id
- const res=await recipesCall('DELETE','/api/recipes/'+encodeURIComponent(r.id))
- recipeBusyId.value=null
+ let res;try{res=await recipesCall('DELETE','/api/recipes/'+encodeURIComponent(r.id))}
+ finally{recipeBusyId.value=null}
  if(!res.ok)return emit('toast','删除失败：'+res.err)
  recipes.value=recipes.value.filter(x=>x.id!==r.id);deleteId.value=null;menuFor.value=null
  if(currentRecipe.value?.id===r.id)currentRecipe.value=null
  emit('toast','已删除配方「'+r.name+'」')}
 async function duplicateRecipe(r){
  menuFor.value=null;if(!r)return;recipeBusyId.value=r.id
- const res=await recipesCall('POST','/api/recipes/'+encodeURIComponent(r.id)+'/duplicate')
- recipeBusyId.value=null
+ let res;try{res=await recipesCall('POST','/api/recipes/'+encodeURIComponent(r.id)+'/duplicate')}
+ finally{recipeBusyId.value=null}
  if(!res.ok)return emit('toast','增加副本失败：'+res.err)
  if(res.data?.recipe)recipes.value.unshift(recipeMeta(res.data.recipe));else loadRecipes()
  emit('toast','已增加副本「'+(res.data?.recipe?.name||r.name+' 副本')+'」')}
@@ -484,9 +595,8 @@ async function saveCurrent(){
  if(saveBusy.value)return
  saveBusy.value=true
  const{name,id}=currentRecipe.value
- const res=await recipesCall('PUT','/api/recipes/'+encodeURIComponent(id),
-  {name,recipe:buildRecipe(name)})
- saveBusy.value=false
+ let res;try{res=await recipesCall('PUT','/api/recipes/'+encodeURIComponent(id),
+  {name,recipe:buildRecipe(name)})}finally{saveBusy.value=false}
  if(!res.ok){
   if(/不存在|not found|404/i.test(String(res.err))){currentRecipe.value=null
    emit('toast','原配方已不在库中，请重新命名保存');onSaveClick();return}
@@ -498,8 +608,8 @@ async function confirmSaveName(){
  const name=saveNameText.value.trim();if(!name)return emit('toast','名称不能为空')
  if(saveBusy.value)return
  saveBusy.value=true
- const res=await recipesCall('POST','/api/recipes',{name,recipe:buildRecipe(name)})
- saveBusy.value=false
+ let res;try{res=await recipesCall('POST','/api/recipes',{name,recipe:buildRecipe(name)})}
+ finally{saveBusy.value=false}
  if(!res.ok)return emit('toast','保存失败：'+res.err)
  const saved=res.data?.recipe
  currentRecipe.value={id:saved?.id,name:saved?.name||name}
@@ -510,6 +620,37 @@ async function confirmSaveName(){
    (version, node types, edges; secrets + reserved fields stripped)
    -> preview -> confirm loads onto canvas. Never auto-runs. */
 const importOpen=ref(false),importText=ref(''),importPreview=ref(null),importErr=ref(''),importBusy=ref(false)
+/* Import progress: every async import path (zip preview / zip save /
+   recipe preview / file read / confirm-save) goes through
+   importBegin/importEnd with an AbortController timeout, a visible
+   stage label, and a generation token — so a hung request times out
+   with a clear error, a superseded/cancelled op can never clobber
+   state, and importBusy resets on EVERY exit (success, HTTP error,
+   network error, timeout, cancel, early validation return). */
+const importStage=ref('')
+let importSeq=0,importAbort=null
+const IMPORT_TIMEOUT={zipPreview:60000,zipSave:120000,recipe:30000,save:30000}
+function importReset(){importSeq++;importAbort?.abort();importAbort=null
+ importBusy.value=false;importStage.value=''}
+function importBegin(stage,timeoutMs){
+ importAbort?.abort()
+ const seq=++importSeq,ctl=new AbortController();importAbort=ctl
+ importBusy.value=true;importStage.value=stage
+ const timer=setTimeout(()=>ctl.abort(new Error('import-timeout')),timeoutMs)
+ return{seq,signal:ctl.signal,
+  done:()=>{clearTimeout(timer)
+   if(seq===importSeq){importBusy.value=false;importStage.value='';importAbort=null}},
+  stale:()=>seq!==importSeq}}
+function cancelImport(){if(!importBusy.value)return
+ importReset();importErr.value='已取消导入校验，可重新选择文件或粘贴 JSON'}
+const importErrText=(r,fallback)=>{const e=r?.data?.error
+ return((e?.message||fallback)+(e?.code?'（错误码 '+e.code+'）':'')
+  +(r?.status?'（HTTP '+r.status+'）':''))}
+const importCatch=(op,e,what,timeoutMs)=>{
+ if(op.stale())return /* superseded or user-cancelled: stay silent */
+ importErr.value=e?.name==='AbortError'||e?.message==='import-timeout'
+  ?what+'超时（'+Math.round(timeoutMs/1000)+' 秒无响应），已中止，可重试；若反复超时请检查服务是否在运行'
+  :what+'失败：'+(e?.message||e)}
 /* Zip batch import (docs/agent-ui-api.md §3): pick .zip -> preview
    items -> check ok ones -> batch-save to recipe library. The File
    is kept so the save call re-uploads it with select=[paths]. */
@@ -517,73 +658,100 @@ const zipFile=ref(null),zipItems=ref(null),zipPkg=ref(null),zipSel=ref({}),zipRe
 const zipOkCount=computed(()=>(zipItems.value||[]).filter(i=>i.status==='ok').length)
 const zipSelCount=computed(()=>(zipItems.value||[]).filter(i=>i.status==='ok'&&zipSel.value[i.path]).length)
 function resetZip(){zipFile.value=null;zipItems.value=null;zipPkg.value=null;zipSel.value={};zipResult.value=null}
-async function zipCall(path,extra={}){const fd=new FormData();fd.append('file',zipFile.value)
+async function zipCall(path,extra={},signal){const fd=new FormData();fd.append('file',zipFile.value)
  for(const[k,v]of Object.entries(extra))fd.append(k,v)
- const r=await fetch(path,{method:'POST',body:fd});let data=null
- try{data=await r.json()}catch(e){}
+ let r;try{r=await fetch(path,{method:'POST',body:fd,signal})}
+ catch(e){if(e?.name!=='AbortError')
+  dispatchEvent(new CustomEvent('lever:backend-down'));throw e}
+ dispatchEvent(new CustomEvent('lever:backend-up'));let data=null
+ try{data=await r.json()}catch(e){if(e?.name==='AbortError')throw e}
  return{ok:r.ok,status:r.status,data}}
 async function previewZip(f){resetZip();zipFile.value=f;importErr.value='';importPreview.value=null
- if(props.demo){importErr.value='演示模式不支持 zip 导入，请在正式版使用';return}
- if(f.size>20*1024*1024){importErr.value='zip 包超过 20MB 上限，已拒绝';return}
- importBusy.value=true
- try{const r=await zipCall('/api/workflows/import-recipe-zip')
+ if(props.demo){importReset();importErr.value='演示模式不支持 zip 导入，请在正式版使用';return}
+ if(f.size>20*1024*1024){importReset();importErr.value='zip 包超过 20MB 上限，已拒绝';return}
+ const op=importBegin('上传并校验 zip 包（'+(f.size/1048576).toFixed(1)+' MB）…',IMPORT_TIMEOUT.zipPreview)
+ try{const r=await zipCall('/api/workflows/import-recipe-zip',{},op.signal)
+  if(op.stale())return
+  importStage.value='整理 zip 预览结果…'
   if(r.ok&&r.data?.items){zipItems.value=r.data.items;zipPkg.value=r.data.package
    const sel={};for(const i of r.data.items)if(i.status==='ok')sel[i.path]=true;zipSel.value=sel
    if(!zipOkCount.value)importErr.value='包内没有可导入的工作流（见下方逐项原因）'}
-  else importErr.value=r.data?.error?.message||'zip 预览失败（'+r.status+'）'}
- catch(e){importErr.value='zip 预览失败：'+e.message}
- finally{importBusy.value=false}}
-async function confirmZipImport(){if(!zipFile.value||!zipSelCount.value)return
+  else importErr.value=importErrText(r,'zip 预览失败')}
+ catch(e){importCatch(op,e,'zip 预览',IMPORT_TIMEOUT.zipPreview)}
+ finally{op.done()}}
+async function confirmZipImport(){if(!zipFile.value||!zipSelCount.value||importBusy.value)return
  const select=zipItems.value.filter(i=>i.status==='ok'&&zipSel.value[i.path]).map(i=>i.path)
- importBusy.value=true;importErr.value=''
- try{const r=await zipCall('/api/recipes/import-zip',{select:JSON.stringify(select)})
-  if(r.ok){zipResult.value=r.data
+ importErr.value=''
+ const op=importBegin('批量存入配方库（'+select.length+' 个）…',IMPORT_TIMEOUT.zipSave)
+ try{const r=await zipCall('/api/recipes/import-zip',{select:JSON.stringify(select)},op.signal)
+  if(op.stale())return
+  if(r.ok&&r.data){zipResult.value=r.data
    for(const sv of (r.data.saved||[]).slice().reverse())
     if(sv.recipe)recipes.value.unshift(recipeMeta(sv.recipe))
    emit('toast','已批量存入 '+(r.data.saved||[]).length+' 个配方到配方库（未执行）'+
     ((r.data.failed||[]).length?'，'+r.data.failed.length+' 个失败见弹窗':'')+'，可在配方库载入画布')}
-  else importErr.value=r.data?.error?.message||'批量存入失败（'+r.status+'）'}
- catch(e){importErr.value='批量存入失败：'+e.message}
- finally{importBusy.value=false}}
+  else importErr.value=importErrText(r,'批量存入失败')}
+ catch(e){importCatch(op,e,'批量存入',IMPORT_TIMEOUT.zipSave)}
+ finally{op.done()}}
 async function previewRecipe(txt){
  importErr.value='';importPreview.value=null
- if(!txt||!txt.trim()){importErr.value='请先选择配方文件，或粘贴配方 JSON';return}
- importBusy.value=true
+ if(!txt||!txt.trim()){importReset();importErr.value='请先选择配方文件，或粘贴配方 JSON';return}
+ const op=importBegin(props.demo?'本地解析配方…':'服务端校验配方（版本/节点/连线）…',IMPORT_TIMEOUT.recipe)
  try{
   if(props.demo){const r=parseRecipeLocal(txt)
    if(r.err)importErr.value=r.err;else importPreview.value=r.preview;return}
-  const r=await api('/api/workflows/import-recipe',{method:'POST',body:JSON.stringify({text:txt})})
+  const r=await api('/api/workflows/import-recipe',{method:'POST',
+   body:JSON.stringify({text:txt}),signal:op.signal})
+  if(op.stale())return
   if(r.ok&&r.data?.preview)importPreview.value=r.data.preview
-  else importErr.value=r.data?.error?.message||'配方校验失败'
- }finally{importBusy.value=false}}
+  else importErr.value=importErrText(r,'配方校验失败')
+ }catch(e){importCatch(op,e,'配方校验',IMPORT_TIMEOUT.recipe)}
+ finally{op.done()}}
+function readRecipeFile(f){resetZip()
+ if(f.size>1024*1024){importReset();importErr.value='配方文件超过 1MB 上限，已拒绝';return}
+ const op=importBegin('读取配方文件…',IMPORT_TIMEOUT.recipe)
+ f.text().then(txt=>{if(op.stale())return;op.done()
+   importText.value=txt;previewRecipe(txt)})
+  .catch(e=>{if(!op.stale())importErr.value='读取配方文件失败：'+(e?.message||e)})
+  .finally(()=>op.done())}
 function onImportFile(ev){const f=ev.target.files?.[0];ev.target.value=''
  if(!f)return
  if(/\.zip$/i.test(f.name)||f.type==='application/zip'){previewZip(f);return}
- resetZip()
- if(f.size>1024*1024){importErr.value='配方文件超过 1MB 上限，已拒绝';return}
- f.text().then(txt=>{importText.value=txt;previewRecipe(txt)})}
-async function confirmImport(){const p=importPreview.value;if(!p)return
- try{emit('update:nodes',clone(p.nodes));emit('update:edges',clone(p.edges||[]))}
- catch(e){importErr.value='导入失败：'+e.message;return}
- if(p.nodes[0])emit('select',p.nodes[0].id)
+ readRecipeFile(f)}
+async function confirmImport(){const p=importPreview.value;if(!p||importBusy.value)return
+ const pv=applyPreview(p);if(!pv)return
  importOpen.value=false;importPreview.value=null;importText.value=''
  /* Imported recipes join the library automatically and become the
     current recipe, so later Save overwrites this entry. */
  const recipe=stripSecrets({name:p.name,version:p.version||1,
-  nodes:p.nodes.map(n=>({id:n.id,type:n.type,name:n.name,x:n.x,y:n.y,
-   objective:n.objective||'',preset:n.preset||'',config:n.config||{},exposed:!!n.exposed})),
-  edges:p.edges||[],models:p.models||[],dependencies:p.dependencies||[]})
- const res=await recipesCall('POST','/api/recipes',{name:p.name,recipe})
- if(res.ok){const saved=res.data?.recipe
-  currentRecipe.value={id:saved?.id,name:saved?.name||p.name}
-  if(saved)recipes.value.unshift(recipeMeta(saved))
-  emit('toast','配方「'+p.name+'」已导入画布并存入配方库（未执行），请检查缺失能力后运行')}
- else{currentRecipe.value=null
-  emit('toast','配方「'+p.name+'」已导入画布（未执行），但存入配方库失败：'+res.err)}}
+  ...((pv.params||p.params)?.length?{params:pv.params||p.params}:{}),
+  nodes:pv.nodes.map(n=>({id:n.id,type:n.type,name:n.name,x:n.x,y:n.y,
+   objective:n.objective||'',preset:n.preset||'',config:n.config||{},exposed:n.exposed!==false,
+   ...(n.outputs?{outputs:n.outputs}:{}),
+   ...(n.inputs&&Object.keys(n.inputs).length?{inputs:n.inputs}:{}),
+   ...(n.role?{role:n.role}:{}),
+   ...(n.timeout_ms?{timeout_ms:n.timeout_ms}:{})})),
+  edges:pv.edges||[],models:p.models||[],dependencies:p.dependencies||[]})
+ const op=importBegin('存入配方库…',IMPORT_TIMEOUT.save)
+ try{
+  const res=await Promise.race([recipesCall('POST','/api/recipes',{name:p.name,recipe}),
+   new Promise((_,rej)=>op.signal.addEventListener('abort',
+    ()=>rej(new Error('import-timeout')),{once:true}))])
+  if(op.stale())return
+  if(res.ok){const saved=res.data?.recipe
+   currentRecipe.value={id:saved?.id,name:saved?.name||p.name}
+   if(saved)recipes.value.unshift(recipeMeta(saved))
+   emit('toast','配方「'+p.name+'」已导入画布并存入配方库（未执行），请检查缺失能力后运行')}
+  else{currentRecipe.value=null
+   emit('toast','配方「'+p.name+'」已导入画布（未执行），但存入配方库失败：'+res.err)}
+ }catch(e){if(!op.stale()){currentRecipe.value=null
+   emit('toast','配方「'+p.name+'」已导入画布（未执行），但存入配方库'
+    +(e?.message==='import-timeout'?'超时（'+IMPORT_TIMEOUT.save/1000+' 秒）':'失败：'+(e?.message||e)))}}
+ finally{op.done()}}
 function onDrop(ev){ev.preventDefault();const f=ev.dataTransfer.files[0];if(!f)return
  importOpen.value=true
  if(/\.zip$/i.test(f.name)||f.type==='application/zip'){previewZip(f);return}
- resetZip();f.text().then(txt=>{importText.value=txt;previewRecipe(txt)})}
+ readRecipeFile(f)}
 /* Delete / Backspace deletes the selected node (and its edges).
    Never while typing: any input / textarea / select / contenteditable
    focus (params tab, search, rename, import…) keeps its keystrokes,
@@ -600,8 +768,12 @@ function onCanvasKeydown(e){
  if(saveNameOpen.value||importOpen.value)return
  e.preventDefault()
  if(!e.repeat)delNode()}
-onMounted(()=>addEventListener('keydown',onCanvasKeydown))
+onMounted(()=>{addEventListener('keydown',onCanvasKeydown)
+ /* params panel defaults open on entering the canvas (hard
+    switch afterwards: closing it stays closed until re-entry) */
+ if(!props.sideOpen)emit('update:sideOpen',true)})
 onBeforeUnmount(()=>{
+ importReset() /* abort any in-flight import; busy never outlives the canvas */
  removeEventListener('keydown',onCanvasKeydown)
  /* leaving the workflow canvas auto-closes the pinned capability
     panel, so it does not reappear on return */
@@ -618,6 +790,9 @@ function doSearch(){const q=search.value.trim();if(!q)return
 <template>
 <div class="canvaswrap" ref="wrapRef" :class="'dock-'+dock.edge" :style="{'--dockscale':dockScale}">
  <div class="titlepill"><b>{{nodes.length?'工作流':''}}</b><span class="muted small num">{{stats}}</span>
+  <span v-if="progress.active" class="runprog" :title="`已完成 ${progress.done}/${progress.total}`">
+   <span class="runprog-track"><i :style="{width:progress.pct+'%'}"></i></span>
+   <span class="num">已结束 {{progress.done+progress.failed}}/{{progress.total}} · {{progress.pct}}%<template v-if="progress.running"> · 运行中 {{progress.running}}</template><template v-if="progress.failed"> · 失败 {{progress.failed}}</template></span></span>
   <span class="chip" :class="missing.length?'err':'ok'">{{missing.length?`缺失能力 ${missing.length}`:'所需能力均已加载'}}</span><span v-if="paramMissing" class="chip err">缺失参数 {{paramMissing}}（红框节点）</span><span v-if="mismatched" class="chip err">连线类型不匹配 {{mismatched}}（红虚线）</span></div>
  <nav class="dock" ref="dockRef" :class="{vert:dockVertical,rev:expandBack,collapsed:dock.collapsed,dragging:!!dragging}"
    :style="dockStyle" aria-label="工作流工具">
@@ -651,7 +826,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
    <button class="dockbtn" :aria-label="t('导出配方')" @click="exportRecipe">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M7.5 8 12 3.5 16.5 8"/><path d="M4 15.5v3A2.5 2.5 0 0 0 6.5 21h11A2.5 2.5 0 0 0 20 18.5v-3"/></svg>
     <span class="tip">{{t('导出配方')}}</span></button>
-   <button class="dockbtn" :aria-label="t('导入配方')" @click="importOpen=true;importErr='';importPreview=null">
+   <button class="dockbtn" :aria-label="t('导入配方')" @click="importOpen=true;if(!importBusy){importErr='';importPreview=null}">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M4 15.5v3A2.5 2.5 0 0 0 6.5 21h11A2.5 2.5 0 0 0 20 18.5v-3"/></svg>
     <span class="tip">{{t('导入配方')}}</span></button>
    <span class="docksep"></span>
@@ -679,6 +854,11 @@ function doSearch(){const q=search.value.trim();if(!q)return
    <span v-if="currentRecipe" class="muted small recipes-cur">{{t('当前')}}：{{currentRecipe.name}}</span>
    <button class="recipes-x" :aria-label="t('关闭')" @click="recipesOpen=false;menuFor=null">×</button>
   </header>
+  <div v-if="exportMode" class="exportbar">
+   <button class="btn sm primary" :disabled="exportBusy||!exportSel.size" @click="exportSelectedZip">导出所选 zip（{{exportSel.size}}）</button>
+   <button class="btn sm" @click="exportCurrent">导出当前画布</button>
+   <button class="btn sm" @click="exportMode=false;exportSel=new Set()">取消</button>
+  </div>
   <div class="recipes-list" @scroll="menuFor=null">
    <p v-if="recipesBusy" class="recipes-note">{{t('载入中…')}}</p>
    <div v-else-if="recipesErr" class="recipes-note">
@@ -706,7 +886,9 @@ function doSearch(){const q=search.value.trim();if(!q)return
       <button class="btn sm" @click="deleteId=null">{{t('取消')}}</button>
      </template>
      <template v-else>
-      <button class="recipe-main" :title="t('点击载入画布（不自动运行）')" @click="useRecipe(r)">
+      <input v-if="exportMode" type="checkbox" class="exportchk" :checked="exportSel.has(r.id)"
+       :aria-label="'选择导出 '+r.name" @change="toggleExportSel(r.id)">
+      <button class="recipe-main" :title="t('点击载入画布（不自动运行）')" @click="exportMode?toggleExportSel(r.id):useRecipe(r)">
        <span class="recipe-name"><i v-if="currentRecipe?.id===r.id" class="recipe-dot"></i>{{r.name}}</span>
        <span class="recipe-meta num">{{r.node_count}} {{t('节点')}} · {{r.edge_count}} {{t('连线')}}<template v-if="r.updated_at"> · {{fmtWhen(r.updated_at)}}</template></span>
       </button>
@@ -763,7 +945,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
     <p v-if="!models.length" class="muted">{{t('尚未配置模型，去设置侧栏填 API。')}}</p>
    </div>
    <div v-else class="pane">
-    <NodeParams v-if="sel" :key="sel.id" :node="sel" @delete="delNode"
+    <NodeParams v-if="sel" :key="sel.id" :node="sel" @delete="delNode" @fill-param="fillParam"
      @enter-subgraph="enterSubgraph" @export-subgraph="exportSubgraph"
      @change="syncNodes"/>
     <p v-else class="muted">点一个节点看参数。</p>
@@ -886,7 +1068,8 @@ function doSearch(){const q=search.value.trim();if(!q)return
   <aside class="card formside"><h3>运行状态</h3>
    <p class="muted small">调整左侧参数后点「运行工作流」，节点状态实时回到节点图与任务中心。缺失能力未补齐时运行禁用。</p>
    <p><span class="chip" :class="missing.length?'err':'ok'">{{missing.length?`缺失 ${missing.length} 项`:'可以运行'}}</span></p>
-   <button class="btn primary" :disabled="missing.length>0" @click="emit('run')">{{t('运行工作流')}}</button>
+   <button class="btn primary" :disabled="missing.length>0"
+    @click="stack.length?emit('toast','先返回上层保存子图再运行'):emit('run')">{{t('运行工作流')}}</button>
   </aside>
  </div>
 
@@ -912,7 +1095,9 @@ function doSearch(){const q=search.value.trim();if(!q)return
    <div class="field"><label>或粘贴配方 JSON</label>
     <textarea class="inp num" rows="7" v-model="importText" placeholder='{"name":"workflow","version":1,"nodes":[...],"edges":[...]}'></textarea></div>
    <div class="row"><button class="btn" :disabled="importBusy" @click="previewRecipe(importText)">{{importBusy?'校验中…':'解析预览'}}</button>
-    <button class="btn" @click="importOpen=false">取消</button></div>
+    <button v-if="importBusy" class="btn" @click="cancelImport">取消校验</button>
+    <button class="btn" @click="importOpen=false">关闭</button></div>
+   <p v-if="importBusy" class="small importstage" role="status"><span class="importspin"></span>{{importStage||'处理中…'}}</p>
    <p v-if="importErr" class="small" style="color:var(--danger,#c0392b)">{{importErr}}</p>
    <div v-if="zipItems" class="card" style="margin-top:14px">
     <b>zip 预览：{{zipPkg?.filename||zipFile?.name}}</b>
@@ -953,7 +1138,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
     <div v-if="importPreview.stripped?.length" class="muted small">已剥离秘密/保留字段：{{importPreview.stripped.join(', ')}}</div>
     <p v-if="nodes.length" class="small" style="color:var(--warn,#b26a00)">确认导入将替换当前画布的 {{nodes.length}} 个节点（未保存的改动会丢失）。</p>
     <div class="row" style="margin-top:10px">
-     <button class="btn primary" @click="confirmImport">确认导入到画布</button>
+     <button class="btn primary" :disabled="importBusy" @click="confirmImport">{{importBusy?'处理中…':'确认导入到画布'}}</button>
      <button class="btn" @click="importPreview=null">重新选择</button></div>
    </div>
   </div>
@@ -965,6 +1150,10 @@ function doSearch(){const q=search.value.trim();if(!q)return
 /* dock metrics: halved size scaled back up 1.3x per user; mobile bumps touch targets below */
 --db:calc(23px*var(--dockscale,1.3));--da:calc(31px*var(--dockscale,1.3));--dt:calc(27px*var(--dockscale,1.3));--dpad:calc(5px*var(--dockscale,1.3));--dgap:calc(3px*var(--dockscale,1.3));--dr:calc(16px*var(--dockscale,1.3));--dgrip:calc(15px*var(--dockscale,1.3));--dockoff:calc(62px*var(--dockscale,1.3))}
 /* floating title pill (toolbar row removed: canvas takes the full area) */
+.runprog{display:inline-flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.runprog-track{width:150px;height:7px;border-radius:99px;background:color-mix(in srgb,var(--line) 70%,transparent);overflow:hidden}
+.runprog-track i{display:block;height:100%;border-radius:99px;transition:width .6s ease;
+ background:linear-gradient(90deg,#7c6cf0,#22a06b)}
 .titlepill{position:absolute;top:12px;left:12px;z-index:12;display:flex;align-items:center;gap:10px;
 padding:8px 16px;border-radius:999px;background:var(--glass);backdrop-filter:blur(20px) saturate(1.6);
 border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);box-shadow:var(--shadow);
@@ -1217,6 +1406,12 @@ transition:background .22s,filter .22s,transform .3s cubic-bezier(.22,1.4,.36,1)
 .recipes-menu button:active{transform:scale(.96);box-shadow:inset 0 2px 6px rgba(0,0,0,.26)}
 .recipes-menu button.danger{color:var(--err)}
 .savemodal{max-width:400px}
+.importstage{display:flex;align-items:center;gap:8px;color:var(--muted);margin:10px 0 0}
+.importspin{flex:none;width:14px;height:14px;border-radius:50%;
+ border:2px solid var(--line);border-top-color:var(--accent);
+ animation:importspin .8s linear infinite}
+@keyframes importspin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.importspin{animation:none}}
 /* capability panel: identical liquid-glass shell to .recipes, but
    pinned under the recipes panel + its backdrop (z 29/28) so opening
    recipes stacks above it without closing it; closing recipes

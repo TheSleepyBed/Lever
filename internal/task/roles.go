@@ -29,7 +29,25 @@ func LoadRoles(path string) (map[string]RolePreset, error) {
 		return nil, fmt.Errorf("task: %s: %w", path, err)
 	}
 	for name, r := range parsed {
-		roles[name] = r
+		// Merge over defaults: roles.yaml carries tools/levels;
+		// the system prompt stays in prompt/subagent-<role>.md
+		// unless the yaml explicitly overrides it.
+		base := roles[name]
+		if r.Description != "" {
+			base.Description = r.Description
+		}
+		if r.SystemPrompt != "" {
+			base.SystemPrompt = r.SystemPrompt
+		}
+		if len(r.Tools) > 0 {
+			base.Tools = r.Tools
+		}
+		base.PermissionLevel = r.PermissionLevel
+		if r.TimeoutMs != 0 {
+			base.TimeoutMs = r.TimeoutMs
+		}
+		base.Name = name
+		roles[name] = base
 	}
 	if err := ValidateRoles(roles); err != nil {
 		return nil, err

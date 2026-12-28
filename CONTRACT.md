@@ -1,6 +1,10 @@
+> **历史文档（2026-12-27 并行开发期契约快照）**：节点类型/API/路径等
+> 已与现状脱节，仅保留备查，**不要当现状引用**。现状以 `HANDOVER.md`、
+> `README.zh-CN.md`、`API.md` 为准。
+
 # P0 模块契约（并行开发，勿改他人包）
 module lever, go 1.23. 依赖仅: modernc.org/sqlite, golang.org/x/crypto, golang.org/x/sys.
-Go: ~/workspace/tools/go/bin/go ; GOPATH/GOCACHE 放 ~/workspace/private-agent/.gocache 等本地目录, GOFLAGS=-mod=mod, GOPROXY 默认.
+Go: ~/workspace/tools/go/bin/go ; GOPATH/GOCACHE 放 ~/workspace/Lever/.gocache 等本地目录, GOFLAGS=-mod=mod, GOPROXY 默认.
 ## internal/obs
 type Logger interface{ Info/Warn/Error(event string, kv ...any) } // JSONL落盘+stderr, kv成对
 func NewLogger(path string, maxBytes int64, keep int) (*FileLogger,error) // 轮转

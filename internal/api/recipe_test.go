@@ -108,3 +108,50 @@ func TestValidateRecipeTemplateDependsOnEdges(t *testing.T) {
 		t.Errorf("name fallback = %v", p.Nodes[1]["name"])
 	}
 }
+
+func TestValidateRecipePreservesTemplateParams(t *testing.T) {
+	raw := `{"name":"tpl","params":[
+	  {"name":"question","label":"要查的问题","type":"string","required":true},
+	  {"name":"top_k","label":"召回条数","type":"int","default":5}],
+	 "nodes":[{"id":"s","type":"start","preset":"start","inputs":{"question":"{{param.question}}"}},
+	          {"id":"e","type":"end","preset":"end","depends_on":["s"]}],
+	 "edges":[{"from":"s","to":"e","kind":"text","sourceHandle":"text","targetHandle":"text"}]}`
+	p, err := validateRecipe([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Params) != 2 || !p.Params[0].Required || p.Params[0].Label != "要查的问题" {
+		t.Fatalf("params not preserved: %+v", p.Params)
+	}
+	if p.Edges[0]["targetHandle"] != "text" || p.Edges[0]["sourceHandle"] != "text" {
+		t.Fatalf("edge handles dropped: %+v", p.Edges[0])
+	}
+}
+
+func TestUnresolvedParamPlaceholders(t *testing.T) {
+	nodes := []json.RawMessage{
+		json.RawMessage(`{"id":"a","inputs":{"q":"{{param.question}} {{param.top_k}}"}}`),
+		json.RawMessage(`{"id":"b","inputs":{"q":"{{param.question}} {{a.output}}"}}`),
+	}
+	got := unresolvedParamPlaceholders(nodes)
+	if len(got) != 2 || got[0] != "question" || got[1] != "top_k" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestValidateRecipeTypedPortsAreNotBranches(t *testing.T) {
+	raw := `{"name":"t","nodes":[
+	  {"id":"a","type":"llm","preset":"fast","objective":"x"},
+	  {"id":"b","type":"end","preset":"end"}],
+	 "edges":[{"from":"a","to":"b","kind":"envelope","sourceHandle":"envelope","targetHandle":"envelope"}]}`
+	p, err := validateRecipe([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := p.Edges[0]["branch"]; has {
+		t.Fatalf("typed port became branch gate: %+v", p.Edges[0])
+	}
+	if p.Edges[0]["sourceHandle"] != "envelope" {
+		t.Fatalf("sourceHandle lost: %+v", p.Edges[0])
+	}
+}

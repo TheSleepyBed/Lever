@@ -56,7 +56,12 @@ async function report(body) {
    timeout (login page / demo shell without the hook). */
 function askApp(cmd) {
   return new Promise(resolve => {
-    const timer = setTimeout(() => { cleanup(); resolve(null) }, 1200)
+    /* run/refresh do real backend work; a 1.2s timeout would ack a
+       false failure (and invite a duplicate replay) while App is
+       still legitimately working. */
+    const waitMs = cmd.action === 'run_current' ? 60000
+      : cmd.action === 'refresh' ? 30000 : 15000
+    const timer = setTimeout(() => { cleanup(); resolve(null) }, waitMs)
     const onAck = ev => {
       if (ev.detail?.command_id !== cmd.id) return
       cleanup(); resolve(ev.detail)
@@ -67,9 +72,13 @@ function askApp(cmd) {
   })
 }
 
+const inFlight = new Set()
 async function execute(cmd) {
-  if (!cmd?.id || executed.has(cmd.id)) return
-  markExecuted(cmd.id)
+  if (!cmd?.id || executed.has(cmd.id) || inFlight.has(cmd.id)) return
+  inFlight.add(cmd.id)
+  try { await executeInner(cmd) } finally { inFlight.delete(cmd.id) }
+}
+async function executeInner(cmd) {
   const ack = await askApp(cmd)
   let ok = ack ? ack.ok !== false : false
   let detail = ack?.detail || ''
@@ -80,6 +89,10 @@ async function execute(cmd) {
   }
   if (!ack && cmd.action === 'snapshot') { ok = true; detail = '结构化快照已回报' }
   if (!ok && !detail) detail = '页面未确认执行（可能未登录或画布未挂载）'
+  /* Mark executed only after real success (P1-6): a failed/timed-out
+     command stays replayable via hello instead of being silently
+     dropped while the agent believes it ran. */
+  if (ok) markExecuted(cmd.id)
   await new Promise(r => setTimeout(r, 150)) /* let Vue settle */
   const snap = agentUiSnapshot()
   if (ack?.workflow_name) snap.workflow_name = ack.workflow_name

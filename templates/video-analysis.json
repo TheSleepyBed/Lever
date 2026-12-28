@@ -1,5 +1,5 @@
 {
- "description": "用视频理解技能抽帧转写，模型回答问题，审批后保存笔记。",
+ "description": "【需自备：video-understanding 技能——不随包出厂，需先在 Skills-MCP 导入并启用，否则 skill 节点会失败】用视频理解技能抽帧转写，模型回答问题，审批后保存笔记。",
  "id": "video-analysis",
  "keywords": [
   "视频分析",

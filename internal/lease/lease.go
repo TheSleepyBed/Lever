@@ -16,6 +16,13 @@ import (
 	"time"
 )
 
+// currentBackend may be implemented by Backend to read the shared
+// row back, so Current() reflects other processes, not just this
+// Manager's memory.
+type currentBackend interface {
+	LeaseCurrentRow() (holder string, acquired, heartbeat, expires *time.Time, err error)
+}
+
 // Backend is the cross-process lease store (storage.DB satisfies it).
 type Backend interface {
 	LeaseTryAcquire(holder string, ttl time.Duration) (bool, error)
@@ -24,7 +31,12 @@ type Backend interface {
 }
 
 type Snapshot struct {
-	Holder      string     `json:"holder"`
+	Holder string `json:"holder"`
+	// Held is the authoritative "someone actually holds it now":
+	// false when free or when the recorded holder's TTL expired
+	// (Holder is then cleared so status UIs cannot show a stale
+	// holder for a lease that is in fact reclaimable).
+	Held        bool       `json:"held"`
 	AcquiredAt  *time.Time `json:"acquired_at,omitempty"`
 	HeartbeatAt *time.Time `json:"heartbeat_at,omitempty"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
@@ -134,23 +146,63 @@ func (m *Manager) Heartbeat(holder string) (bool, error) {
 // Release frees the lease if holder owns it. Releasing someone
 // else's lease is a no-op, never a steal.
 func (m *Manager) Release(holder string) error {
+	var err error
 	if m.backend != nil {
-		if err := m.backend.LeaseRelease(holder); err != nil {
-			return err
-		}
+		err = m.backend.LeaseRelease(holder)
 	}
+	// Always clear the local view for our own holder, even if the
+	// backend write failed: the task that held it has ended, and a
+	// status interface still naming it would be a lie. The backend
+	// row, if the write truly failed, expires by TTL.
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.holder == holder {
 		m.holder = ""
 		m.expires = time.Time{}
 		m.broadcastLocked()
 	}
-	return nil
+	m.mu.Unlock()
+	return err
 }
 
-// Current returns the local view of the lease.
+// Current returns the authoritative lease view: the shared
+// backend row when available (another process may hold/release
+// it), else this Manager's memory. An expired holder is reported
+// as not held with Holder cleared — the lease is reclaimable, so
+// naming the stale holder would contradict TryAcquire reality.
 func (m *Manager) Current() Snapshot {
+	if cb, ok := m.backend.(currentBackend); ok {
+		if holder, acq, hb, exp, err := cb.LeaseCurrentRow(); err == nil {
+			s := Snapshot{Holder: holder, AcquiredAt: acq, HeartbeatAt: hb, ExpiresAt: exp}
+			if holder != "" && exp != nil && time.Now().After(*exp) {
+				s.Expired = true
+				s.Holder = ""
+				return s
+			}
+			s.Held = holder != ""
+			if !s.Held {
+				s.AcquiredAt, s.HeartbeatAt, s.ExpiresAt = nil, nil, nil
+			}
+			// Keep the local mirror in sync for ExpireStale etc.
+			m.mu.Lock()
+			if s.Held {
+				m.holder = holder
+				if acq != nil {
+					m.acquired = *acq
+				}
+				if hb != nil {
+					m.heartbeat = *hb
+				}
+				if exp != nil {
+					m.expires = *exp
+				}
+			} else if m.holder == holder || holder == "" {
+				m.holder = ""
+				m.expires = time.Time{}
+			}
+			m.mu.Unlock()
+			return s
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := Snapshot{Holder: m.holder}
@@ -158,6 +210,10 @@ func (m *Manager) Current() Snapshot {
 		a, h, e := m.acquired, m.heartbeat, m.expires
 		s.AcquiredAt, s.HeartbeatAt, s.ExpiresAt = &a, &h, &e
 		s.Expired = time.Now().After(m.expires)
+		s.Held = !s.Expired
+		if s.Expired {
+			s.Holder = ""
+		}
 	}
 	return s
 }

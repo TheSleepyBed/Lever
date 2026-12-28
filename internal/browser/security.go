@@ -313,6 +313,30 @@ func (p Policy) ValidateNavigationURL(ctx context.Context, raw string) (*url.URL
 	return u, nil
 }
 
+// ValidateCurrentURL re-checks the URL the browser is actually on
+// after an action/redirect (R04-02). Initial navigation validation
+// is not enough: a public page can redirect, meta-refresh, or
+// induce a click into a private target, and the snapshot would
+// then hand private page content to the model. Only about:blank
+// and policy-passing http/https URLs are acceptable current pages.
+func (p Policy) ValidateCurrentURL(ctx context.Context, raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "about:blank" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return &Error{Code: "browser_bad_url",
+			Message: fmt.Sprintf("current page URL %q is not parseable; refusing to read it", raw)}
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return &Error{Code: "browser_blocked_scheme",
+			Message: fmt.Sprintf("current page scheme %q is forbidden in the agent browser (http/https only)", u.Scheme)}
+	}
+	_, err = p.ValidateNavigationURL(ctx, raw)
+	return err
+}
+
 // sanitizeHref strips query/fragment (tokens live there) from links
 // shown to the model; navigation still uses the element itself.
 func sanitizeHref(raw string) string {

@@ -7,9 +7,14 @@ package compose
 // in one place. Envelope status is canonical ok|failed|needs_approval.
 
 import (
+	"lever/prompt"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,6 +28,7 @@ import (
 	"lever/internal/provider"
 	"lever/internal/search"
 	"lever/internal/state"
+	"lever/internal/storage"
 	"lever/internal/task"
 	"lever/internal/tools"
 	"lever/internal/workflow"
@@ -110,14 +116,23 @@ func toStateEnv(e *workflow.Envelope) *state.Envelope {
 		if code == "" {
 			code = "node_failed"
 		}
-		out.Error = &state.ErrInfo{Code: code, Message: e.Summary}
+		msg, _ := e.Data["error"].(string)
+		if msg == "" {
+			msg = e.Summary
+		}
+		out.Error = &state.ErrInfo{Code: code, Message: msg}
+		if out.Data == nil {
+			out.Data = map[string]any{}
+		}
+		out.Data["error_code"] = code
+		out.Data["error"] = msg
 	}
 	return out.Normalize()
 }
 
 func failedWF(code, msg, hint string) *workflow.Envelope {
 	env := workflow.FailedEnvelope(msg, hint)
-	env.Data = map[string]any{"error_code": code}
+	env.Data = map[string]any{"error_code": code, "error": msg}
 	return env
 }
 
@@ -156,23 +171,39 @@ func intIn(m map[string]any, key string) int {
 // bindings in string inputs from upstream envelopes. The scheduler
 // binds variables; the model never copies data (P1-02).
 func resolveBindings(inputs map[string]any, upstream map[string]*state.Envelope) map[string]any {
-	out := make(map[string]any, len(inputs))
-	for k, v := range inputs {
-		out[k] = resolveValue(v, upstream)
-	}
+	out, _ := resolveBindingsChecked(inputs, upstream)
 	return out
 }
 
-func resolveValue(v any, upstream map[string]*state.Envelope) any {
+// resolveBindingsChecked also reports binding-shaped expressions
+// ({{node.output}} / {{node.data.key}} / ...) that could not be
+// resolved, so the caller can fail the node instead of silently
+// passing the literal placeholder downstream (01-P1-3 residual).
+// Single-word placeholders ({{item}}, {{keywords}}) and param
+// placeholders are other stages' business and are not reported.
+func resolveBindingsChecked(inputs map[string]any, upstream map[string]*state.Envelope) (map[string]any, []string) {
+	var unresolved []string
+	out := make(map[string]any, len(inputs))
+	for k, v := range inputs {
+		out[k] = resolveValue(v, upstream, &unresolved)
+	}
+	return out, unresolved
+}
+
+func resolveValue(v any, upstream map[string]*state.Envelope, unresolved *[]string) any {
 	switch t := v.(type) {
 	case string:
-		return resolveString(t, upstream)
+		return resolveString(t, upstream, unresolved)
 	case map[string]any:
-		return resolveBindings(t, upstream)
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			out[k] = resolveValue(e, upstream, unresolved)
+		}
+		return out
 	case []any:
 		out := make([]any, len(t))
 		for i, e := range t {
-			out[i] = resolveValue(e, upstream)
+			out[i] = resolveValue(e, upstream, unresolved)
 		}
 		return out
 	default:
@@ -180,13 +211,29 @@ func resolveValue(v any, upstream map[string]*state.Envelope) any {
 	}
 }
 
-func resolveString(s string, upstream map[string]*state.Envelope) any {
+func isBindingExpr(expr string) bool {
+	parts := strings.Split(expr, ".")
+	if len(parts) < 2 || parts[0] == "param" {
+		return false
+	}
+	switch parts[1] {
+	case "output", "summary", "data", "artifacts":
+		return true
+	}
+	return false
+}
+
+func resolveString(s string, upstream map[string]*state.Envelope, unresolved *[]string) any {
 	trimmed := strings.TrimSpace(s)
 	// Whole-string binding keeps the bound value's type.
 	if strings.HasPrefix(trimmed, "{{") && strings.HasSuffix(trimmed, "}}") &&
 		strings.Count(trimmed, "{{") == 1 {
-		if val, ok := lookupBinding(strings.TrimSpace(trimmed[2:len(trimmed)-2]), upstream); ok {
+		expr := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
+		if val, ok := lookupBinding(expr, upstream); ok {
 			return val
+		}
+		if isBindingExpr(expr) {
+			*unresolved = append(*unresolved, expr)
 		}
 		return s
 	}
@@ -202,6 +249,9 @@ func resolveString(s string, upstream map[string]*state.Envelope) any {
 		expr := strings.TrimSpace(s[start+2 : start+end])
 		val, ok := lookupBinding(expr, upstream)
 		if !ok {
+			if isBindingExpr(expr) {
+				*unresolved = append(*unresolved, expr)
+			}
 			return s
 		}
 		s = s[:start] + stringifyBinding(val) + s[start+end+2:]
@@ -268,6 +318,142 @@ func stringifyBinding(v any) string {
 
 // ---- llm: ACP task service, provider fallback when dsh absent ----
 
+func publicInputs(inputs map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range inputs {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// ancestorApprovalPaths returns the exact paths an approved
+// upstream approval gate listed on its card: plan moves surfaced
+// from upstream envelopes (the v0.24 organize flow) plus any paths
+// declared on the approval node itself. Only these paths may be
+// exempted from the workspace-outside gate downstream; every
+// other gate (delete/execute/write_script/secret/...) still
+// applies (P0-3). Empty = no approved ancestor gate.
+func ancestorApprovalPaths(wf *state.Workflow, n state.Node, upstream map[string]*state.Envelope) []string {
+	byID := map[string]state.Node{}
+	for _, wn := range wf.Nodes {
+		byID[wn.ID] = wn
+	}
+	approvedGate := false
+	gateAncestors := map[string]bool{}
+	var paths []string
+	seen := map[string]bool{}
+	add := func(v string) {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			paths = append(paths, v)
+		}
+	}
+	visited := map[string]bool{}
+	stack := append([]string{}, n.DependsOn...)
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if visited[id] {
+			continue
+		}
+		visited[id] = true
+		wn, ok := byID[id]
+		if !ok {
+			continue
+		}
+		if wn.Type == state.NodeApproval {
+			if env := upstream[id]; env != nil && state.NormalizeEnvelopeStatus(env.Status) == "ok" {
+				approvedGate = true
+				for _, pth := range policy.NodePaths(wn) {
+					add(pth)
+				}
+				// Only plan outputs upstream of THIS gate were
+				// listed on its card.
+				anc := append([]string{}, wn.DependsOn...)
+				for len(anc) > 0 {
+					aid := anc[len(anc)-1]
+					anc = anc[:len(anc)-1]
+					if gateAncestors[aid] {
+						continue
+					}
+					gateAncestors[aid] = true
+					if awn, ok := byID[aid]; ok {
+						anc = append(anc, awn.DependsOn...)
+					}
+				}
+			}
+		}
+		stack = append(stack, wn.DependsOn...)
+	}
+	if !approvedGate {
+		return nil
+	}
+	// Plan moves the approval card listed (plan output upstream
+	// of the approved gate only).
+	for id, env := range upstream {
+		if !gateAncestors[id] {
+			continue
+		}
+		if env == nil || env.Data == nil {
+			continue
+		}
+		moves, ok := env.Data["moves"].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range moves {
+			if m, ok := item.(map[string]any); ok {
+				if v, ok := m["from"].(string); ok {
+					add(v)
+				}
+				if v, ok := m["to"].(string); ok {
+					add(v)
+				}
+			}
+		}
+	}
+	return paths
+}
+
+// fileOpsFor builds file ops confined to workspace + whitelist
+// roots (+ full-access anywhere, + this node's own paths when a
+// human approved this node / an upstream approval gate).
+func (h *handlers) fileOpsFor(node workflow.Node, inputs map[string]any) *tools.FileOps {
+	a := h.app
+	perms := policy.LoadPermissions(a.dataDir)
+	roots := perms.WhitelistRoots()
+	addRoot := func(pth string) {
+		if filepath.IsAbs(pth) {
+			roots = append(roots, pth, filepath.Dir(pth))
+		}
+	}
+	if boolIn(node.Config, "approved") {
+		// Human approved THIS node's card, which listed its paths.
+		probe := state.Node{Inputs: inputs, Config: node.Config}
+		for _, pth := range policy.NodePaths(probe) {
+			addRoot(pth)
+		}
+	}
+	// Upstream-approved plan: only the card-listed paths, never
+	// every path this node happens to declare (P0-3).
+	switch v := inputs["_outside_approved_paths"].(type) {
+	case []string:
+		for _, pth := range v {
+			addRoot(pth)
+		}
+	case []any:
+		for _, e := range v {
+			if pth, ok := e.(string); ok {
+				addRoot(pth)
+			}
+		}
+	}
+	return tools.NewFileOps(a.runner.WithAllowedRoots(roots, perms.Mode == policy.ModeFull))
+}
+
 func (h *handlers) llm(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
 	a := h.app
 	objective := strIn(inputs, "objective", "prompt", "task", "text", "question")
@@ -286,12 +472,14 @@ func (h *handlers) llm(ctx context.Context, node workflow.Node, inputs map[strin
 			role = "researcher"
 		}
 	}
-	// Memory injection (P5-03): relevant fragments, token-budgeted.
+	// Disposable sub-agent = fresh memory: no long-term memory
+	// injection. Explicit memory nodes still read on demand.
 	memCtx := ""
-	if a.memory != nil {
-		if frags, _, err := a.memory.Inject(objective, 800); err == nil && len(frags) > 0 {
-			memCtx = memory.RenderInjection(frags)
-		}
+	// Node inputs (entries/rule/...) are the actual work material:
+	// without them a plan node only sees its goal and cannot
+	// produce e.g. data.moves for the real file list.
+	if raw, err := json.Marshal(publicInputs(inputs)); err == nil && string(raw) != "{}" {
+		memCtx = "节点输入（JSON）：\n" + truncateStr(string(raw), 24000)
 	}
 	upstreamCtx := strIn(inputs, "_upstream")
 	promptCtx := renderPromptStack(promptStackIn(inputs))
@@ -305,28 +493,47 @@ func (h *handlers) llm(ctx context.Context, node workflow.Node, inputs map[strin
 
 func (h *handlers) llmViaTask(ctx context.Context, node workflow.Node, inputs map[string]any,
 	role, objective, contextText string) (*workflow.Envelope, error) {
-	a := h.app
+	svc := h.taskService()
+	if svc == nil {
+		return failedWF("task_submit_failed", "任务服务未就绪", ""), nil
+	}
 	wfID := strIn(inputs, "_workflow_id")
 	idem := node.IdempotencyKey
 	if idem == "" {
 		idem = fmt.Sprintf("wf:%s:%s:%s", wfID, node.ID, workflow.InputHash(inputs))
 	}
-	t, err := a.core.Tasks.Submit(task.SubmitRequest{
+	req := task.SubmitRequest{
 		Role: role, Title: firstNonEmpty(node.Goal, objective),
 		Objective: objective, Context: contextText,
 		WorkflowID: wfID, IdempotencyKey: idem, TimeoutMs: node.TimeoutMs,
-	})
+	}
+	// Workflow-internal origin (same as dispatch): a node already
+	// approved at the workflow gate must not be carded twice, and
+	// readonly still rejects write roles inside SubmitInternal.
+	var t *storage.Task
+	var err error
+	if internal, ok := svc.(interface {
+		SubmitInternal(task.SubmitRequest, bool) (*storage.Task, error)
+	}); ok {
+		t, err = internal.SubmitInternal(req, boolIn(node.Config, "approved"))
+	} else {
+		t, err = svc.Submit(req)
+	}
 	if err != nil {
 		return failedWF("task_submit_failed", "派发子任务失败："+err.Error(), ""), nil
 	}
 	// Re-run after approval: the same idempotent task is waiting;
 	// approving the node approves the task, then we wait for it.
 	if t.Status == string(task.StatusWaitingApproval) && boolIn(node.Config, "approved") {
-		_ = a.core.Tasks.Approve(t.ID, true, "workflow-approval")
+		_ = svc.Approve(t.ID, true, "workflow-approval")
 	}
-	env, done, err := a.core.Tasks.Wait(ctx, t.ID)
+	env, done, err := svc.Wait(ctx, t.ID)
 	if err != nil {
 		if ctx.Err() != nil {
+			// Node cancelled/timed out: cancel the sub-task too,
+			// or an orphan agent keeps running (and writing)
+			// after the workflow moved on (01-P1-1).
+			_ = svc.Cancel(t.ID)
 			return nil, ctx.Err()
 		}
 		return failedWF("task_wait_failed", err.Error(), ""), nil
@@ -334,16 +541,76 @@ func (h *handlers) llmViaTask(ctx context.Context, node workflow.Node, inputs ma
 	out := &workflow.Envelope{Status: state.NormalizeEnvelopeStatus(env.Status),
 		Summary: env.Summary, Artifacts: env.Artifacts, NextHint: env.NextHint,
 		Data: map[string]any{"task_id": t.ID, "role": role}}
+	if env.Data != nil {
+		for k, v := range env.Data {
+			out.Data[k] = v
+		}
+		// Sub-agent envelope often arrives as content/output text:
+		// parse it and merge its data (moves/items/...) so
+		// downstream bindings like {{plan.data.moves}} resolve.
+		for _, k := range []string{"content", "output", "raw"} {
+			if text, ok := env.Data[k].(string); ok && text != "" {
+				if parsed, err := policy.ParseEnvelope(text); err == nil && parsed != nil {
+					for dk, dv := range parsed.Data {
+						if _, exists := out.Data[dk]; !exists {
+							out.Data[dk] = dv
+						}
+					}
+					if out.Summary == "" || len([]rune(out.Summary)) > 200 {
+						if parsed.Summary != "" {
+							out.Summary = parsed.Summary
+						}
+					}
+				}
+			}
+		}
+	}
 	if done != nil {
 		out.Data["task_status"] = done.Status
 		if done.UsageJSON != "" {
 			out.Data["usage"] = done.UsageJSON
+		}
+		if done.ErrorCode != "" {
+			if _, ok := out.Data["error_code"]; !ok {
+				out.Data["error_code"] = done.ErrorCode
+			}
+		}
+	}
+	if out.Status == state.EnvelopeFailed {
+		code, _ := out.Data["error_code"].(string)
+		if code == "" {
+			code = "task_failed"
+			out.Data["error_code"] = code
+		}
+		msg, _ := out.Data["error"].(string)
+		if msg == "" {
+			msg = env.Summary
+			out.Data["error"] = msg
 		}
 	}
 	if out.Summary == "" {
 		out.Summary = out.Status
 	}
 	return out, nil
+}
+
+// chatWithLease runs one provider-direct model call under the
+// single-model lease, so lease status tells the truth while a
+// workflow node (not a dispatch task) is talking to the model,
+// and chat/tasks cannot overlap it. Only the Chat call itself is
+// wrapped — never a task Wait, which needs the lease itself.
+// Without a core (unit tests) it degrades to a plain call.
+func (h *handlers) chatWithLease(ctx context.Context, label, system, user string, maxOut int) (string, error) {
+	a := h.app
+	if a == nil || a.core == nil || a.core.Tasks == nil {
+		return a.llm.Chat(ctx, system, user, maxOut)
+	}
+	release, err := a.core.Tasks.AcquireModelLease(ctx, label)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return a.llm.Chat(ctx, system, user, maxOut)
 }
 
 func (h *handlers) llmViaProvider(ctx context.Context, node workflow.Node,
@@ -355,9 +622,7 @@ func (h *handlers) llmViaProvider(ctx context.Context, node workflow.Node,
 			"dsh 未找到且模型 API 未配置完整：请在设置页填 base_url/model_name，或安装 dsh",
 			"设置页保存后立即生效"), nil
 	}
-	system := "你是一个任务执行节点（角色：" + role + "）。只输出一个 JSON 对象，不要输出其他文字。" +
-		`格式：{"status":"ok","summary":"一句话总结","data":{},"artifacts":[],"next_hint":""}` +
-		"status 只能是 ok、failed 或 needs_approval。summary 用中文，不超过 200 字。"
+	system := prompt.Render("node-llm.md", map[string]string{"role": role})
 	user := objective
 	if contextText != "" {
 		user = contextText + "\n\n任务：\n" + objective
@@ -366,7 +631,7 @@ func (h *handlers) llmViaProvider(ctx context.Context, node workflow.Node,
 	// reasoning + answer run until the work is done. A positive
 	// max_output_tokens in settings is honoured as-is.
 	maxOut := cur.MaxOutputTokens
-	raw, err := a.llm.Chat(ctx, system, user, maxOut)
+	raw, err := h.chatWithLease(ctx, "workflow-"+node.ID, system, user, maxOut)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -381,19 +646,30 @@ func (h *handlers) llmViaProvider(ctx context.Context, node workflow.Node,
 		}
 		out := failedWF("parse_error", "模型输出无法解析为结果信封", "查看 data.raw_output 人工核对")
 		out.Data["raw_output"] = truncateStr(raw, 8192)
+		out.Data["content"] = truncateStr(raw, 60000)
+		out.Data["output"] = truncateStr(raw, 60000)
 		out.Data["summary_raw"] = summary
 		return out, nil
 	}
-	return toWorkflowEnv(env), nil
+	out := toWorkflowEnv(env)
+	if out.Data == nil {
+		out.Data = map[string]any{}
+	}
+	if _, ok := out.Data["content"]; !ok {
+		out.Data["content"] = truncateStr(raw, 60000)
+	}
+	if _, ok := out.Data["output"]; !ok {
+		out.Data["output"] = truncateStr(raw, 60000)
+	}
+	return out, nil
 }
 
 // ---- tool / file ----
 
 func (h *handlers) tool(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
-	a := h.app
 	switch node.Preset {
 	case "file_list", "file_read":
-		env, err := a.runner.Run(ctx, node.Preset, inputs)
+		env, err := h.fileOpsFor(node, inputs).Run(ctx, node.Preset, inputs)
 		if err != nil {
 			return failedWF("tool_rejected", err.Error(), ""), nil
 		}
@@ -473,7 +749,7 @@ func (h *handlers) runShell(ctx context.Context, node workflow.Node, inputs map[
 }
 
 func (h *handlers) file(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
-	env, err := h.app.fileOps.Run(ctx, node.Preset, inputs)
+	env, err := h.fileOpsFor(node, inputs).Run(ctx, node.Preset, inputs)
 	if err != nil {
 		return failedWF("file_rejected", err.Error(), ""), nil
 	}
@@ -600,16 +876,45 @@ func (h *handlers) approval(ctx context.Context, node workflow.Node, inputs map[
 	wfID := strIn(inputs, "_workflow_id")
 	title := firstNonEmpty(node.Goal, strIn(inputs, "title"), "需要人工审批")
 	if a.approvals != nil {
-		files, commands, hash, scope := approvalBlastRadius(node.Config, inputs)
+		files, commands, _, scope := approvalBlastRadius(node.Config, inputs)
+		var moveLines []string
+		if moves, ok := inputs["_plan_moves"].([]any); ok {
+			for _, item := range moves {
+				if m, ok := item.(map[string]any); ok {
+					from, _ := m["from"].(string)
+					to, _ := m["to"].(string)
+					if from != "" && to != "" {
+						files = append(files, from+" → "+to)
+						moveLines = append(moveLines, "- "+from+" → "+to)
+					}
+				}
+			}
+			if len(moveLines) > 0 {
+				scope = "按计划移动 " + fmt.Sprint(len(moveLines)) + " 个文件（含 workspace 外路径）"
+			}
+		}
 		if scope == "" {
 			scope = "风险等级 L2 · 批准后继续后续节点"
 		}
-		_, _ = a.approvals.Create(approval.Request{
+		snode := state.Node{ID: node.ID, Type: state.NodeType(node.Type),
+			Preset: node.Preset, Role: string(node.Role), Goal: node.Goal,
+			Config: node.Config, Inputs: inputs}
+		detail := "批准后继续后续节点。批准只豁免下方列明路径的 workspace 外一项；" +
+			"删除/执行/写脚本等动作仍需各自审批。"
+		if len(moveLines) > 0 {
+			detail += "\n计划移动清单：\n" + strings.Join(moveLines, "\n")
+		}
+		if declared := strIn(inputs, "detail", "scope"); declared != "" {
+			detail += "\n节点自述（未经核实）：" + truncateStr(declared, 1000)
+		}
+		contentHash := approvalContentHash(snode, inputs)
+		a.createApprovalCard(approval.Request{
 			ID: approvalID(wfID, node.ID), WorkflowID: wfID, NodeID: node.ID,
-			Title: title, Detail: strIn(inputs, "detail", "scope"),
+			Title: title, Detail: detail,
 			Risk: "L2", Reversible: true, Scope: scope,
-			Files: files, Commands: commands, Hash: hash,
-			Role: string(node.Role),
+			Files: files, Commands: commands, Hash: contentHash,
+			ContentHash: contentHash,
+			Role:        string(node.Role),
 		})
 	}
 	a.notifyApproval(title, wfID)
@@ -644,11 +949,10 @@ func approvalBlastRadius(config, inputs map[string]any) (files, commands []strin
 		if m == nil {
 			continue
 		}
-		files = collect(files, m, "files", "file", "path", "paths", "target", "targets")
+		files = collect(files, m, "files", "file", "path", "paths", "target", "targets", "from", "to", "dest", "source")
 		commands = collect(commands, m, "commands", "command", "cmd", "program")
-		if hash == "" {
-			hash = strIn(m, "hash", "sha256", "approved_hash")
-		}
+		// hash is never taken from config/inputs: a model could
+		// forge it. Callers set the server-computed content hash.
 		if scope == "" {
 			scope = strIn(m, "scope")
 		}
@@ -677,6 +981,284 @@ func approvalBlastRadius(config, inputs map[string]any) (files, commands []strin
 		return out
 	}
 	return dedupe(files), dedupe(commands), hash, scope
+}
+
+// ---- approval card content (P1-1): never a blind yes ----
+
+// approvalContentHash is computed server-side over the normalized
+// resolved inputs + config. Model-supplied hash fields are stripped
+// before hashing and never trusted.
+func approvalContentHash(n state.Node, resolved map[string]any) string {
+	var strip func(v any) any
+	strip = func(v any) any {
+		switch t := v.(type) {
+		case map[string]any:
+			out := map[string]any{}
+			for k, val := range t {
+				switch k {
+				case "approved", "_approved", "_outside_approved",
+					"_outside_approved_paths", "_workflow_id", "_upstream",
+					"_plan_moves", "_prompt_stack", "hash", "sha256",
+					"approved_hash", "content_hash":
+					continue
+				}
+				out[k] = strip(val)
+			}
+			return out
+		case []any:
+			out := make([]any, len(t))
+			for i, e := range t {
+				out[i] = strip(e)
+			}
+			return out
+		default:
+			return v
+		}
+	}
+	payload := map[string]any{
+		"type": string(n.Type), "preset": n.Preset, "role": n.Role,
+		"side_effect": string(n.SideEffect),
+		"config":      strip(n.Config), "inputs": strip(resolved),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		raw = []byte(fmt.Sprint(payload))
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func approvalJSON(v any, maxRunes int) string {
+	if v == nil {
+		return ""
+	}
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return truncateStr(fmt.Sprint(v), maxRunes)
+	}
+	return truncateStr(string(raw), maxRunes)
+}
+
+// approvalDetail renders, per node type, exactly what will happen:
+// script/code text, method+URL+allow_private, browser action+args,
+// MCP tool+args, move from->to, write target + overwrite state.
+// Human-readable plain text for the card's detail field.
+func approvalDetail(n state.Node, resolved map[string]any, workspace string) string {
+	get := func(keys ...string) string {
+		if v := strIn(resolved, keys...); v != "" {
+			return v
+		}
+		return strIn(n.Config, keys...)
+	}
+	getBool := func(key string) bool {
+		return boolIn(resolved, key) || boolIn(n.Config, key)
+	}
+	existsNote := func(p string) string {
+		if p == "" {
+			return ""
+		}
+		abs := p
+		if !filepath.IsAbs(abs) && workspace != "" {
+			abs = filepath.Join(workspace, filepath.FromSlash(p))
+		}
+		if _, err := filepath.Abs(abs); err == nil {
+			if _, err := os.Stat(abs); err == nil {
+				return "（目标已存在，将覆盖）"
+			}
+		}
+		return "（目标不存在，新建）"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "节点 %s（%s", n.ID, n.Type)
+	if n.Preset != "" {
+		fmt.Fprintf(&b, "/%s", n.Preset)
+	}
+	fmt.Fprintf(&b, "）· 权限动作 %s\n", policy.ActionOf(state.Node{
+		Type: n.Type, Preset: n.Preset, Config: n.Config, Inputs: resolved}))
+
+	switch {
+	case n.Preset == "shell":
+		fmt.Fprintf(&b, "执行 shell 脚本（目录 %s）：\n%s\n",
+			firstNonEmpty(get("dir"), "workspace"), get("script", "command"))
+	case n.Preset == "run_command":
+		args := approvalJSON(firstAny(resolved["args"], n.Config["args"]), 2000)
+		fmt.Fprintf(&b, "执行命令：%s %s（目录 %s）\n",
+			get("program", "command"), args, firstNonEmpty(get("dir"), "workspace"))
+	case n.Type == state.NodeCode:
+		fmt.Fprintf(&b, "执行 %s 代码：\n%s\n",
+			firstNonEmpty(n.Preset, get("language", "lang")), get("code", "script"))
+	case n.Type == state.NodeHTTP:
+		method := strings.ToUpper(firstNonEmpty(get("method"), "GET"))
+		fmt.Fprintf(&b, "HTTP 请求：%s %s\nallow_private=%v（true=允许访问本机/内网地址）\n",
+			method, get("url"), getBool("allow_private"))
+		if h := firstAny(resolved["headers"], n.Config["headers"]); h != nil {
+			fmt.Fprintf(&b, "headers：%s\n", approvalJSON(maskSecretValues(h), 2000))
+		}
+		if body := get("body"); body != "" {
+			fmt.Fprintf(&b, "body（%d 字节）：\n%s\n", len(body), truncateStr(body, 2000))
+		}
+	case n.Type == state.NodeBrowser:
+		if n.Preset == "act" {
+			fmt.Fprintf(&b, "浏览器动作：%s\n参数：%s\n",
+				get("action", "tool"), approvalJSON(firstAny(resolved["args"], resolved), 3000))
+		} else {
+			fmt.Fprintf(&b, "浏览器 %s：%s\n", n.Preset, get("url"))
+		}
+	case n.Type == state.NodeMCP:
+		fmt.Fprintf(&b, "MCP 服务 %s 调用工具 %s\n参数：%s\n",
+			n.Preset, get("tool", "tool_name"), approvalJSON(resolved["args"], 3000))
+	case n.Type == state.NodeSkill:
+		fmt.Fprintf(&b, "Skill %s\n目标：%s\n", n.Preset,
+			truncateStr(get("objective", "prompt", "task", "text"), 2000))
+	case n.Type == state.NodeCustom:
+		if def, err := customnode.FromSnapshot(n.Config["custom_definition"]); err == nil {
+			fmt.Fprintf(&b, "自定义节点「%s」（%s）\n", def.Name, def.Execution.Kind)
+			switch def.Execution.Kind {
+			case customnode.KindCode:
+				fmt.Fprintf(&b, "语言 %s，代码：\n%s\n", def.Execution.Language, def.Execution.Code)
+			case customnode.KindHTTP:
+				fmt.Fprintf(&b, "HTTP：%s %s\nallow_private=%v\nbody：%s\n",
+					firstNonEmpty(def.Execution.Method, "GET"), def.Execution.URL,
+					getBool("allow_private"), truncateStr(def.Execution.Body, 2000))
+			default:
+				fmt.Fprintf(&b, "prompt：%s\n", truncateStr(def.Execution.Prompt, 2000))
+			}
+		}
+		fmt.Fprintf(&b, "输入：%s\n", approvalJSON(publicInputs(resolved), 3000))
+	case n.Preset == "file_write":
+		dest := get("path", "file", "filepath", "to", "dest")
+		content := get("content")
+		fmt.Fprintf(&b, "写入文件：%s%s，overwrite=%v\n内容（%d 字节）：\n%s\n",
+			dest, existsNote(dest), getBool("overwrite"), len(content),
+			truncateStr(content, 2000))
+	case n.Preset == "file_move" || n.Preset == "file_copy":
+		verb := "移动"
+		if n.Preset == "file_copy" {
+			verb = "复制"
+		}
+		if plan := planEntries(resolved, n.Config); len(plan) > 0 {
+			fmt.Fprintf(&b, "%s %d 个文件（overwrite=%v）：\n", verb, len(plan), getBool("overwrite"))
+			for _, m := range plan {
+				fmt.Fprintf(&b, "- %s → %s%s\n", m[0], m[1], existsNote(m[1]))
+			}
+		} else {
+			fmt.Fprintf(&b, "%s：%s → %s%s，overwrite=%v\n", verb,
+				get("from", "source"), get("to", "dest", "destination"),
+				existsNote(get("to", "dest", "destination")), getBool("overwrite"))
+		}
+	case n.Preset == "file_trash":
+		fmt.Fprintf(&b, "移入回收站（删除）：%s\n", get("path", "file"))
+	case strings.HasPrefix(n.Preset, "file_"):
+		fmt.Fprintf(&b, "文件操作 %s：%s\n", n.Preset, get("path", "file", "dir"))
+	case n.Type == state.NodeFetch:
+		fmt.Fprintf(&b, "抓取 URL：%s %s\n", get("url"), approvalJSON(resolved["urls"], 1000))
+	case n.Type == state.NodeSearch:
+		fmt.Fprintf(&b, "搜索：%s\n", get("query", "q", "topic"))
+	case n.Type == state.NodeLLM || n.Type == state.NodeDispatch:
+		fmt.Fprintf(&b, "子 agent 角色 %s\n目标：%s\n", firstNonEmpty(n.Role, n.Preset),
+			truncateStr(firstNonEmpty(get("objective", "prompt", "task", "text"), n.Goal), 3000))
+	default:
+		if goal := firstNonEmpty(n.Goal, get("objective", "prompt", "text")); goal != "" {
+			fmt.Fprintf(&b, "目标：%s\n", truncateStr(goal, 2000))
+		}
+		if in := publicInputs(resolved); len(in) > 0 {
+			fmt.Fprintf(&b, "输入：%s\n", approvalJSON(in, 3000))
+		}
+	}
+	probe := state.Node{Type: n.Type, Preset: n.Preset, Config: n.Config, Inputs: resolved}
+	for _, pth := range policy.NodePaths(probe) {
+		switch {
+		case policy.IsSecretPath(pth):
+			fmt.Fprintf(&b, "⚠ 密钥/凭据路径：%s\n", pth)
+		case policy.IsSensitivePath(pth):
+			fmt.Fprintf(&b, "⚠ 敏感目标路径：%s\n", pth)
+		}
+	}
+	return truncateStr(strings.TrimSpace(b.String()), 12000)
+}
+
+func firstAny(vals ...any) any {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+// maskSecretValues hides credential-looking header values on cards
+// (names stay visible so the approver sees auth is being sent).
+func maskSecretValues(v any) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	out := map[string]any{}
+	for k, val := range m {
+		lk := strings.ToLower(k)
+		if strings.Contains(lk, "auth") || strings.Contains(lk, "key") ||
+			strings.Contains(lk, "token") || strings.Contains(lk, "secret") ||
+			strings.Contains(lk, "cookie") {
+			out[k] = "***"
+		} else {
+			out[k] = val
+		}
+	}
+	return out
+}
+
+func planEntries(resolved, config map[string]any) [][2]string {
+	var out [][2]string
+	for _, src := range []map[string]any{resolved, config} {
+		switch plan := src["plan"].(type) {
+		case []any:
+			for _, item := range plan {
+				if m, ok := item.(map[string]any); ok {
+					from, _ := m["from"].(string)
+					to, _ := m["to"].(string)
+					if to == "" {
+						to, _ = m["dest"].(string)
+					}
+					out = append(out, [2]string{from, to})
+				}
+			}
+		case []map[string]any:
+			for _, m := range plan {
+				from, _ := m["from"].(string)
+				to, _ := m["to"].(string)
+				out = append(out, [2]string{from, to})
+			}
+		}
+		if len(out) > 0 {
+			break
+		}
+	}
+	return out
+}
+
+// createApprovalCard registers a card, refreshing an existing
+// pending card for the same node, and minting a fresh id when the
+// deterministic id was already decided/expired (decided cards are
+// never resurrected; a genuine re-run asks again on a new card).
+func (a *App) createApprovalCard(req approval.Request) {
+	if a == nil || a.approvals == nil {
+		return
+	}
+	if pending, err := a.approvals.Pending(); err == nil {
+		for _, p := range pending {
+			if p.WorkflowID == req.WorkflowID && p.NodeID == req.NodeID {
+				req.ID = p.ID
+				break
+			}
+		}
+	}
+	if _, err := a.approvals.Create(req); err != nil {
+		req.ID = req.ID + "-r" + fmt.Sprint(time.Now().UnixNano())
+		if _, err2 := a.approvals.Create(req); err2 != nil && a.log != nil {
+			a.log.Warn("approval_create_failed", "workflow_id", req.WorkflowID,
+				"node_id", req.NodeID, "error", err2.Error())
+		}
+	}
 }
 
 func approvalID(wfID, nodeID string) string {
@@ -837,32 +1419,49 @@ func (e *nodeExecutor) Execute(ctx context.Context, wf *state.Workflow, n state.
 			Artifacts: []string{}, Data: map[string]any{},
 			Error: &state.ErrInfo{Code: "invalid_node", Message: err.Error()}}, nil
 	}
-	dec := policy.Decide(n)
+	resolvedInputs, unresolved := resolveBindingsChecked(n.Inputs, upstream)
+	if len(unresolved) > 0 {
+		msg := "输入绑定无法解析（上游节点未产出或字段不存在）：" + strings.Join(unresolved, ", ")
+		return &state.Envelope{Status: state.EnvelopeFailed, Summary: msg,
+			Artifacts: []string{}, Data: map[string]any{},
+			Error: &state.ErrInfo{Code: "binding_unresolved", Message: msg}}, nil
+	}
+	policyNode := n
+	policyNode.Inputs = resolvedInputs
+	perms := policy.LoadPermissions(a.dataDir)
+	// Upstream approval exempts ONLY the workspace-outside item
+	// for paths listed on that card; delete/execute/write_script/
+	// secret/sensitive/overwrite still gate on their own (P0-3).
+	exemptPaths := ancestorApprovalPaths(wf, n, upstream)
+	dec := policy.DecideWithOutsideExempt(policyNode, perms, a.workspace, exemptPaths)
 	approved, _ := n.Config["approved"].(bool)
-	if dec.Level >= policy.L4 {
+	if dec.Level >= policy.L4 && !dec.Allow {
 		return &state.Envelope{Status: state.EnvelopeFailed,
-			Summary:   "L4 破坏性操作禁止执行（即使批准）：" + dec.Reason,
+			Summary:   "权限拒绝：" + dec.Reason,
 			Artifacts: []string{}, Data: map[string]any{},
 			Error: &state.ErrInfo{Code: "policy_denied", Message: dec.Reason}}, nil
 	}
 	if dec.NeedApproval && int(dec.Level) > a.cfg.Approval.AutoMaxLevel && !approved {
 		if a.approvals != nil {
-			files, commands, hash, scope := approvalBlastRadius(n.Config, n.Inputs)
+			files, commands, _, scope := approvalBlastRadius(n.Config, resolvedInputs)
+			if outside := policy.OutsidePaths(policyNode, a.workspace); len(outside) > 0 {
+				files = append(files, outside...)
+				if scope == "" {
+					scope = "workspace 外路径：" + strings.Join(outside, ", ")
+				}
+			}
+			for _, m := range planEntries(resolvedInputs, n.Config) {
+				files = append(files, m[0]+" → "+m[1])
+			}
 			if n.Type == state.NodeCustom {
-				// Show the approver exactly which definition (and
-				// which pinned hash) they are approving.
 				if def, err := customnode.FromSnapshot(n.Config["custom_definition"]); err == nil {
-					hash = def.ComputeHash()
 					scope = "自定义节点「" + def.Name + "」(" + def.Execution.Kind + ")"
 					switch def.Execution.Kind {
 					case customnode.KindCode:
-						commands = []string{def.Execution.Language + " 代码（" +
-							fmt.Sprint(len(def.Execution.Code)) + " 字节，见节点参数）"}
+						commands = []string{def.Execution.Language + " 代码：\n" + def.Execution.Code}
 					case customnode.KindHTTP:
-						commands = []string{def.Execution.Method + " " + def.Execution.URL}
+						commands = []string{firstNonEmpty(def.Execution.Method, "GET") + " " + def.Execution.URL}
 					}
-				} else if hash == "" {
-					hash, _ = n.Config["custom_hash"].(string)
 				}
 			}
 			if scope == "" {
@@ -874,12 +1473,15 @@ func (e *nodeExecutor) Execute(ctx context.Context, wf *state.Workflow, n state.
 			if len(commands) == 0 && (n.Type == state.NodeTool || n.Type == state.NodeCode) && n.Preset != "" {
 				commands = []string{n.Preset}
 			}
-			_, _ = a.approvals.Create(approval.Request{
+			detail := dec.Reason + "\n" + approvalDetail(policyNode, resolvedInputs, a.workspace)
+			contentHash := approvalContentHash(policyNode, resolvedInputs)
+			a.createApprovalCard(approval.Request{
 				ID: approvalID(wf.ID, n.ID), WorkflowID: wf.ID, NodeID: n.ID,
 				Title:  firstNonEmpty(n.Goal, string(n.Type)+" 节点 "+n.ID),
-				Detail: dec.Reason, Risk: dec.Level.String(), Reversible: dec.Level < policy.L3,
-				Scope: scope, Files: files, Commands: commands, Hash: hash,
-				Role: n.Role,
+				Detail: detail, Risk: dec.Level.String(), Reversible: dec.Level < policy.L3,
+				Scope: scope, Files: files, Commands: commands, Hash: contentHash,
+				ContentHash: contentHash,
+				Role:        n.Role, Action: policy.ActionOf(policyNode), Path: firstNonEmpty(policy.NodePath(policyNode), firstOutside(policyNode, a.workspace)),
 			})
 		}
 		a.notifyApproval(dec.Reason, wf.ID)
@@ -894,8 +1496,23 @@ func (e *nodeExecutor) Execute(ctx context.Context, wf *state.Workflow, n state.
 			Summary: "无 handler 的节点类型：" + string(n.Type), Artifacts: []string{},
 			Data: map[string]any{}, Error: &state.ErrInfo{Code: "no_handler", Message: string(n.Type)}}, nil
 	}
-	inputs := resolveBindings(n.Inputs, upstream)
+	inputs := resolvedInputs
 	inputs["_workflow_id"] = wf.ID
+	if approved {
+		inputs["_outside_approved"] = true
+	}
+	if len(exemptPaths) > 0 {
+		inputs["_outside_approved_paths"] = exemptPaths
+	}
+	// Approval cards must show the concrete plan: surface upstream
+	// moves so blast radius lists every file that will move.
+	for _, env := range upstream {
+		if env != nil && env.Data != nil {
+			if moves, ok := env.Data["moves"]; ok {
+				inputs["_plan_moves"] = moves
+			}
+		}
+	}
 	if inputs["_prompt_stack"] == nil {
 		order := make([]string, 0, len(wf.Nodes))
 		stacks := map[string][]string{}
@@ -932,6 +1549,13 @@ func (e *nodeExecutor) Execute(ctx context.Context, wf *state.Workflow, n state.
 		return nil, err
 	}
 	return toStateEnv(env), nil
+}
+
+func firstOutside(n state.Node, workspace string) string {
+	if outside := policy.OutsidePaths(n, workspace); len(outside) > 0 {
+		return outside[0]
+	}
+	return ""
 }
 
 func firstNonEmpty(vals ...string) string {

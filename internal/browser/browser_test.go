@@ -29,6 +29,11 @@ type fakeCDP struct {
 	ln      net.Listener
 	mu      sync.Mutex
 	methods []string
+	// currentURL is what location.href reports (tests flip it to
+	// a private target to simulate a redirect); navigations
+	// records Page.navigate URLs.
+	currentURL  string
+	navigations []string
 }
 
 func startFakeCDP(t *testing.T) *fakeCDP {
@@ -87,6 +92,7 @@ func (f *fakeCDP) serve(conn net.Conn) {
 			Method string
 			Params struct {
 				Expression string `json:"expression"`
+				URL        string `json:"url"`
 			}
 		}
 		// Method/Params keys are lowercase in CDP; json is case-insensitive.
@@ -95,6 +101,10 @@ func (f *fakeCDP) serve(conn net.Conn) {
 		}
 		f.mu.Lock()
 		f.methods = append(f.methods, req.Method)
+		if req.Method == "Page.navigate" {
+			f.navigations = append(f.navigations, req.Params.URL)
+			f.currentURL = req.Params.URL
+		}
 		f.mu.Unlock()
 		result := f.respond(req.Method, req.Params.Expression)
 		resp, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
@@ -117,6 +127,15 @@ func (f *fakeCDP) respond(method, expr string) any {
 	case "Runtime.evaluate":
 		var value string
 		switch {
+		case expr == `JSON.stringify(location.href)`:
+			f.mu.Lock()
+			u := f.currentURL
+			f.mu.Unlock()
+			if u == "" {
+				u = "https://example.com/login"
+			}
+			b, _ := json.Marshal(u)
+			value = string(b)
 		case strings.Contains(expr, "innerWidth"):
 			value = `{"width":1280,"height":800,"dpr":1}`
 		case strings.Contains(expr, "const selector"):

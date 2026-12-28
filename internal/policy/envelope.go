@@ -85,6 +85,31 @@ func ParseEnvelope(raw string) (*state.Envelope, error) {
 			}
 		}
 	}
+	// Small models often put payload fields (moves, items, ...)
+	// at envelope top level instead of inside data. Fold unknown
+	// fields into Data so bindings like {{node.data.moves}} work.
+	for k, raw := range lower {
+		switch k {
+		case "status", "summary", "data", "artifacts", "next_hint", "nexthint", "error":
+			continue
+		}
+		if _, exists := env.Data[k]; exists {
+			continue
+		}
+		var v any
+		if err := json.Unmarshal(raw, &v); err == nil {
+			env.Data[k] = v
+		}
+	}
+	// Deterministic repair: small models sometimes embed the
+	// moves array inside summary prose (data.moves=[{...}])
+	// instead of data.moves. Extract a balanced [...] after a
+	// moves marker so downstream bindings still work.
+	if _, ok := env.Data["moves"]; !ok {
+		if moves := extractMovesArray(raw); moves != nil {
+			env.Data["moves"] = moves
+		}
+	}
 	env.Error = asErrInfo(lower["error"])
 
 	rawStatus := strings.ToLower(strings.TrimSpace(asString(lower["status"])))
@@ -249,4 +274,66 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max])
+}
+
+func extractMovesArray(raw string) []any {
+	raw = strings.ReplaceAll(raw, `\"`, `"`)
+	for _, marker := range []string{`"moves"`, "moves=", "moves:"} {
+		idx := strings.Index(raw, marker)
+		for idx >= 0 {
+			rest := raw[idx+len(marker):]
+			start := strings.IndexByte(rest, '[')
+			if start < 0 {
+				break
+			}
+			arr := balancedSlice(rest[start:], '[', ']')
+			if arr != "" {
+				var moves []any
+				// Embedded in a JSON string, quotes arrive escaped.
+				unescaped := strings.ReplaceAll(arr, `\"`, `"`)
+				if err := json.Unmarshal([]byte(unescaped), &moves); err == nil && len(moves) > 0 {
+					if _, ok := moves[0].(map[string]any); ok {
+						return moves
+					}
+				}
+			}
+			next := strings.Index(raw[idx+len(marker):], marker)
+			if next < 0 {
+				break
+			}
+			idx = idx + len(marker) + next
+		}
+	}
+	return nil
+}
+
+func balancedSlice(s string, open, close byte) string {
+	depth := 0
+	inString := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth == 0 {
+				return s[:i+1]
+			}
+		}
+	}
+	return ""
 }

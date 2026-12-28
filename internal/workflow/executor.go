@@ -109,14 +109,31 @@ type Executor struct {
 	MaxParallel int             // non-model parallelism cap; <=0 means 2
 	OnEvent     func(Event)     // optional observer; must not block
 
-	modelMu sync.Mutex // serializes model nodes within this executor
+	// modelSem serializes model nodes within this executor; a
+	// channel (not a Mutex) so waiting for it honours ctx.
+	modelSem  chan struct{}
+	modelOnce sync.Once
+	// defaultEffects is the shared in-process store used when
+	// Effects is nil: created once per Executor so records
+	// survive across Run calls (approval resume / loop rounds)
+	// instead of resetting every run.
+	defaultEffects     SideEffectStore
+	defaultEffectsOnce sync.Once
 }
 
 func (e *Executor) effects() SideEffectStore {
 	if e.Effects != nil {
 		return e.Effects
 	}
-	return NewMemorySideEffectStore()
+	e.defaultEffectsOnce.Do(func() {
+		e.defaultEffects = NewMemorySideEffectStore()
+	})
+	return e.defaultEffects
+}
+
+func (e *Executor) modelGate() chan struct{} {
+	e.modelOnce.Do(func() { e.modelSem = make(chan struct{}, 1) })
+	return e.modelSem
 }
 
 func (e *Executor) emit(wfID, nodeID string, st NodeState, msg string) {
@@ -189,10 +206,27 @@ func (e *Executor) Run(ctx context.Context, wf *Workflow, opts RunOptions) (*Run
 
 	for {
 		if err := ctx.Err(); err != nil {
+			// Wait for in-flight handlers to actually exit
+			// before returning: returning early let nodeDone
+			// goroutines keep mutating res (data race with the
+			// caller, up to concurrent-map-write fatal) and
+			// finish side effects after "cancelled" was
+			// reported. A handler that ignores ctx forever
+			// blocks here — that is the honest state; the
+			// scheduler's zombie grace marks the node unknown
+			// and holds the model gate meanwhile.
 			mu.Lock()
+			for running > 0 {
+				cond.Wait()
+			}
 			for id, st := range res.States {
 				if st == StatePending || st == StateRunning {
 					res.States[id] = StateCancelled
+				}
+			}
+			for _, n := range wf.Nodes {
+				if res.States[n.ID] == StateUnknown {
+					res.UnknownNodes = append(res.UnknownNodes, n.ID)
 				}
 			}
 			res.Status = RunCancelled
@@ -647,6 +681,13 @@ func (e *Executor) executeNode(ctx context.Context, wf *Workflow, n Node,
 
 	if sideEffecting {
 		rec, found, err := effects.Get(key)
+		if err == nil && !found && n.IdempotencyKey != "" {
+			// Migration: records written before declared keys
+			// were namespaced live under the raw key. Honour
+			// them (a started legacy record must still block
+			// re-execution); new records use the namespaced key.
+			rec, found, err = effects.Get(n.IdempotencyKey)
+		}
 		if err != nil {
 			return StateFailed, FailedEnvelope("side-effect store error: "+err.Error(), "")
 		}
@@ -666,11 +707,17 @@ func (e *Executor) executeNode(ctx context.Context, wf *Workflow, n Node,
 				"destructive node is never auto-executed", "requires explicit human execution path")
 		}
 		// Record "started" BEFORE the effect so a crash leaves a
-		// trace that RecoverUnknown demotes to unknown.
-		_ = effects.Put(&SideEffectRecord{
+		// trace that RecoverUnknown demotes to unknown. If the
+		// record cannot be written the node must NOT run: an
+		// unrecorded side effect is exactly what unknown exists
+		// to avoid, and silently proceeding voids idempotency.
+		if err := effects.Put(&SideEffectRecord{
 			Key: key, WorkflowID: wf.ID, NodeID: n.ID,
 			InputHash: inputHash, State: EffectStarted,
-		})
+		}); err != nil {
+			return StateFailed, FailedEnvelope(
+				"side-effect record could not be written; node not executed: "+err.Error(), "")
+		}
 	}
 
 	handler, ok := e.Handlers[n.Type]
@@ -695,8 +742,18 @@ func (e *Executor) executeNode(ctx context.Context, wf *Workflow, n Node,
 	// released as soon as the handler returns — in particular before
 	// any needs_approval suspension is reported (P1-11).
 	if n.IsModelNode() {
-		e.modelMu.Lock()
-		defer e.modelMu.Unlock()
+		gate := e.modelGate()
+		select {
+		case gate <- struct{}{}:
+			defer func() { <-gate }()
+		case <-nodeCtx.Done():
+			// Never started: no side effect, honest cancel.
+			if sideEffecting {
+				_ = effects.Put(&SideEffectRecord{Key: key, WorkflowID: wf.ID, NodeID: n.ID,
+					InputHash: inputHash, State: EffectFailed})
+			}
+			return StateCancelled, nil
+		}
 		if e.Lease != nil {
 			release, err := e.Lease.Acquire(nodeCtx)
 			if err != nil {
@@ -749,8 +806,15 @@ func (e *Executor) executeNode(ctx context.Context, wf *Workflow, n Node,
 	switch env.Status {
 	case StatusOK:
 		if sideEffecting {
-			_ = effects.Put(&SideEffectRecord{Key: key, WorkflowID: wf.ID, NodeID: n.ID,
-				InputHash: inputHash, State: EffectCommitted, Result: env})
+			if err := effects.Put(&SideEffectRecord{Key: key, WorkflowID: wf.ID, NodeID: n.ID,
+				InputHash: inputHash, State: EffectCommitted, Result: env}); err != nil {
+				// Effect happened but its receipt did not
+				// persist: a retry could repeat it. Unknown,
+				// not success.
+				return StateUnknown, FailedEnvelope(
+					"side effect committed but receipt could not be recorded: "+err.Error(),
+					"human verification required before retry")
+			}
 		}
 		if e.Artifacts != nil {
 			for _, p := range env.Artifacts {
@@ -760,10 +824,18 @@ func (e *Executor) executeNode(ctx context.Context, wf *Workflow, n Node,
 		return StateSucceeded, env
 	case StatusNeedsApproval:
 		// The handler asked for approval before acting; no receipt
-		// is committed and no lease is held past this point.
+		// is committed and no lease is held past this point. The
+		// started record must be cleared to failed, or the
+		// approved resume would hit DecideRetry=needs_human; if
+		// that write fails, surface unknown instead of a clean
+		// approval suspension that cannot resume.
 		if sideEffecting {
-			_ = effects.Put(&SideEffectRecord{Key: key, WorkflowID: wf.ID, NodeID: n.ID,
-				InputHash: inputHash, State: EffectFailed})
+			if err := effects.Put(&SideEffectRecord{Key: key, WorkflowID: wf.ID, NodeID: n.ID,
+				InputHash: inputHash, State: EffectFailed}); err != nil {
+				return StateUnknown, FailedEnvelope(
+					"approval suspension could not be recorded: "+err.Error(),
+					"human verification required")
+			}
 		}
 		if opts.ApprovedNodes[n.ID] {
 			return StateFailed, FailedEnvelope(
@@ -773,9 +845,15 @@ func (e *Executor) executeNode(ctx context.Context, wf *Workflow, n Node,
 	default: // failed
 		if sideEffecting {
 			// A failed envelope is the handler's own receipt that it
-			// did not commit; safe to retry.
-			_ = effects.Put(&SideEffectRecord{Key: key, WorkflowID: wf.ID, NodeID: n.ID,
-				InputHash: inputHash, State: EffectFailed, Result: env})
+			// did not commit; safe to retry — but only if that
+			// receipt persists. Otherwise the started record
+			// stands and the outcome is unknown.
+			if err := effects.Put(&SideEffectRecord{Key: key, WorkflowID: wf.ID, NodeID: n.ID,
+				InputHash: inputHash, State: EffectFailed, Result: env}); err != nil {
+				return StateUnknown, FailedEnvelope(
+					"failure receipt could not be recorded: "+err.Error(),
+					"human verification required before retry")
+			}
 		}
 		return StateFailed, env
 	}

@@ -1,5 +1,5 @@
 {
- "description": "循环容器遍历列表，每轮派发一个一次性子 agent（新会话、独立上下文、串行租约），互不知情；改 config.items 与子图 dispatch 目标即可复用。需要 dsh 子 agent 执行体。",
+ "description": "【需自备：dsh 子 agent 执行体——无 dsh 时 dispatch 会失败】循环容器遍历列表，每轮派发一个一次性子 agent（新会话、独立上下文、串行租约），互不知情；改 config.items 与子图 dispatch 目标即可复用。需要 dsh 子 agent 执行体。",
  "id": "loop-dispatch-demo",
  "keywords": [
   "循环派发",

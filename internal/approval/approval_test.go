@@ -155,3 +155,30 @@ func TestApprovalHistoryAndExpiredDecide(t *testing.T) {
 		t.Fatalf("history lost card detail: %+v", rejected)
 	}
 }
+
+// P2-10/P1-6: concurrent decisions — exactly one wins; a decided
+// card cannot be resurrected by Create with the same id.
+func TestApprovalConcurrentDecideAndNoResurrect(t *testing.T) {
+	e := NewEngine(nil)
+	req, err := e.Create(Request{ID: "ap_w_n", WorkflowID: "w", NodeID: "n", Title: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	go func() { _, err := e.Decide(req.ID, true, "a", ""); results <- err }()
+	go func() { _, err := e.Decide(req.ID, false, "b", "no"); results <- err }()
+	err1, err2 := <-results, <-results
+	if (err1 == nil) == (err2 == nil) {
+		t.Fatalf("exactly one decision must succeed, got %v / %v", err1, err2)
+	}
+	if _, err := e.Create(Request{ID: "ap_w_n", WorkflowID: "w", NodeID: "n", Title: "t2"}); err == nil {
+		t.Fatal("Create must not resurrect a decided card")
+	}
+	got, found, _ := e.Get("ap_w_n")
+	if !found || got.Status == StatusPending {
+		t.Fatalf("decided card must stay decided: %+v", got)
+	}
+	if _, err := e.Decide("ap_w_n", true, "c", ""); err == nil {
+		t.Fatal("deciding a decided card must fail")
+	}
+}

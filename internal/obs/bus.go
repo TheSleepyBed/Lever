@@ -1,6 +1,7 @@
 package obs
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,114 @@ type Event struct {
 	NodeID     string
 	At         time.Time
 	Data       map[string]any
+	// Level is info|warn|error, Code a machine-readable reason
+	// (error events always carry one), Source the emitting
+	// subsystem (task|scheduler|watchdog|resource|approval|
+	// system|...). Publish fills any left empty via Classify so
+	// diagnostics consumers never see a bare unclassified event.
+	Level  string
+	Code   string
+	Source string
+}
+
+// Classify derives (level, code, source) for an event kind. detail
+// may carry a leading "code: message" (scheduler failure events),
+// which wins as the code. Error-ish kinds always yield a non-empty
+// code so a failure is never an anonymous line in diagnostics.
+func Classify(kind, detail string) (level, code, source string) {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch {
+	case strings.HasPrefix(k, "watchdog"):
+		source = "watchdog"
+	case strings.HasPrefix(k, "task_") || strings.HasPrefix(k, "lease"):
+		source = "task"
+	case strings.HasPrefix(k, "node_") || strings.HasPrefix(k, "workflow_") ||
+		strings.HasPrefix(k, "scheduler"):
+		source = "scheduler"
+	case strings.Contains(k, "resource") || strings.Contains(k, "admission"):
+		source = "resource"
+	case strings.Contains(k, "approval"):
+		source = "approval"
+	case strings.Contains(k, "backup"):
+		source = "backup"
+	case strings.Contains(k, "browser"):
+		source = "browser"
+	default:
+		source = "system"
+	}
+	level = "info"
+	for _, m := range []string{"failed", "error", "down", "zombie", "panic",
+		"timeout", "unknown", "rejected", "lost", "unavailable", "interrupted"} {
+		if strings.Contains(k, m) {
+			level = "error"
+			break
+		}
+	}
+	if level == "info" {
+		for _, m := range []string{"degraded", "paused", "blocked", "waiting",
+			"awaiting", "cancelled", "canceled", "retry", "warn", "gate"} {
+			if strings.Contains(k, m) {
+				level = "warn"
+				break
+			}
+		}
+	}
+	code = k
+	if i := strings.Index(detail, ":"); i > 0 && i <= 64 {
+		cand := strings.TrimSpace(detail[:i])
+		if cand != "" && !strings.ContainsAny(cand, " \t") {
+			code = cand
+		}
+	}
+	if code == "" {
+		code = "event"
+	}
+	return level, code, source
+}
+
+// Normalize fills Level/Code/Source (and mirrors them into Data so
+// SSE/JSON consumers that only read data still see them).
+func (e *Event) Normalize() {
+	detail := ""
+	if e.Data != nil {
+		for _, key := range []string{"error_code", "code"} {
+			if v, ok := e.Data[key].(string); ok && v != "" && e.Code == "" {
+				e.Code = v
+			}
+		}
+		if v, ok := e.Data["detail"].(string); ok {
+			detail = v
+		}
+		if v, ok := e.Data["level"].(string); ok && v != "" && e.Level == "" {
+			e.Level = v
+		}
+		if v, ok := e.Data["source"].(string); ok && v != "" && e.Source == "" {
+			e.Source = v
+		}
+	}
+	level, code, source := Classify(e.Type, detail)
+	if e.Level == "" {
+		e.Level = level
+	}
+	// An explicit error_code in Data is more specific than the
+	// kind-derived code Classify returned; keep it (set above).
+	if e.Code == "" {
+		e.Code = code
+	}
+	if e.Source == "" {
+		e.Source = source
+	}
+	if e.Data == nil {
+		e.Data = map[string]any{}
+	}
+	e.Data["level"] = e.Level
+	e.Data["code"] = e.Code
+	e.Data["source"] = e.Source
+	if e.Level == "error" {
+		if _, ok := e.Data["error_code"]; !ok {
+			e.Data["error_code"] = e.Code
+		}
+	}
 }
 
 // Bus is a fan-out event bus. Each subscriber gets a channel buffered
@@ -28,6 +137,31 @@ type Bus struct {
 	subs    map[chan Event]struct{}
 	dropped atomic.Uint64
 	closed  bool
+
+	// watchdog_report throttle: patrols run every interval and an
+	// unchanged report must not flood SSE/diagnostics. Identical
+	// signatures are suppressed for watchdogThrottle; the next
+	// delivered report carries suppressed_count.
+	wdMu         sync.Mutex
+	wdLastSig    string
+	wdLastAt     time.Time
+	wdSuppressed int
+}
+
+// watchdogThrottle is the minimum gap between identical
+// watchdog_report events delivered to subscribers.
+const watchdogThrottle = 60 * time.Second
+
+func watchdogSignature(e Event) string {
+	sig := e.Type
+	if e.Data != nil {
+		for _, k := range []string{"overall", "signature", "detail"} {
+			if v, ok := e.Data[k].(string); ok {
+				sig += "|" + v
+			}
+		}
+	}
+	return sig
 }
 
 func NewBus() *Bus {
@@ -73,6 +207,28 @@ func (b *Bus) Publish(e Event) {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
+	// Never mutate the caller's Data map, and never hand the same
+	// map to two subscribers: SSE handlers and the notify bridge
+	// read/normalize concurrently, and concurrent map read/write is
+	// a fatal error that kills the whole daemon (v0.21 real-device
+	// crash: every fetch then fails with "Failed to fetch").
+	// Clone before Normalize, clone again per subscriber below.
+	e.Data = cloneData(e.Data)
+	e.Normalize()
+	if e.Type == "watchdog_report" {
+		sig := watchdogSignature(e)
+		b.wdMu.Lock()
+		if sig == b.wdLastSig && e.At.Sub(b.wdLastAt) < watchdogThrottle {
+			b.wdSuppressed++
+			b.wdMu.Unlock()
+			return
+		}
+		if b.wdSuppressed > 0 {
+			e.Data["suppressed_count"] = b.wdSuppressed
+		}
+		b.wdLastSig, b.wdLastAt, b.wdSuppressed = sig, e.At, 0
+		b.wdMu.Unlock()
+	}
 	// Hold the read lock across the sends: Unsubscribe/Close take the
 	// write lock before closing a channel, so a send here can never
 	// race with a close. Sends are non-blocking, so the lock is held
@@ -84,8 +240,10 @@ func (b *Bus) Publish(e Event) {
 		return
 	}
 	for sub := range b.subs {
+		ev := e
+		ev.Data = cloneData(e.Data)
 		select {
-		case sub <- e:
+		case sub <- ev:
 		default:
 			b.dropped.Add(1)
 		}
@@ -109,4 +267,18 @@ func (b *Bus) Close() {
 		close(sub)
 		delete(b.subs, sub)
 	}
+}
+
+// cloneData shallow-copies an event Data map (nil stays nil;
+// Normalize allocates). Nested values are treated as immutable
+// once published.
+func cloneData(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }

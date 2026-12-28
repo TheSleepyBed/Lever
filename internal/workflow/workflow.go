@@ -375,6 +375,18 @@ func ValidateNode(n Node) error {
 			return fmt.Errorf("workflow: node %s: permission %q is malformed", n.ID, p)
 		}
 	}
+	// Parameter VALUES (path looks like a sentence, bad URL,
+	// out-of-range number, illegal enum) fail here, at submit
+	// time, not mid-run in the task centre. Warnings do not block.
+	for _, prob := range ValidateNodeParams(n) {
+		// Missing required values are canvas/run problems, not a
+		// contract violation: internally constructed nodes (tests,
+		// containers) may fill them from upstream at run time.
+		if prob.Blocking() && prob.Code != "missing_param_value" {
+			return fmt.Errorf("workflow: node %s: %s [%s] fix: %s",
+				n.ID, prob.Message, prob.Code, prob.Fix)
+		}
+	}
 	return nil
 }
 

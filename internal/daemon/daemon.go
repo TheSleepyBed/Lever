@@ -50,6 +50,7 @@ type ChildSpec struct {
 type childState struct {
 	spec     ChildSpec
 	cmd      *exec.Cmd
+	proc     procContainment
 	running  bool
 	restarts int
 	lastErr  string
@@ -98,8 +99,9 @@ func (s *Supervisor) supervise(cs *childState) {
 		if len(cs.spec.Env) > 0 {
 			cmd.Env = append(os.Environ(), cs.spec.Env...)
 		}
-		setProcessGroup(cmd)
-		err := cmd.Start()
+		// Contained start: Unix process group / Windows Job
+		// Object, so StopAll kills the whole tree (R04-08).
+		proc, err := startContained(cmd)
 		if err != nil {
 			s.mu.Lock()
 			cs.lastErr = err.Error()
@@ -111,10 +113,11 @@ func (s *Supervisor) supervise(cs *childState) {
 			}
 		} else {
 			s.mu.Lock()
-			cs.cmd, cs.running = cmd, true
+			cs.cmd, cs.proc, cs.running = cmd, proc, true
 			s.mu.Unlock()
 			s.log.Info("child_started", "child", cs.spec.Name, "pid", cmd.Process.Pid)
 			err = cmd.Wait()
+			proc.cleanup()
 			s.mu.Lock()
 			cs.running = false
 			if err != nil {
@@ -144,15 +147,15 @@ func (s *Supervisor) supervise(cs *childState) {
 func (s *Supervisor) StopAll(timeout time.Duration) {
 	s.mu.Lock()
 	s.stopping = true
-	var cmds []*exec.Cmd
+	var procs []procContainment
 	for _, cs := range s.children {
-		if cs.running && cs.cmd != nil {
-			cmds = append(cmds, cs.cmd)
+		if cs.running && cs.proc != nil {
+			procs = append(procs, cs.proc)
 		}
 	}
 	s.mu.Unlock()
-	for _, cmd := range cmds {
-		killProcessTree(cmd)
+	for _, proc := range procs {
+		_ = proc.killTree()
 	}
 	done := make(chan struct{})
 	go func() { s.wg.Wait(); close(done) }()

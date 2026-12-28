@@ -1,13 +1,13 @@
 package compose
 
-// Dispatch node: one disposable sub-agent per execution. Unlike the
-// llm node (single model call, provider fallback, idempotent task
-// reuse), dispatch always submits a brand-new task to the task
-// service — fresh ACP session, isolated context, serial model lease
-// — and blocks until its envelope returns. That makes it safe
-// inside loop containers: round N's sub-agent cannot see round
-// N-1's conversation; only what the objective template explicitly
-// carries ({{_item}} / {{iteration}} / upstream inputs) crosses.
+// Dispatch node: one disposable sub-agent per execution, with a
+// stable idempotency key per (workflow, node, round inputs) so an
+// approval re-run reuses — and approves — the SAME waiting task
+// instead of orphaning it and submitting a second one. Loop
+// rounds differ by iteration/item in the key, so round N's
+// sub-agent still cannot see round N-1's conversation; only what
+// the objective template explicitly carries ({{_item}} /
+// {{iteration}} / upstream inputs) crosses.
 //
 // Objective source, first non-empty wins: config.objective,
 // inputs.objective/prompt/task/text/question, config.prompt, goal.
@@ -21,6 +21,9 @@ package compose
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -113,31 +116,43 @@ func (h *handlers) dispatch(ctx context.Context, node workflow.Node, inputs map[
 		timeoutMs = intIn(node.Config, "timeout_ms")
 	}
 	started := time.Now()
-	// No IdempotencyKey on purpose: every execution is a new task
-	// with a fresh session. Reusing a key (as llmViaTask does for
-	// approval resume) would hand a later loop round the earlier
-	// round's task and break context isolation.
 	title := firstNonEmpty(strIn(node.Config, "title"), node.Goal)
 	if title == "" || strings.Contains(title, "{{") {
 		title = objective // goal often carries the unrendered template
 	}
-	t, err := svc.Submit(task.SubmitRequest{
-		Role:       role,
-		Title:      truncateStr(title, 120),
-		Objective:  objective,
-		Context:    contextText,
-		ParentID:   firstNonEmpty(strIn(node.Config, "parent_id"), strIn(inputs, "_parent_task_id")),
-		WorkflowID: strIn(inputs, "_workflow_id"),
-		TimeoutMs:  timeoutMs,
-	})
+	approved := boolIn(node.Config, "approved") || boolIn(inputs, "_approved")
+	req := task.SubmitRequest{
+		Role:           role,
+		Title:          truncateStr(title, 120),
+		Objective:      objective,
+		Context:        contextText,
+		ParentID:       firstNonEmpty(strIn(node.Config, "parent_id"), strIn(inputs, "_parent_task_id")),
+		WorkflowID:     strIn(inputs, "_workflow_id"),
+		TimeoutMs:      timeoutMs,
+		IdempotencyKey: dispatchIdempotencyKey(node, inputs, role, objective, contextText),
+	}
+	// Workflow-internal origin: if this node/container was already
+	// approved at the workflow gate, record that on the task so
+	// it is not carded twice; otherwise the task service applies
+	// permission-mode gating itself. The marker is a separate
+	// method, not a request field, so API callers cannot forge it.
+	var t *storage.Task
+	var err error
+	if internal, ok := svc.(interface {
+		SubmitInternal(task.SubmitRequest, bool) (*storage.Task, error)
+	}); ok {
+		t, err = internal.SubmitInternal(req, approved)
+	} else {
+		t, err = svc.Submit(req)
+	}
 	if err != nil {
 		return failedWF("dispatch_submit_failed", "派发子任务失败："+err.Error(), ""), nil
 	}
 	env, done, err := svc.Wait(ctx, t.ID)
 	// Container/node approved after the sub-agent suspended: approve
-	// the task and keep waiting, same contract as llmViaTask.
-	if err == nil && env.Status == task.EnvelopeNeedsApproval &&
-		(boolIn(node.Config, "approved") || boolIn(inputs, "_approved")) {
+	// the (same, idempotency-reused) task and keep waiting, same
+	// contract as llmViaTask.
+	if err == nil && env.Status == task.EnvelopeNeedsApproval && approved {
 		if aerr := svc.Approve(t.ID, true, "workflow-approval"); aerr == nil {
 			env, done, err = svc.Wait(ctx, t.ID)
 		}
@@ -190,14 +205,59 @@ func (h *handlers) dispatch(ctx context.Context, node workflow.Node, inputs map[
 			data[k] = v
 		}
 	}
-	if status == state.EnvelopeFailed {
-		data["error_code"] = "dispatch_failed"
+	// Propagate the sub-agent's own failure identity and texts:
+	// flattening to dispatch_failed hid why it actually failed.
+	if env.Data != nil {
+		for _, k := range []string{"reasoning", "content", "error", "error_code"} {
+			if v, ok := env.Data[k]; ok {
+				data[k] = v
+			}
+		}
 	}
-	return &workflow.Envelope{
+	if status == state.EnvelopeFailed {
+		if _, ok := data["error_code"]; !ok {
+			if done != nil && done.ErrorCode != "" {
+				data["error_code"] = done.ErrorCode
+			} else {
+				data["error_code"] = "dispatch_failed"
+			}
+		}
+		if _, ok := data["error"]; !ok {
+			data["error"] = summary
+		}
+	}
+	out := &workflow.Envelope{
 		Status:    status,
 		Summary:   truncateStr(summary, workflow.MaxSummaryRunes),
 		Artifacts: env.Artifacts,
 		Data:      data,
 		NextHint:  env.NextHint,
-	}, nil
+	}
+	return out, nil
+}
+
+// dispatchIdempotencyKey is stable across approval re-runs of the
+// same node execution and distinct across loop rounds: workflow +
+// node + hash(role, objective, context, iteration, item). The
+// iteration/item are hashed even when the objective template does
+// not reference them, so count-loop rounds never collide.
+func dispatchIdempotencyKey(node workflow.Node, inputs map[string]any, role, objective, contextText string) string {
+	round := map[string]any{}
+	for _, k := range []string{"_iteration", "iteration", "_item", "item"} {
+		if v, ok := inputs[k]; ok {
+			round[k] = v
+		}
+	}
+	raw, _ := json.Marshal(struct {
+		Role      string         `json:"role"`
+		Objective string         `json:"objective"`
+		Context   string         `json:"context"`
+		Round     map[string]any `json:"round"`
+	}{role, objective, contextText, round})
+	sum := sha256.Sum256(raw)
+	wfID := strIn(inputs, "_workflow_id")
+	if wfID == "" {
+		wfID = "direct"
+	}
+	return "dispatch:" + wfID + ":" + node.ID + ":" + hex.EncodeToString(sum[:])
 }

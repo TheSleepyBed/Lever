@@ -197,10 +197,15 @@ func (d *DB) OldestQueued() (*Task, error) {
 	return t, err
 }
 
-// RecoverInterrupted marks planning/running tasks unknown after a
-// restart: a side effect may or may not have happened, so they are
-// never auto-rerun (human resolves). Queued and waiting_approval
-// tasks are untouched. Returns how many were marked.
+// RecoverInterrupted marks running tasks unknown after a restart:
+// a side effect may or may not have happened, so they are never
+// auto-rerun (human resolves). Planning tasks are NOT marked: a
+// planning task has not started its executor (it is waiting for the
+// model lease), so marking it unknown would misreport queued work
+// as possibly-executed. Stale planning claims are returned to the
+// queue by RequeueStalePlanning instead. Queued and
+// waiting_approval tasks are untouched. Returns how many were
+// marked.
 //
 // Only tasks whose heartbeat (updated_at, touched by the executing
 // process) is older than staleBefore are marked: a second process
@@ -208,8 +213,32 @@ func (d *DB) OldestQueued() (*Task, error) {
 // server) must never steal a task another process is running.
 func (d *DB) RecoverInterrupted(staleBefore time.Time) (int, error) {
 	res, err := d.db.Exec(`UPDATE tasks SET status = 'unknown', updated_at = ?,
-		error_code = 'interrupted' WHERE status IN ('planning','running')
+		error_code = 'interrupted' WHERE status = 'running'
 		AND updated_at < ?`, nowStr(), fmtTime(staleBefore))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+// RequeueStalePlanning returns planning tasks whose claim heartbeat
+// is older than staleBefore to queued. A live claimer heartbeats
+// while it waits for the lease, so a stale planning row means the
+// claiming process died before the executor started — nothing ran,
+// so re-queueing (not unknown) is the honest recovery. A pending
+// cancel request is honoured: such tasks become cancelled instead
+// of being resurrected into the queue.
+func (d *DB) RequeueStalePlanning(staleBefore time.Time) (int, error) {
+	if _, err := d.db.Exec(`UPDATE tasks SET status = 'cancelled', updated_at = ?,
+		error_code = 'cancelled', finished_at = ?
+		WHERE status = 'planning' AND cancel_requested = 1
+		AND updated_at < ?`, nowStr(), nowStr(), fmtTime(staleBefore)); err != nil {
+		return 0, err
+	}
+	res, err := d.db.Exec(`UPDATE tasks SET status = 'queued', updated_at = ?
+		WHERE status = 'planning' AND updated_at < ?`,
+		nowStr(), fmtTime(staleBefore))
 	if err != nil {
 		return 0, err
 	}
@@ -295,7 +324,7 @@ func (d *DB) ListApprovals(status string, limit int) ([]*Approval, error) {
 
 // DecideApproval records a decision only while still pending.
 func (d *DB) DecideApproval(id, status, by string) (bool, error) {
-	if status != "approved" && status != "rejected" && status != "expired" {
+	if status != "approved" && status != "rejected" && status != "expired" && status != "cancelled" {
 		return false, fmt.Errorf("storage: bad approval status %q", status)
 	}
 	res, err := d.db.Exec(`UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?
@@ -456,4 +485,15 @@ func (d *DB) LeaseCurrent() (*LeaseRow, error) {
 		HeartbeatAt: parseTime(sql.NullString{String: heartbeat, Valid: heartbeat != ""}),
 		ExpiresAt:   parseTime(sql.NullString{String: expires, Valid: expires != ""}),
 	}, nil
+}
+
+// LeaseCurrentRow is LeaseCurrent in primitive form for
+// lease.Manager's currentBackend interface (avoids an import cycle
+// of types): holder plus acquired/heartbeat/expires, nil when unset.
+func (d *DB) LeaseCurrentRow() (string, *time.Time, *time.Time, *time.Time, error) {
+	row, err := d.LeaseCurrent()
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	return row.Holder, row.AcquiredAt, row.HeartbeatAt, row.ExpiresAt, nil
 }

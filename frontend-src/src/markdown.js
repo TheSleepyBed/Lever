@@ -19,6 +19,29 @@ function inline(s){
  s=s.replace(/~~([^~]+)~~/g,'<del>$1</del>')
  s=s.replace(/\u0001(\d+)\u0001/g,(m,i)=>`<code>${codes[+i]}</code>`)
  return s}
+export function prettyJsonText(src){
+ const t=String(src??'').trim()
+ if(!((t.startsWith('{')&&t.endsWith('}'))||(t.startsWith('[')&&t.endsWith(']'))))return null
+ try{return JSON.stringify(JSON.parse(t),null,2)}catch(e){return null}}
+/* Humanize agent envelopes: {status,summary,next_hint,artifacts}
+   becomes readable Markdown (summary + next_hint), raw JSON kept
+   pretty-printed in a collapsible fence below. */
+export function humanizeText(src){
+ const t=String(src??'')
+ const pretty=prettyJsonText(t)
+ if(pretty===null)return t
+ let obj;try{obj=JSON.parse(t.trim())}catch(e){return t}
+ if(obj&&typeof obj==='object'&&!Array.isArray(obj)&&(obj.summary||obj.next_hint||obj.content||obj.text)){
+  const parts=[]
+  if(obj.summary)parts.push(String(obj.summary))
+  if(obj.content&&obj.content!==obj.summary)parts.push(String(obj.content))
+  if(obj.text&&obj.text!==obj.summary)parts.push(String(obj.text))
+  if(obj.next_hint)parts.push(String(obj.next_hint))
+  if(Array.isArray(obj.artifacts)&&obj.artifacts.length)
+   parts.push('**产物**\n'+obj.artifacts.map(a=>'- '+(typeof a==='string'?a:(a.path||a.name||JSON.stringify(a)))).join('\n'))
+  parts.push('```json\n'+pretty+'\n```')
+  return parts.join('\n\n')}
+ return '```json\n'+pretty+'\n```'}
 export function renderMd(src){
  const maths=[]
  const stash=(tex,display)=>{let html
@@ -26,13 +49,13 @@ export function renderMd(src){
   catch(e){html='<code>'+esc(tex)+'</code>'}
   maths.push(display?`<div class="math-block">${html}</div>`:html)
   return '\u0002'+(maths.length-1)+'\u0002'}
- let text=String(src??'')
+ let text=humanizeText(src)
  text=text.replace(/\$\$([\s\S]+?)\$\$/g,(m,t)=>stash(t.trim(),true))
  text=text.replace(/(^|[^\\$])\$([^$\n]+?)\$/g,(m,p,t)=>
   /^\s|\s$/.test(t)?m:p+stash(t,false))
  const lines=esc(text).split(/\r?\n/),out=[]
  let list=null,code=null,codeLang='',quote=[]
- const codeBlock=(lines,lang)=>`<div class="codeblock"><div class="codehead"><span>${lang||'code'}</span><button type="button" class="codecopy" title="复制代码">复制</button></div><pre><code>${lines.join('\n')}</code></pre></div>`
+ const codeBlock=(lines,lang)=>{if((lang||'').toLowerCase()==='json'){const p=prettyJsonText(lines.join('\n'));if(p!==null)lines=p.split('\n')}return `<div class="codeblock"><div class="codehead"><span>${lang||'code'}</span><button type="button" class="codecopy" title="复制代码">复制</button></div><pre><code>${lines.join('\n')}</code></pre></div>`}
  const closeList=()=>{if(list){out.push(`</${list}>`);list=null}}
  const closeQuote=()=>{if(quote.length){out.push(`<blockquote>${quote.map(inline).join('<br>')}</blockquote>`);quote=[]}}
  // GFM table: header row, |---| separator (optional : alignment), body rows.
