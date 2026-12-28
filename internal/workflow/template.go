@@ -23,6 +23,9 @@ type Template struct {
 	Keywords    []string `json:"keywords,omitempty"` // Text-to-Workflow matching
 	Params      []Param  `json:"params,omitempty"`
 	Nodes       []Node   `json:"nodes"`
+	// Edges carry typed-port handles (kind/sourceHandle/targetHandle)
+	// for the canvas; execution order still comes from depends_on.
+	Edges []map[string]any `json:"edges,omitempty"`
 }
 
 // Param is one template slot.

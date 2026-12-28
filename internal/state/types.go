@@ -39,6 +39,9 @@ const (
 	NodeStart      NodeType = "start"
 	NodeEnd        NodeType = "end"
 	NodeDispatch   NodeType = "dispatch"
+	// NodeCustom is a user/agent-defined node (internal/customnode):
+	// preset = definition id, config carries the hash-pinned snapshot.
+	NodeCustom NodeType = "custom"
 )
 
 // NodeStatus is the lifecycle state of one node execution.

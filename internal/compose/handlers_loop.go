@@ -66,8 +66,11 @@ func subgraphWorkflow(node workflow.Node) (*workflow.Workflow, error) {
 	var sg struct {
 		Nodes []map[string]any `json:"nodes"`
 		Edges []struct {
-			From string `json:"from"`
-			To   string `json:"to"`
+			From         string `json:"from"`
+			To           string `json:"to"`
+			Branch       string `json:"branch"`
+			SourcePort   string `json:"source_port"`
+			SourceHandle string `json:"sourceHandle"`
 		} `json:"edges"`
 	}
 	if err := json.Unmarshal(blob, &sg); err != nil {
@@ -134,6 +137,14 @@ func subgraphWorkflow(node workflow.Node) (*workflow.Workflow, error) {
 				}
 			}
 		}
+		// Same hand-authored parameter contract as the top level:
+		// config is canonical, handlers read inputs.
+		workflow.LiftConfigInputs(config, inputs)
+		if role == "" {
+			if r, ok := config["role"].(string); ok && policy.Roles[r] {
+				role = r
+			}
+		}
 		id := str("id")
 		if id == "" {
 			id = fmt.Sprintf("n%d", i+1)
@@ -186,6 +197,21 @@ func subgraphWorkflow(node workflow.Node) (*workflow.Workflow, error) {
 		}
 		if !found {
 			nodes[to].DependsOn = append(nodes[to].DependsOn, e.From)
+		}
+		branch := e.Branch
+		if branch == "" {
+			branch = e.SourcePort
+		}
+		if branch == "" && e.SourceHandle != "" && e.SourceHandle != "out" {
+			if src := nodes[byID[e.From]]; src.Type == workflow.NodeCondition || src.Type == workflow.NodeClassifier {
+				branch = e.SourceHandle
+			}
+		}
+		if branch != "" {
+			if nodes[to].Config == nil {
+				nodes[to].Config = map[string]any{}
+			}
+			workflow.ApplyBranchGate(nodes[to].Config, branch)
 		}
 	}
 	wf := &workflow.Workflow{ID: "subgraph_" + node.ID, Title: node.ID, Nodes: nodes}

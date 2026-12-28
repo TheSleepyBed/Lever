@@ -122,5 +122,42 @@
    "name": "title",
    "type": "string"
   }
+ ],
+ "edges": [
+  {
+   "from": "nightly",
+   "to": "read_memory",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  },
+  {
+   "from": "read_memory",
+   "to": "digest_prompt",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "digest_prompt",
+   "to": "summarize",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "summarize",
+   "to": "save_candidate",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "save_candidate",
+   "to": "finish",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  }
  ]
 }

@@ -23,6 +23,40 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// fakeAdvertised mirrors real dsh session/new configOptions:
+// grouped model options with opaque JSON.stringify([provider,
+// model]) values. FAKE_ACP_STATE_FILE containing "stale" makes
+// the catalog predate the configured model (only the builtin
+// deepseek-official route), like a resident dsh started before
+// the model was configured.
+func fakeAdvertised() (options []map[string]any, values map[string]bool) {
+	stale := false
+	if f := os.Getenv("FAKE_ACP_STATE_FILE"); f != "" {
+		raw, err := os.ReadFile(f)
+		stale = err != nil || strings.TrimSpace(string(raw)) != "fresh"
+	}
+	group := func(provider, name, model string) map[string]any {
+		return map[string]any{"group": provider, "name": name,
+			"options": []map[string]any{
+				{"value": `["` + provider + `","` + model + `"]`, "name": model}}}
+	}
+	if stale {
+		options = []map[string]any{group("deepseek-official", "DeepSeek API", "deepseek-v4-flash")}
+	} else {
+		options = []map[string]any{
+			group("deepseek-official", "DeepSeek API", "deepseek-v4-flash"),
+			group("strata", "Lever Model", "qwen-test"),
+		}
+	}
+	values = map[string]bool{}
+	for _, g := range options {
+		for _, o := range g["options"].([]map[string]any) {
+			values[o["value"].(string)] = true
+		}
+	}
+	return options, values
+}
+
 func runFakeACP() {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
@@ -61,13 +95,27 @@ func runFakeACP() {
 				}
 				continue
 			}
-			reply(map[string]any{"sessionId": "sess-fake-1"})
+			opts, _ := fakeAdvertised()
+			reply(map[string]any{"sessionId": "sess-fake-1",
+				"configOptions": []map[string]any{
+					{"id": "model", "name": "Model", "category": "model",
+						"type": "select", "options": opts}}})
 		case "session/set_config_option":
 			var p struct {
 				ConfigID string `json:"configId"`
 				Value    string `json:"value"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
+			// Mirror dsh-acp model-control: only advertised
+			// values are accepted.
+			if _, values := fakeAdvertised(); !values[p.Value] {
+				if msg.ID != nil {
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": *msg.ID,
+						"error": map[string]any{"code": -32602,
+							"message": "Invalid params: unknown model option: " + p.Value}})
+				}
+				continue
+			}
 			modelSet = p.Value
 			reply(map[string]any{"ok": true})
 		case "session/prompt":
@@ -246,5 +294,81 @@ func TestSetModelHotUpdate(t *testing.T) {
 	c.SetModel("strata", "qwen-test")
 	if c.opts.Provider != "strata" || c.opts.Model != "qwen-test" {
 		t.Errorf("opts = %+v", c.opts)
+	}
+}
+
+// Regression (unknown model option): dsh was auto-launched
+// before the model was configured, so its catalog only has the
+// builtin deepseek-official route. Dispatch must restart dsh
+// once (reloading cordis.patch.yml) and retry, not fail with
+// `unknown model option: ["strata",...]`.
+func TestStaleCatalogRestartsDSHOnceAndRetries(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(state, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(Options{
+		Command:  []string{exe},
+		Env:      []string{"FAKE_ACP=1", "FAKE_ACP_STATE_FILE=" + state},
+		Provider: "strata",
+		Model:    "qwen-test",
+	})
+	t.Cleanup(func() { c.Close() })
+	restarts := 0
+	c.SetRestartHook(func(ctx context.Context) error {
+		restarts++
+		// The restarted dsh reloads the patch: catalog fresh.
+		if err := os.WriteFile(state, []byte("fresh"), 0o600); err != nil {
+			return err
+		}
+		_ = c.Close()
+		return c.Start(ctx)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := c.RunTask(ctx, t.TempDir(), "hello")
+	if err != nil {
+		t.Fatalf("stale catalog must self-heal, got: %v", err)
+	}
+	if restarts != 1 {
+		t.Errorf("restarts = %d, want exactly 1", restarts)
+	}
+	if !strings.Contains(res.Text, `["strata","qwen-test"]`) {
+		t.Errorf("model not set after restart; text = %q", res.Text)
+	}
+}
+
+// Without a restart hook the same stale catalog is a structured
+// model_option_unknown naming what dsh advertises, not an
+// opaque rpc_error.
+func TestStaleCatalogWithoutHookStructuredError(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(state, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(Options{
+		Command:  []string{exe},
+		Env:      []string{"FAKE_ACP=1", "FAKE_ACP_STATE_FILE=" + state},
+		Provider: "strata",
+		Model:    "qwen-test",
+	})
+	t.Cleanup(func() { c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_, err = c.RunTask(ctx, t.TempDir(), "hello")
+	var ae *Error
+	if !errors.As(err, &ae) || ae.Code != "model_option_unknown" {
+		t.Fatalf("err = %v, want structured model_option_unknown", err)
+	}
+	if !strings.Contains(err.Error(), `["deepseek-official","deepseek-v4-flash"]`) {
+		t.Errorf("error must list advertised options: %v", err)
 	}
 }

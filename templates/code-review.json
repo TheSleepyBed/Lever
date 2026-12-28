@@ -94,5 +94,35 @@
    "name": "output_path",
    "type": "path"
   }
+ ],
+ "edges": [
+  {
+   "from": "walk_code",
+   "to": "review_code",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "review_code",
+   "to": "second_opinion",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "second_opinion",
+   "to": "approve_save",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  },
+  {
+   "from": "approve_save",
+   "to": "save_report",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

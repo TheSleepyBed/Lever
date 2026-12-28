@@ -199,11 +199,32 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 			x, y = 40+float64(i)*300, 160
 		}
 		exposed, _ := node["exposed"].(bool)
-		preview.Nodes = append(preview.Nodes, map[string]any{
+		previewNode := map[string]any{
 			"id": id, "type": typ, "name": name, "x": x, "y": y,
 			"status": "queued", "objective": objective, "preset": preset,
 			"config": config, "exposed": exposed, "meta": "",
-		})
+		}
+		// Declared output ports (custom nodes) ride along so the
+		// canvas re-renders every source handle after import.
+		if outputs, ok := node["outputs"].([]any); ok && len(outputs) > 0 {
+			previewNode["outputs"] = outputs
+		}
+		// Template-style nodes carry their parameters in inputs
+		// (canvas exports use config/objective instead). Dropping
+		// inputs silently rewired imported templates to run on
+		// their goal text alone — preserve inputs/role/timeout
+		// (already secret/reserved-stripped above) so an imported
+		// workflow runs with the parameters it was exported with.
+		if inputs, ok := node["inputs"].(map[string]any); ok && len(inputs) > 0 {
+			previewNode["inputs"] = inputs
+		}
+		if role, ok := node["role"].(string); ok && role != "" {
+			previewNode["role"] = role
+		}
+		if timeout, ok := node["timeout_ms"].(float64); ok && timeout != 0 {
+			previewNode["timeout_ms"] = timeout
+		}
+		preview.Nodes = append(preview.Nodes, previewNode)
 		// Cleaned original for the policy gate below.
 		enc, _ := json.Marshal(node)
 		cleanRaw = append(cleanRaw, enc)
@@ -212,8 +233,11 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 	// nodes, no self-loops, duplicates dropped with a warning.
 	seenEdge := map[string]bool{}
 	var gateEdges []struct {
-		From string `json:"from"`
-		To   string `json:"to"`
+		From         string `json:"from"`
+		To           string `json:"to"`
+		Branch       string `json:"branch"`
+		SourcePort   string `json:"source_port"`
+		SourceHandle string `json:"sourceHandle"`
 	}
 	// Template files carry depends_on instead of edges: derive links
 	// so importing a template keeps its wiring.
@@ -252,18 +276,35 @@ func validateRecipe(raw []byte) (*recipePreview, error) {
 			if from == to {
 				return nil, &recipeError{"recipe_bad_edge", fmt.Sprintf("节点 %q 不能连自己", from)}
 			}
-			key := from + "→" + to
+			branch, _ := edge["branch"].(string)
+			if branch == "" {
+				branch, _ = edge["source_port"].(string)
+			}
+			sourceHandle, _ := edge["sourceHandle"].(string)
+			if branch == "" && sourceHandle != "" && sourceHandle != "out" {
+				branch = sourceHandle
+			}
+			key := from + "→" + to + "→" + branch
 			if seenEdge[key] {
 				preview.Warnings = append(preview.Warnings, "重复连线 "+key+" 已忽略")
 				continue
 			}
 			seenEdge[key] = true
 			kind, _ := edge["kind"].(string)
-			preview.Edges = append(preview.Edges, map[string]any{"from": from, "to": to, "kind": kind})
+			previewEdge := map[string]any{"from": from, "to": to, "kind": kind}
+			if branch != "" {
+				previewEdge["branch"] = branch
+				previewEdge["source_port"] = branch
+				previewEdge["sourceHandle"] = branch
+			}
+			preview.Edges = append(preview.Edges, previewEdge)
 			gateEdges = append(gateEdges, struct {
-				From string `json:"from"`
-				To   string `json:"to"`
-			}{from, to})
+				From         string `json:"from"`
+				To           string `json:"to"`
+				Branch       string `json:"branch"`
+				SourcePort   string `json:"source_port"`
+				SourceHandle string `json:"sourceHandle"`
+			}{from, to, branch, branch, sourceHandle})
 		}
 	}
 	if preview.Edges == nil {

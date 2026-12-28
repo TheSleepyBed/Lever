@@ -98,6 +98,26 @@ func OpenCoreWithMount(cfg *config.Config, dataDir, workspaceDir string, log obs
 			}
 		}
 	}
+	// A process whose config seed has no model (the collab-mcp
+	// child: config.toml only, no Web-UI model-settings sync)
+	// must adopt the model already in the generated patch
+	// instead of clobbering it with an empty one — an empty
+	// patch makes the strata provider vanish on the next dsh
+	// start, and ACP then rejects every dispatch with
+	// "unknown model option: [\"strata\",...]".
+	if cfg.Model.Name == "" {
+		existing := filepath.Join(DSHProfileDir(cfg, dataDir), "cordis.patch.yml")
+		if raw, rerr := os.ReadFile(existing); rerr == nil {
+			if imp := ParseDSHProfileYAML(string(raw)); imp.Model != "" {
+				cfg.Model.Name = imp.Model
+				if imp.BaseURL != "" {
+					cfg.Model.BaseURL = imp.BaseURL
+				}
+				log.Info("dsh_model_adopted_from_patch",
+					"model", imp.Model, "base_url", imp.BaseURL)
+			}
+		}
+	}
 	patchPath, err := WriteDSHProfile(cfg, dataDir, mount)
 	if err != nil {
 		// A read-only data dir must not kill the daemon; tasks
@@ -151,6 +171,10 @@ func OpenCoreWithMount(cfg *config.Config, dataDir, workspaceDir string, log obs
 		DataDir: dataDir, Workspace: workspaceDir, log: log,
 	}
 	core.DSH = NewDSHSupervisor(cfg, dataDir, client, dshLogPath, log)
+	// Stale-catalog self-heal: ACP restarts dsh through the
+	// supervisor (correct restart accounting) when the resident
+	// process does not advertise the configured model.
+	client.SetRestartHook(core.DSH.RestartAndWait)
 	return core, nil
 }
 
@@ -253,7 +277,18 @@ func (c *Core) SyncMCPMounts(mounts []MCPMount) (string, error) {
 // profile (regenerated cordis.patch.yml) and future ACP sessions,
 // so sub-agents use the local model instead of dsh's builtin
 // deepseek-official default route.
+//
+// Rewriting the patch is not enough: dsh reads it only at
+// startup, so a resident process keeps advertising the old
+// model catalog and ACP rejects the new model with "unknown
+// model option". On an actual change with dsh running and the
+// model lease idle, relaunch dsh (async; settings save must not
+// block on it). Unchanged saves (temperature, test-connection)
+// never restart. While a task holds the lease the restart is
+// deferred — the ACP stale-catalog self-heal restarts dsh on
+// the next dispatch instead of killing the running task.
 func (c *Core) UpdateModel(baseURL, model string) error {
+	changed := c.Cfg.Model.BaseURL != baseURL || c.Cfg.Model.Name != model
 	c.Cfg.Model.BaseURL = baseURL
 	c.Cfg.Model.Name = model
 	c.ACP.SetModel(c.Cfg.DSH.Provider, model)
@@ -262,6 +297,25 @@ func (c *Core) UpdateModel(baseURL, model string) error {
 		return err
 	}
 	c.DSHPatch = patch
+	if !changed || c.DSH == nil {
+		return nil
+	}
+	if state, _ := c.DSH.Status()["state"].(string); state != DSHRunning {
+		c.log.Info("dsh_model_change_pending_next_start", "model", model, "dsh_state", state)
+		return nil
+	}
+	if c.Lease != nil && c.Lease.Current().Holder != "" {
+		c.log.Info("dsh_model_change_restart_deferred_lease_busy", "model", model)
+		return nil
+	}
+	c.log.Info("dsh_model_change_restarting", "model", model)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := c.DSH.RestartAndWait(ctx); err != nil {
+			c.log.Warn("dsh_model_change_restart_failed", "err", err.Error())
+		}
+	}()
 	return nil
 }
 

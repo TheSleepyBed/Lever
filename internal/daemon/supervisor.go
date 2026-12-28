@@ -258,6 +258,47 @@ func (s *DSHSupervisor) DeclineDownload() error {
 	return saveDSHSettings(s.dataDir, settings)
 }
 
+// RestartAndWait restarts dsh so it reloads cordis.patch.yml
+// (read only at dsh startup — a model/settings change that only
+// rewrites the patch leaves the resident process advertising the
+// old model catalog, and ACP then rejects the new model with
+// "unknown model option") and waits until it is running again.
+// Supervised mode goes through Relaunch so crash-restart
+// accounting is untouched; an unsupervised but running process
+// (auto-start off, lazily started by a task) is restarted in
+// place without enabling supervision.
+func (s *DSHSupervisor) RestartAndWait(ctx context.Context) error {
+	s.mu.Lock()
+	supervised := s.cancel != nil
+	s.mu.Unlock()
+	if !supervised {
+		if !s.proc.Running() {
+			return fmt.Errorf("dsh 未在运行，无需重启（下次启动会加载新配置）")
+		}
+		_ = s.proc.Close()
+		return s.proc.Start(ctx)
+	}
+	s.Relaunch(context.Background())
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		st := s.Status()
+		switch st["state"] {
+		case DSHRunning:
+			return nil
+		case DSHFailed, DSHNotFound, DSHDirect, DSHDisabled:
+			return fmt.Errorf("dsh 重启后状态 %v：%v", st["state"], st["last_error"])
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("dsh 重启超时（状态 %v）", st["state"])
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
 // Relaunch after a successful wizard install.
 func (s *DSHSupervisor) Relaunch(ctx context.Context) {
 	s.mu.Lock()
@@ -464,7 +505,7 @@ func (s *DSHSupervisor) Status() map[string]any {
 		"declined":       s.settings.Declined,
 		"manual_path":    s.settings.Path,
 		"searched":       acp.SearchedLocations(),
-		"install_hint":   acp.InstallHint(),
+		"install_hint":   installHint(path),
 		"install_target": filepath.Join(s.dataDir, "tools", "dsh"),
 	}
 	if !s.startedAt.IsZero() && s.state == DSHRunning {
@@ -475,4 +516,13 @@ func (s *DSHSupervisor) Status() map[string]any {
 		out["mode_label"] = "降级直连模式：llm 节点直连模型，子 agent / dispatch 不可用"
 	}
 	return out
+}
+
+// installHint is only meaningful when dsh was not found; reporting
+// "未找到 DeepSeek Harness" alongside found=true misleads API clients.
+func installHint(path string) string {
+	if path != "" {
+		return ""
+	}
+	return acp.InstallHint()
 }

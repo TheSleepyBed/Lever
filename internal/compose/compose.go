@@ -246,6 +246,7 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 			{Rel: "mcp.json", Abs: filepath.Join(dataDir, "mcp.json")},
 			{Rel: "approvals.json", Abs: filepath.Join(dataDir, "approvals.json")},
 			{Rel: "cron.json", Abs: filepath.Join(dataDir, "cron.json")},
+			{Rel: "custom-nodes.json", Abs: filepath.Join(dataDir, "custom-nodes.json")},
 			{Rel: "templates", Abs: filepath.Join(dataDir, "templates")},
 		}
 		bm, err := backup.New(dataDir, backupDir, sources)

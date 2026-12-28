@@ -40,6 +40,7 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/workflows/{id}", auth(s.handleCancelWorkflow))
 	mux.HandleFunc("POST /api/workflows/text2workflow", auth(s.handleText2Workflow))
 	mux.HandleFunc("POST /api/workflows/import-recipe", auth(s.handleImportRecipe))
+	s.registerAgentUIRoutes(mux) // zip import + agent UI control (agent_ui.go)
 	// Saved recipe library (dataDir/recipes.json).
 	mux.HandleFunc("GET /api/recipes", auth(s.handleListRecipes))
 	mux.HandleFunc("POST /api/recipes", auth(s.handleCreateRecipe))
@@ -48,6 +49,13 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/recipes/{id}", auth(s.handleUpdateRecipe))
 	mux.HandleFunc("DELETE /api/recipes/{id}", auth(s.handleDeleteRecipe))
 	mux.HandleFunc("POST /api/recipes/{id}/duplicate", auth(s.handleDuplicateRecipe))
+	// Custom node library (dataDir/custom-nodes.json).
+	mux.HandleFunc("GET /api/custom-nodes", auth(s.handleListCustomNodes))
+	mux.HandleFunc("POST /api/custom-nodes", auth(s.handleCreateCustomNode))
+	mux.HandleFunc("GET /api/custom-nodes/{id}", auth(s.handleGetCustomNode))
+	mux.HandleFunc("PUT /api/custom-nodes/{id}", auth(s.handleUpdateCustomNode))
+	mux.HandleFunc("DELETE /api/custom-nodes/{id}", auth(s.handleDeleteCustomNode))
+	mux.HandleFunc("POST /api/custom-nodes/{id}/instantiate", auth(s.handleInstantiateCustomNode))
 	mux.HandleFunc("GET /api/templates", auth(s.handleListTemplates))
 	mux.HandleFunc("GET /api/templates/{id}", auth(s.handleGetTemplate))
 	mux.HandleFunc("POST /api/templates/{id}/run", auth(s.handleRunTemplate))
@@ -392,8 +400,11 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		Params   map[string]any    `json:"params"`
 		Nodes    []json.RawMessage `json:"nodes"`
 		Edges    []struct {
-			From string `json:"from"`
-			To   string `json:"to"`
+			From         string `json:"from"`
+			To           string `json:"to"`
+			Branch       string `json:"branch"`
+			SourcePort   string `json:"source_port"`
+			SourceHandle string `json:"sourceHandle"`
 		} `json:"edges"`
 	}
 	if !decodeBody(w, r, &raw) {
@@ -514,7 +525,7 @@ func (s *Server) handleText2Workflow(w http.ResponseWriter, r *http.Request) {
 func templateDTO(t *workflow.Template) map[string]any {
 	return map[string]any{
 		"id": t.ID, "name": t.Name, "description": t.Description,
-		"keywords": t.Keywords, "params": t.Params, "nodes": t.Nodes,
+		"keywords": t.Keywords, "params": t.Params, "nodes": t.Nodes, "edges": t.Edges,
 	}
 }
 

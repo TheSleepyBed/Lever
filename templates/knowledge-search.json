@@ -115,5 +115,42 @@
    "name": "top_k",
    "type": "int"
   }
+ ],
+ "edges": [
+  {
+   "from": "start_q",
+   "to": "make_keywords",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "make_keywords",
+   "to": "search_kb",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "search_kb",
+   "to": "assemble",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "assemble",
+   "to": "answer",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "answer",
+   "to": "finish",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

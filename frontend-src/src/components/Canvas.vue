@@ -5,6 +5,8 @@ import {computed,ref,watch,onMounted,onBeforeUnmount,nextTick} from 'vue'
 import {VueFlow,Background,Controls,MiniMap} from '@xyflow/vue'
 import '@xyflow/vue/dist/style.css'
 import NodeCard from './NodeCard.vue'
+import NodeParams from './NodeParams.vue'
+import {defaultNode,normalizeNodeParams,syncBranchGates,portsFor,edgeBranch,validateNodeParams} from '../nodeSchema.js'
 import {NODE_TYPES,NODE_CATEGORIES,PORT_COLOR,PORT_LABEL,api,parseRecipeLocal} from '../lib.js'
 import {t} from '../i18n.js'
 /* JSON clone: structuredClone throws DataCloneError on Vue reactive
@@ -18,6 +20,12 @@ const search=ref('')
 const pickerOpen=ref(false),pickerCat=ref(NODE_CATEGORIES[0].id)
 /* Capability panel: same liquid-glass pop-out as saved recipes —
    hugs the dock's inner side with a 5px gap, same height as the dock.
+   Hard switch: once open it stays pinned — no backdrop, so clicking
+   the canvas / other nodes / other dock buttons never closes it
+   (node clicks just re-target the params tab via `sel`). Only its
+   own dock toggle, its ×, or leaving the canvas view (unmount,
+   see onBeforeUnmount below) closes it. Opening saved recipes
+   stacks that panel above it instead of closing it.
    recipesOpen is declared below; toggleCap only runs on click. */
 function setSideCollapsed(v){emit('update:sideOpen',!v)}
 async function toggleCap(){const open=!props.sideOpen
@@ -55,7 +63,9 @@ function toggleDock(){dock.value.collapsed=!dock.value.collapsed;persistDock();
  if(recipesOpen.value||props.sideOpen){nextTick(measureDock);setTimeout(measureDock,600)}}
 function dockDragStart(e){
  if(e.button!==undefined&&e.button!==0)return
- e.preventDefault();recipesOpen.value=false;menuFor.value=null;emit('update:sideOpen',false)
+ e.preventDefault();recipesOpen.value=false;menuFor.value=null
+ /* capability panel is a hard switch: dragging the dock does not
+    close it; it re-hugs the dock on drop (measureDock in `up`) */
  const r=wrapRef.value.getBoundingClientRect()
  const move=ev=>{dragging.value={
   x:Math.max(20,Math.min(r.width-20,ev.clientX-r.left)),
@@ -66,7 +76,7 @@ function dockDragStart(e){
   const d={left:p.x,right:r.width-p.x,top:p.y,bottom:r.height-p.y}
   dock.value.edge=Object.entries(d).sort((x,y)=>x[1]-y[1])[0][0]
   dock.value.along=(dock.value.edge==='left'||dock.value.edge==='right')?p.y:p.x
-  persistDock()}
+  persistDock();if(props.sideOpen)nextTick(measureDock)}
  addEventListener('pointermove',move);addEventListener('pointerup',up)}
 /* Node picker opens inward from the dock, upward when the dock sits low. */
 const pickerStyle=computed(()=>{
@@ -87,12 +97,23 @@ onMounted(()=>{const measure=()=>{if(wrapRef.value)
 onBeforeUnmount(()=>wrapRO?.disconnect())
 const pickerTypes=computed(()=>NODE_CATEGORIES.find(c=>c.id===pickerCat.value)?.types||[])
 const flowNodes=ref([]),flowEdges=ref([])
-function syncNodes(){flowNodes.value=props.nodes.map(n=>({id:n.id,type:'card',
+function syncNodes(){props.nodes.forEach(normalizeNodeParams)
+ flowNodes.value=props.nodes.map(n=>({id:n.id,type:'card',
   position:{x:n.x,y:n.y},data:n,selected:n.id===props.selected}))}
 function syncEdges(){flowEdges.value=props.edges.map((e,i)=>{const src=props.nodes.find(n=>n.id===e.from)
+  const dst=props.nodes.find(n=>n.id===e.to)
   const kind=e.kind||NODE_TYPES[src?.type]?.out||'text'
+  const branch=e.branch||e.source_port||edgeBranch(src,e.sourceHandle)
   return{id:'e'+i,source:e.from,target:e.to,animated:src?.status==='running',
-   style:{stroke:PORT_COLOR[kind],strokeWidth:2.2},
+   ...(()=>{const outs=portsFor(src||{}).outputs,ins=portsFor(dst||{}).inputs
+    let sh=e.sourceHandle||branch,th=e.targetHandle
+    if(!sh||!th){const pair=outs.flatMap(o=>ins.filter(i=>i.kind===o.kind).map(i=>[o,i]))
+      .sort((a,b)=>(a[0].kind==='envelope')-(b[0].kind==='envelope'))[0]
+     if(pair){sh=sh||pair[0].id;th=th||pair[1].id}}
+    return{sourceHandle:sh||outs[0]?.id,targetHandle:th||ins[0]?.id}})(),
+   label:branch||undefined,
+   style:(()=>{const k=portKinds({source:e.from,target:e.to,sourceHandle:e.sourceHandle,targetHandle:e.targetHandle})
+    return k&&!k.ok?{stroke:'#d92d20',strokeWidth:2.2,strokeDasharray:'6 4'}:{stroke:PORT_COLOR[kind],strokeWidth:2.2}})(),
    markerEnd:{type:'arrowclosed',color:PORT_COLOR[kind]}}})}
 syncNodes();syncEdges()
 watch(()=>props.nodes,syncNodes);watch(()=>props.edges,syncEdges)
@@ -100,75 +121,148 @@ watch(()=>props.selected,id=>flowNodes.value.forEach(f=>f.selected=f.id===id))
 function onDragStop(e){const n=props.nodes.find(x=>x.id===e.node.id)
  if(n){n.x=e.node.position.x;n.y=e.node.position.y}}
 const stats=computed(()=>`${props.nodes.length} 个节点 · ${new Set(props.nodes.map(n=>n.type)).size} 种类型 · ${props.edges.length} 条连接`)
+const paramMissing=computed(()=>props.nodes.reduce((a,n)=>a+(n.missingParams?.length||0)+validateNodeParams(n).length,0))
 const sel=computed(()=>props.nodes.find(n=>n.id===props.selected))
 function createsCycle(from,to){const adj={};props.edges.forEach(e=>{(adj[e.from]??=[]).push(e.to)})
  const seen=new Set(),st=[to];while(st.length){const c=st.pop();if(c===from)return true
   if(seen.has(c))continue;seen.add(c);(adj[c]||[]).forEach(x=>st.push(x))}return false}
+function portKinds(c){const s=props.nodes.find(n=>n.id===c.source),t=props.nodes.find(n=>n.id===c.target)
+ if(!s||!t)return null
+ const out=portsFor(s).outputs.find(p=>p.id===c.sourceHandle)?.kind||NODE_TYPES[s.type].out
+ const inn=portsFor(t).inputs.find(p=>p.id===c.targetHandle)?.kind||NODE_TYPES[t.type].inn
+ return{s,t,out,inn,ok:out===inn}}
+/* Early mismatch feedback: Vue Flow asks while dragging, so an
+   incompatible target simply won't accept the line; onConnect
+   still toasts the reason if it somehow lands. */
+function isValidConnection(c){const k=portKinds(c)
+ return !!k&&k.ok&&c.source!==c.target&&!createsCycle(c.source,c.target)}
+const mismatched=computed(()=>props.edges.filter(e=>{
+ const k=portKinds({source:e.from,target:e.to,sourceHandle:e.sourceHandle,targetHandle:e.targetHandle})
+ return k&&!k.ok}).length)
 function onConnect(c){
  const s=props.nodes.find(n=>n.id===c.source),t=props.nodes.find(n=>n.id===c.target)
  if(!s||!t)return
  if(c.source===c.target)return emit('toast','不能连自己')
- if(props.edges.some(e=>e.from===c.source&&e.to===c.target))return emit('toast','这条连线已存在')
- const out=NODE_TYPES[s.type].out,inn=NODE_TYPES[t.type].inn
- if(out!==inn&&out!=='envelope'&&inn!=='envelope')
-  return emit('toast',`类型不匹配：${PORT_LABEL[out]} → ${PORT_LABEL[inn]}，已拒绝`)
+ const branch=edgeBranch(s,c.sourceHandle)
+ if(props.edges.some(e=>e.from===c.source&&e.to===c.target&&(e.branch||'')===branch
+   &&(s.type!=='custom'||(e.sourceHandle||'')===(c.sourceHandle||''))))
+  return emit('toast','这条连线已存在')
+ const {out,inn,ok}=portKinds(c)
+ if(!ok)return emit('toast',`类型不匹配：${s.name} 输出「${PORT_LABEL[out]}」→ ${t.name} 输入「${PORT_LABEL[inn]}」，已拒绝（须同类型端口相连）`)
  if(createsCycle(c.source,c.target))return emit('toast','会成环，已拒绝')
- emit('update:edges',[...props.edges,{from:c.source,to:c.target,kind:out}])}
-const NODE_DEFAULTS={timer:{preset:'delay',objective:'60',config:{delay_seconds:60}},
- schedule:{preset:'cron',objective:'0 9 * * *',config:{cron:'0 9 * * *'}},
- prompt:{preset:'prompt',objective:'',config:{prompt:''}},
- loop:{preset:'count',objective:'3',config:{count:3,subgraph:{nodes:[
-   {id:'inner1',type:'llm',name:'子图 LLM',x:80,y:140,status:'queued',objective:'处理第 _iteration 轮',preset:'researcher',config:{},exposed:true,meta:''}],edges:[]}}},
- condition_loop:{preset:'until',objective:'contains:完成',config:{condition:'contains:完成',max_iterations:10,subgraph:{nodes:[
-   {id:'inner1',type:'llm',name:'子图 LLM',x:80,y:140,status:'queued',objective:'推进任务，完成时输出「完成」',preset:'researcher',config:{},exposed:true,meta:''}],edges:[]}}},
- knowledge:{preset:'search',objective:'',config:{query:'',top_k:5}},
- condition:{preset:'',objective:'contains:完成',config:{condition:'contains:完成',branch:''}},
- classifier:{preset:'',objective:'',config:{categories:'咨询,投诉,其他'}},
- code:{preset:'python',objective:'',config:{code:'',language:'python'}},
- template:{preset:'',objective:'{{input}}',config:{template:'{{input}}'}},
- aggregator:{preset:'',objective:'',config:{variables:''}},
- assigner:{preset:'',objective:'',config:{assignments:''}},
- extractor:{preset:'',objective:'',config:{fields:''}},
- doc_extract:{preset:'',objective:'',config:{source:'',format:'auto'}},
- http:{preset:'',objective:'',config:{url:'',method:'GET',headers:'',body:''}},
- start:{preset:'',objective:'',config:{}},
- end:{preset:'',objective:'',config:{}},
- dispatch:{preset:'researcher',objective:'处理 {{_item}}（第 {{iteration}} 轮）',config:{objective:'处理 {{_item}}（第 {{iteration}} 轮）',role:'researcher'}}}
-function addNode(type){const id='n'+Date.now().toString(36);const d=NODE_DEFAULTS[type]||{}
+ const edges=[...props.edges,{from:c.source,to:c.target,kind:out,sourceHandle:c.sourceHandle,targetHandle:c.targetHandle,
+  ...(branch?{branch,source_port:branch,sourceHandle:c.sourceHandle}:{}),
+  /* custom output port: keep which port this edge leaves from */
+  ...(s.type==='custom'&&c.sourceHandle?{source_port:c.sourceHandle,sourceHandle:c.sourceHandle}:{}),
+  ...(c.targetHandle?{targetHandle:c.targetHandle}:{})}]
+ syncBranchGates(props.nodes,edges);emit('update:edges',edges)}
+function addNode(type){const id='n'+Date.now().toString(36);const d=defaultNode(type)
  pickerOpen.value=false
  emit('update:nodes',[...props.nodes,{id,type,name:NODE_TYPES[type].label,x:120+Math.random()*260,
-  y:120+Math.random()*220,status:'queued',objective:d.objective||'',preset:d.preset||'',
-  config:clone(d.config||{}),exposed:true,meta:''}])
+  y:120+Math.random()*220,status:'queued',objective:d.objective,preset:d.preset,
+  config:d.config,exposed:true,meta:''}])
  emit('select',id)}
-function syncConfig(n){n.config=n.config||{}
- if(n.type==='prompt')n.config.prompt=n.objective
- if(n.type==='timer'){const v=parseFloat(n.objective);if(!isNaN(v))n.config.delay_seconds=v}
- if(n.type==='schedule')n.config.cron=n.objective
- if(n.type==='loop'&&n.preset!=='each'){const v=parseInt(n.objective);if(!isNaN(v))n.config.count=v}
- if(n.type==='condition_loop')n.config.condition=n.objective
- if(n.type==='condition')n.config.condition=n.objective
- if(n.type==='knowledge')n.config.query=n.objective
- if(n.type==='classifier')n.config.instruction=n.objective
- if(n.type==='code'){n.config.code=n.objective;n.config.language=n.preset||'python'}
- if(n.type==='template')n.config.template=n.objective
- if(n.type==='aggregator')n.config.variables=n.objective
- if(n.type==='assigner')n.config.assignments=n.objective
- if(n.type==='extractor')n.config.fields=n.objective
- if(n.type==='doc_extract')n.config.source=n.objective
- if(n.type==='http')n.config.url=n.objective
- if(n.type==='dispatch'){n.config.objective=n.objective;if(n.preset)n.config.role=n.preset}}
-const OBJ_LABEL={prompt:'Prompt（叠加进下游模型输入）',timer:'延时秒数',
- schedule:'cron 表达式或时间 HH:MM',loop:'循环次数',
- condition_loop:'条件（contains:文本 / status_ok）',condition:'条件表达式（contains:文本 / status_ok）',
- knowledge:'检索词 query（留空用上游输入）',classifier:'分类说明（待分类文本来自上游）',
- code:'代码（上游输入经 stdin / input 变量传入）',template:'模板（{{input}} 为上游文本）',
- aggregator:'要聚合的变量（每行一个，留空聚合全部上游）',
- assigner:'赋值（每行 变量名 = 值，可用 {{input}}）',
- extractor:'要提取的字段（逗号分隔，如 姓名,电话,日期）',
- doc_extract:'文档来源（文件路径 / 上游文件）',http:'请求 URL',
- start:'开始输入说明（工作流入口）',end:'结束输出说明（工作流出口）',
- dispatch:'子任务目标（{{_item}} / {{iteration}} 每轮替换，每轮都是新子 agent、独立上下文）'}
-const objLabel=n=>OBJ_LABEL[n.type]||'目标 / 提示'
+/* ===== Custom node library （自定义节点） =====
+   Definitions live server-side (GET/POST/PUT/DELETE
+   /api/custom-nodes, dataDir/custom-nodes.json); demo mode mirrors
+   them in localStorage. Adding one instantiates a type=custom node
+   with the definition snapshot pinned in config, so later edits to
+   the library entry never change nodes already on the canvas. */
+const customDefs=ref([]),customBusy=ref(false),customErr=ref('')
+const customFormOpen=ref(false),customEditId=ref('')
+const customForm=ref({name:'',description:'',kind:'prompt',prompt:'',role:'researcher',
+ language:'python',code:'',method:'GET',url:'',body:'',inputsSpec:'text:text:required:输入文本',
+ outputsSpec:'result'})
+const CUSTOM_DEMO_KEY='pa-custom-nodes-demo-v1'
+function customDemoStore(){
+ let raw=null;try{raw=localStorage.getItem(CUSTOM_DEMO_KEY)}catch(_){}
+ if(raw===null){
+  const seed=[{id:'demo-summarize',name:'示例 · 一句话总结',description:'把输入文本总结成一句话',
+   color:'#00897b',inputs:[{name:'text',label:'输入文本',type:'text',required:true}],
+   outputs:[{name:'summary',label:'总结'}],created_by:'user',version:1,hash:'',
+   execution:{kind:'prompt',role:'writer',prompt:'用一句话总结下面的文本，只输出总结本身：\n{{text}}'}}]
+  try{localStorage.setItem(CUSTOM_DEMO_KEY,JSON.stringify(seed))}catch(_){}
+  return seed}
+ try{const v=JSON.parse(raw);return Array.isArray(v)?v:[]}catch(_){return[]}}
+function customDemoWrite(list){try{localStorage.setItem(CUSTOM_DEMO_KEY,JSON.stringify(list))}catch(_){}}
+async function loadCustomDefs(){
+ customBusy.value=true;customErr.value=''
+ try{
+  if(props.demo){customDefs.value=customDemoStore();return}
+  const r=await api('/api/custom-nodes')
+  if(!r.ok)throw new Error(r.data?.error?.message||('加载失败 '+r.status))
+  customDefs.value=r.data.custom_nodes||[]
+ }catch(e){customErr.value=e.message}finally{customBusy.value=false}}
+watch(pickerOpen,v=>{if(v)loadCustomDefs()})
+function addCustomNode(def){
+ const id='n'+Date.now().toString(36)
+ const inputs={}
+ for(const f of def.inputs||[])inputs[f.name||f]=f.default??''
+ pickerOpen.value=false
+ emit('update:nodes',[...props.nodes,{id,type:'custom',name:def.name,
+  x:120+Math.random()*260,y:120+Math.random()*220,status:'queued',
+  objective:def.description||def.name,preset:def.id,
+  outputs:(def.outputs||[]).map(o=>o.name||o),
+  config:{custom_node_id:def.id,custom_hash:def.hash||'',
+   custom_definition:clone(def),inputs},
+  exposed:true,meta:''}])
+ emit('select',id)}
+function openCustomForm(def){
+ customEditId.value=def?.id||''
+ if(def){const ex=def.execution||{}
+  customForm.value={name:def.name,description:def.description||'',kind:ex.kind||'prompt',
+   prompt:ex.prompt||'',role:ex.role||'researcher',language:ex.language||'python',
+   code:ex.code||'',method:ex.method||'GET',url:ex.url||'',body:ex.body||'',
+   inputsSpec:(def.inputs||[]).map(f=>[f.name,f.type||'text',f.required?'required':'',f.label||''].join(':')).join('\n'),
+   outputsSpec:(def.outputs||[]).map(o=>o.name||o).join(', ')}}
+ else customForm.value={name:'',description:'',kind:'prompt',prompt:'',role:'researcher',
+  language:'python',code:'',method:'GET',url:'',body:'',
+  inputsSpec:'text:text:required:输入文本',outputsSpec:'result'}
+ customFormOpen.value=true;customErr.value=''}
+function parseCustomInputs(spec){
+ return spec.split('\n').map(l=>l.trim()).filter(Boolean).map(l=>{
+  const[name,type,req,label]=l.split(':').map(x=>(x||'').trim())
+  return{name,type:type||'text',required:req==='required'||req==='必填',label:label||undefined}})}
+async function saveCustomDef(){
+ const f=customForm.value
+ const execution={kind:f.kind}
+ if(f.kind==='prompt'){execution.prompt=f.prompt;execution.role=f.role}
+ if(f.kind==='code'){execution.language=f.language;execution.code=f.code}
+ if(f.kind==='http'){execution.method=f.method;execution.url=f.url;execution.body=f.body}
+ const def={name:f.name.trim(),description:f.description.trim(),created_by:'user',
+  inputs:parseCustomInputs(f.inputsSpec),
+  outputs:f.outputsSpec.split(/[,，、\s]+/).filter(Boolean).map(name=>({name})),
+  execution}
+ customBusy.value=true;customErr.value=''
+ try{
+  if(props.demo){
+   const list=customDemoStore()
+   if(customEditId.value){const i=list.findIndex(d=>d.id===customEditId.value)
+    if(i>=0)list[i]={...list[i],...def,version:(list[i].version||1)+1}}
+   else list.unshift({id:'demo-'+Date.now().toString(36),color:'#00897b',version:1,hash:'',...def})
+   customDemoWrite(list);customDefs.value=list
+  }else{
+   const r=customEditId.value
+    ?await api('/api/custom-nodes/'+encodeURIComponent(customEditId.value),
+      {method:'PUT',body:JSON.stringify(def)})
+    :await api('/api/custom-nodes',{method:'POST',body:JSON.stringify(def)})
+   if(!r.ok)throw new Error(r.data?.error?.message||('保存失败 '+r.status))
+   await loadCustomDefs()
+  }
+  customFormOpen.value=false
+  emit('toast',customEditId.value?'自定义节点已更新（画布上已拖入的节点仍用旧快照）':'自定义节点已注册，出现在「自定义」分类')
+ }catch(e){customErr.value=e.message}finally{customBusy.value=false}}
+async function deleteCustomDef(def){
+ if(!confirm('从节点库删除自定义节点「'+def.name+'」？画布上已拖入的节点带快照，不受影响。'))return
+ customBusy.value=true;customErr.value=''
+ try{
+  if(props.demo){const list=customDemoStore().filter(d=>d.id!==def.id)
+   customDemoWrite(list);customDefs.value=list}
+  else{const r=await api('/api/custom-nodes/'+encodeURIComponent(def.id),{method:'DELETE'})
+   if(!r.ok)throw new Error(r.data?.error?.message||('删除失败 '+r.status))
+   await loadCustomDefs()}
+  emit('toast','已删除自定义节点「'+def.name+'」')
+ }catch(e){customErr.value=e.message}finally{customBusy.value=false}}
 watch(sel,n=>{if(n&&!n.config)n.config={}})
 const stack=ref([])
 function enterSubgraph(n){if(!['loop','condition_loop'].includes(n.type))return
@@ -186,8 +280,12 @@ function exportSubgraph(n){const a=document.createElement('a')
   nodes:stripSecrets(n.config?.subgraph?.nodes||[]),edges:n.config?.subgraph?.edges||[]},null,2)],{type:'application/json'}))
  a.download='subgraph-recipe.json';a.click();emit('toast','子图配方已导出，可拖入画布复用')}
 function delNode(){if(!sel.value)return
- emit('update:nodes',props.nodes.filter(n=>n.id!==sel.value.id))
- emit('update:edges',props.edges.filter(e=>e.from!==sel.value.id&&e.to!==sel.value.id))}
+ const id=sel.value.id
+ const edges=props.edges.filter(e=>e.from!==id&&e.to!==id)
+ syncBranchGates(props.nodes,edges)
+ emit('update:nodes',props.nodes.filter(n=>n.id!==id))
+ emit('update:edges',edges)
+ emit('select','')}
 function stripSecrets(v){
  if(Array.isArray(v))return v.map(stripSecrets)
  if(v&&typeof v==='object'){const o={}
@@ -203,7 +301,7 @@ function stripSecrets(v){
    would have written. */
 function buildRecipe(name){
  return stripSecrets({name,version:1,
-  nodes:props.nodes.map(n=>({id:n.id,type:n.type,name:n.name,x:n.x,y:n.y,objective:n.objective,preset:n.preset,config:n.config||{},exposed:n.exposed})),
+  nodes:props.nodes.map(n=>({id:n.id,type:n.type,name:n.name,x:n.x,y:n.y,objective:n.objective,preset:n.preset,config:n.config||{},outputs:n.outputs,exposed:n.exposed})),
   edges:props.edges,models:props.models.map(m=>m.name),
   dependencies:props.missing.map(m=>({name:m.name,version:m.version||''}))})}
 function exportRecipe(){
@@ -316,7 +414,8 @@ const capPanelStyle=computed(()=>{const s={...panelStyle.value}
  else if(d)s.width=Math.max(190,Math.min(320,w-16))+'px'
  return s})
 async function toggleRecipes(){
- if(!recipesOpen.value)emit('update:sideOpen',false)
+ /* hard switch: opening recipes stacks above the capability panel
+    (see .cappanel z-index) instead of closing it */
  recipesOpen.value=!recipesOpen.value;menuFor.value=null
  if(recipesOpen.value){await nextTick();measureDock();loadRecipes()}}
 function fmtWhen(ts){
@@ -411,6 +510,41 @@ async function confirmSaveName(){
    (version, node types, edges; secrets + reserved fields stripped)
    -> preview -> confirm loads onto canvas. Never auto-runs. */
 const importOpen=ref(false),importText=ref(''),importPreview=ref(null),importErr=ref(''),importBusy=ref(false)
+/* Zip batch import (docs/agent-ui-api.md §3): pick .zip -> preview
+   items -> check ok ones -> batch-save to recipe library. The File
+   is kept so the save call re-uploads it with select=[paths]. */
+const zipFile=ref(null),zipItems=ref(null),zipPkg=ref(null),zipSel=ref({}),zipResult=ref(null)
+const zipOkCount=computed(()=>(zipItems.value||[]).filter(i=>i.status==='ok').length)
+const zipSelCount=computed(()=>(zipItems.value||[]).filter(i=>i.status==='ok'&&zipSel.value[i.path]).length)
+function resetZip(){zipFile.value=null;zipItems.value=null;zipPkg.value=null;zipSel.value={};zipResult.value=null}
+async function zipCall(path,extra={}){const fd=new FormData();fd.append('file',zipFile.value)
+ for(const[k,v]of Object.entries(extra))fd.append(k,v)
+ const r=await fetch(path,{method:'POST',body:fd});let data=null
+ try{data=await r.json()}catch(e){}
+ return{ok:r.ok,status:r.status,data}}
+async function previewZip(f){resetZip();zipFile.value=f;importErr.value='';importPreview.value=null
+ if(props.demo){importErr.value='演示模式不支持 zip 导入，请在正式版使用';return}
+ if(f.size>20*1024*1024){importErr.value='zip 包超过 20MB 上限，已拒绝';return}
+ importBusy.value=true
+ try{const r=await zipCall('/api/workflows/import-recipe-zip')
+  if(r.ok&&r.data?.items){zipItems.value=r.data.items;zipPkg.value=r.data.package
+   const sel={};for(const i of r.data.items)if(i.status==='ok')sel[i.path]=true;zipSel.value=sel
+   if(!zipOkCount.value)importErr.value='包内没有可导入的工作流（见下方逐项原因）'}
+  else importErr.value=r.data?.error?.message||'zip 预览失败（'+r.status+'）'}
+ catch(e){importErr.value='zip 预览失败：'+e.message}
+ finally{importBusy.value=false}}
+async function confirmZipImport(){if(!zipFile.value||!zipSelCount.value)return
+ const select=zipItems.value.filter(i=>i.status==='ok'&&zipSel.value[i.path]).map(i=>i.path)
+ importBusy.value=true;importErr.value=''
+ try{const r=await zipCall('/api/recipes/import-zip',{select:JSON.stringify(select)})
+  if(r.ok){zipResult.value=r.data
+   for(const sv of (r.data.saved||[]).slice().reverse())
+    if(sv.recipe)recipes.value.unshift(recipeMeta(sv.recipe))
+   emit('toast','已批量存入 '+(r.data.saved||[]).length+' 个配方到配方库（未执行）'+
+    ((r.data.failed||[]).length?'，'+r.data.failed.length+' 个失败见弹窗':'')+'，可在配方库载入画布')}
+  else importErr.value=r.data?.error?.message||'批量存入失败（'+r.status+'）'}
+ catch(e){importErr.value='批量存入失败：'+e.message}
+ finally{importBusy.value=false}}
 async function previewRecipe(txt){
  importErr.value='';importPreview.value=null
  if(!txt||!txt.trim()){importErr.value='请先选择配方文件，或粘贴配方 JSON';return}
@@ -424,6 +558,8 @@ async function previewRecipe(txt){
  }finally{importBusy.value=false}}
 function onImportFile(ev){const f=ev.target.files?.[0];ev.target.value=''
  if(!f)return
+ if(/\.zip$/i.test(f.name)||f.type==='application/zip'){previewZip(f);return}
+ resetZip()
  if(f.size>1024*1024){importErr.value='配方文件超过 1MB 上限，已拒绝';return}
  f.text().then(txt=>{importText.value=txt;previewRecipe(txt)})}
 async function confirmImport(){const p=importPreview.value;if(!p)return
@@ -445,9 +581,35 @@ async function confirmImport(){const p=importPreview.value;if(!p)return
  else{currentRecipe.value=null
   emit('toast','配方「'+p.name+'」已导入画布（未执行），但存入配方库失败：'+res.err)}}
 function onDrop(ev){ev.preventDefault();const f=ev.dataTransfer.files[0];if(!f)return
- importOpen.value=true;f.text().then(txt=>{importText.value=txt;previewRecipe(txt)})}
+ importOpen.value=true
+ if(/\.zip$/i.test(f.name)||f.type==='application/zip'){previewZip(f);return}
+ resetZip();f.text().then(txt=>{importText.value=txt;previewRecipe(txt)})}
+/* Delete / Backspace deletes the selected node (and its edges).
+   Never while typing: any input / textarea / select / contenteditable
+   focus (params tab, search, rename, import…) keeps its keystrokes,
+   and modifier combos (Ctrl+Backspace = delete word, …) pass through.
+   Vue Flow's built-in Backspace deletion is disabled in the template
+   (:delete-key-code="null") — it only mutated the local flow copy and
+   desynced from props.nodes. Listener lives only while the canvas is
+   mounted, so the key is inert on every other page. */
+const isEditable=el=>!!el?.closest?.('input,textarea,select,[contenteditable]:not([contenteditable="false"])')
+function onCanvasKeydown(e){
+ if(e.key!=='Delete'&&e.key!=='Backspace')return
+ if(e.ctrlKey||e.metaKey||e.altKey)return
+ if(isEditable(e.target)||isEditable(document.activeElement))return
+ if(saveNameOpen.value||importOpen.value)return
+ e.preventDefault()
+ if(!e.repeat)delNode()}
+onMounted(()=>addEventListener('keydown',onCanvasKeydown))
+onBeforeUnmount(()=>{
+ removeEventListener('keydown',onCanvasKeydown)
+ /* leaving the workflow canvas auto-closes the pinned capability
+    panel, so it does not reappear on return */
+ if(props.sideOpen)emit('update:sideOpen',false)})
 let flowApi=null
 function onFlowInit(i){flowApi=i;setTimeout(()=>i.fitView({padding:.05,maxZoom:.6}),60)}
+function onEdgeClick(e){const edges=props.edges.filter((_,i)=>'e'+i!==e.edge.id)
+ syncBranchGates(props.nodes,edges);emit('update:edges',edges)}
 function doSearch(){const q=search.value.trim();if(!q)return
  const n=props.nodes.find(n=>n.name.includes(q)||(NODE_TYPES[n.type]?.label||n.type).includes(q))
  if(n){emit('select',n.id);flowApi?.fitView({nodes:[n.id],padding:.6,duration:400})}
@@ -456,7 +618,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
 <template>
 <div class="canvaswrap" ref="wrapRef" :class="'dock-'+dock.edge" :style="{'--dockscale':dockScale}">
  <div class="titlepill"><b>{{nodes.length?'工作流':''}}</b><span class="muted small num">{{stats}}</span>
-  <span class="chip" :class="missing.length?'err':'ok'">{{missing.length?`缺失 ${missing.length}`:'所需能力均已加载'}}</span></div>
+  <span class="chip" :class="missing.length?'err':'ok'">{{missing.length?`缺失能力 ${missing.length}`:'所需能力均已加载'}}</span><span v-if="paramMissing" class="chip err">缺失参数 {{paramMissing}}（红框节点）</span><span v-if="mismatched" class="chip err">连线类型不匹配 {{mismatched}}（红虚线）</span></div>
  <nav class="dock" ref="dockRef" :class="{vert:dockVertical,rev:expandBack,collapsed:dock.collapsed,dragging:!!dragging}"
    :style="dockStyle" aria-label="工作流工具">
   <button class="dockbtn grip" :aria-label="t('拖动工具列（松手吸附边框）')" @pointerdown="dockDragStart">
@@ -566,7 +728,8 @@ function doSearch(){const q=search.value.trim();if(!q)return
    </div>
   </template>
  </section>
- <div v-if="sideOpen" class="recipesbg" @click="setSideCollapsed(true)"></div>
+ <!-- no backdrop: hard switch, clicks elsewhere (canvas, nodes,
+      dock) must not close the pinned capability panel -->
  <section v-if="sideOpen" class="recipes cappanel" :style="capPanelStyle"
   :aria-label="t('能力面板')">
   <header class="recipes-head">
@@ -600,102 +763,10 @@ function doSearch(){const q=search.value.trim();if(!q)return
     <p v-if="!models.length" class="muted">{{t('尚未配置模型，去设置侧栏填 API。')}}</p>
    </div>
    <div v-else class="pane">
-    <template v-if="sel">
-     <div class="field"><label>{{t('名称')}}</label><input class="inp" v-model="sel.name"></div>
-     <div v-if="!['code','template','http','knowledge','extractor','aggregator','assigner','doc_extract'].includes(sel.type)" class="field"><label>{{objLabel(sel)}}</label>
-      <textarea class="inp" v-model="sel.objective" @input="syncConfig(sel)"></textarea></div>
-     <div v-if="sel.type==='timer'" class="field"><label>{{t('延时（秒）')}}</label>
-      <input class="inp num" type="number" min="0" v-model.number="sel.config.delay_seconds" @input="sel.objective=String(sel.config.delay_seconds)"></div>
-     <div v-if="sel.type==='schedule'" class="field"><label>cron（5 段，如 0 9 * * *）或指定时间</label>
-      <input class="inp num" v-model="sel.config.cron" @input="sel.objective=sel.config.cron"></div>
-     <template v-if="sel.config">
-      <div v-if="sel.type==='condition'" class="field"><label>所需分支 branch</label>
-       <input class="inp num" v-model="sel.config.branch" placeholder="如 true / false / 分支名">
-       <p class="muted small">表达式在上方：contains:文本、status_ok 等。条件成立走 branch 指定的分支，下游按分支名路由。</p></div>
-      <div v-if="sel.type==='classifier'" class="field"><label>分类 categories（逗号分隔）</label>
-       <input class="inp" v-model="sel.config.categories" placeholder="咨询,投诉,其他">
-       <p class="muted small">模型把上游文本归入其中一类，输出分类名供下游条件分支使用。</p></div>
-      <template v-if="sel.type==='code'">
-       <div class="field"><label>语言 preset</label>
-        <select class="inp" v-model="sel.preset" @change="sel.config.language=sel.preset">
-         <option value="python">python</option><option value="javascript">javascript</option>
-         <option value="shell">shell</option></select></div>
-       <div class="field"><label>{{t('代码')}}</label>
-        <textarea class="inp num" rows="7" v-model="sel.config.code"
-         @input="sel.objective=sel.config.code" placeholder="# 上游文本经 stdin / input 传入，print 输出即结果"></textarea></div>
-      </template>
-      <div v-if="sel.type==='template'" class="field"><label>{{t('模板')}}</label>
-       <textarea class="inp num" rows="5" v-model="sel.config.template"
-        @input="sel.objective=sel.config.template" placeholder="{{input}}"></textarea>
-       <p class="muted small">&#123;&#123;input&#125;&#125; 替换为上游文本，也可引用已赋值变量。</p></div>
-      <template v-if="sel.type==='http'">
-       <div class="field"><label>URL / 方法</label>
-        <div class="row"><input class="inp num" style="flex:1" v-model="sel.config.url"
-          @input="sel.objective=sel.config.url" placeholder="https://…">
-         <select class="inp" style="width:110px" v-model="sel.config.method">
-          <option v-for="m in ['GET','POST','PUT','PATCH','DELETE']" :key="m">{{m}}</option></select></div></div>
-       <div class="field"><label>请求头（每行 名: 值，可留空）</label>
-        <textarea class="inp num" v-model="sel.config.headers" placeholder="Content-Type: application/json"></textarea></div>
-       <div class="field"><label>请求体 body（GET 可留空，可用 &#123;&#123;input&#125;&#125;）</label>
-        <textarea class="inp num" v-model="sel.config.body"></textarea></div>
-      </template>
-      <template v-if="sel.type==='knowledge'">
-       <div class="field"><label>检索方式 preset / 返回条数 top_k</label>
-        <div class="row"><select class="inp" style="flex:1" v-model="sel.preset">
-          <option value="search">search（知识库全文检索）</option></select>
-         <input class="inp num" type="number" min="1" max="50" style="width:90px"
-          v-model.number="sel.config.top_k"></div></div>
-       <div class="field"><label>检索词 query</label>
-        <input class="inp" v-model="sel.config.query" @input="sel.objective=sel.config.query"
-         placeholder="留空则用上游输入检索">
-        <p class="muted small">在「知识库/Wiki」导入的文档与条目中检索，命中片段带来源传给下游。</p></div>
-      </template>
-      <div v-if="sel.type==='aggregator'" class="field"><label>聚合变量</label>
-       <textarea class="inp num" v-model="sel.config.variables"
-        @input="sel.objective=sel.config.variables" placeholder="每行一个变量名，留空聚合全部上游"></textarea>
-       <p class="muted small">把多个上游分支的输出合并成一份文本/结构化结果，再传给下游。</p></div>
-      <div v-if="sel.type==='assigner'" class="field"><label>赋值</label>
-       <textarea class="inp num" v-model="sel.config.assignments"
-        @input="sel.objective=sel.config.assignments" placeholder="result = {{input}}"></textarea>
-       <p class="muted small">每行 变量名 = 值（可用 &#123;&#123;input&#125;&#125; 与已有变量），赋值后信封原样传给下游。</p></div>
-      <div v-if="sel.type==='extractor'" class="field"><label>提取字段</label>
-       <input class="inp" v-model="sel.config.fields" @input="sel.objective=sel.config.fields"
-        placeholder="姓名,电话,日期">
-       <p class="muted small">模型从上游文本中按字段提取结构化参数，缺失字段留空不编造。</p></div>
-      <template v-if="sel.type==='doc_extract'">
-       <div class="field"><label>文档来源</label>
-        <input class="inp num" v-model="sel.config.source"
-         @input="sel.objective=sel.config.source" placeholder="文件路径，或连上游文件节点"></div>
-       <div class="field"><label>格式</label>
-        <select class="inp" v-model="sel.config.format">
-         <option value="auto">auto（按扩展名）</option><option value="txt">txt</option>
-         <option value="md">md</option><option value="pdf">pdf</option></select></div>
-      </template>
-      <p v-if="sel.type==='start'" class="muted small">工作流入口：运行输入从这里进入，传给下游节点。</p>
-      <p v-if="sel.type==='end'" class="muted small">工作流出口：汇到这里的输出即最终结果。</p>
-     </template>
-     <template v-if="sel.type==='loop'||sel.type==='condition_loop'">
-      <div class="field"><label>子图</label>
-       <div class="row"><button class="btn sm" @click="enterSubgraph(sel)">进入子图编辑（双击节点也可）</button>
-       <button class="btn sm" @click="exportSubgraph(sel)">导出子图配方</button></div>
-       <p class="muted small">子图 {{sel.config?.subgraph?.nodes?.length||0}} 个节点 · 每轮串行执行 · _iteration/_item 注入</p></div>
-      <div v-if="sel.type==='loop'" class="field"><label>模式</label>
-       <select class="inp" v-model="sel.preset"><option value="count">固定次数</option><option value="each">遍历列表</option></select></div>
-      <div v-if="sel.type==='loop'&&sel.preset==='count'" class="field"><label>循环次数（≤100）</label>
-       <input class="inp num" type="number" min="1" max="100" v-model.number="sel.config.count" @input="sel.objective=String(sel.config.count)"></div>
-      <div v-if="sel.type==='loop'&&sel.preset==='each'" class="field"><label>列表（每行一项）</label>
-       <textarea class="inp" :value="(sel.config.items||[]).join('\n')" @input="e=>sel.config.items=e.target.value.split('\n').filter(x=>x.trim())"></textarea></div>
-      <div v-if="sel.type==='condition_loop'" class="field"><label>模式 / 最大轮次（防死循环）</label>
-       <div class="row"><select class="inp" v-model="sel.preset" style="flex:1"><option value="until">until 条件满足停</option><option value="while">while 条件成立继续</option></select>
-       <input class="inp num" type="number" min="1" max="100" v-model.number="sel.config.max_iterations" style="width:90px"></div></div>
-     </template>
-     <div v-if="['llm','dispatch','tool','skill','mcp','search','fetch','browser','approval','memory','file'].includes(sel.type)" class="field"><label>角色 preset</label>
-      <select class="inp" v-model="sel.preset" @change="syncConfig(sel)"><option value="">（无）</option>
-       <option v-for="r in ['planner','researcher','analyst','coder','reviewer','operator','writer']" :key="r">{{r}}</option></select>
-      <p v-if="sel.type==='dispatch'" class="muted small">每次执行派发一个一次性子 agent（新会话、串行租约、同步等信封）；放进循环容器即每轮一个，互不知情。危险动作仍在任务内等审批。</p></div>
-     <label class="row small"><span class="switch"><input type="checkbox" v-model="sel.exposed"><i></i></span>在表单运行中暴露此参数</label>
-     <div style="margin-top:14px"><button class="btn sm" @click="delNode">删除节点</button></div>
-    </template><p v-else class="muted">点一个节点看参数。</p>
+    <NodeParams v-if="sel" :key="sel.id" :node="sel" @delete="delNode"
+     @enter-subgraph="enterSubgraph" @export-subgraph="exportSubgraph"
+     @change="syncNodes"/>
+    <p v-else class="muted">点一个节点看参数。</p>
    </div>
   </div>
  </section>
@@ -703,9 +774,76 @@ function doSearch(){const q=search.value.trim();if(!q)return
  <div v-if="pickerOpen" class="picker card" :style="pickerStyle">
   <div class="pickercats">
    <button v-for="c in NODE_CATEGORIES" :key="c.id" :class="{on:pickerCat===c.id}"
-    @click="pickerCat=c.id">{{t(c.label)}}<span class="muted num"> {{c.types.length}}</span></button>
+    @click="pickerCat=c.id">{{t(c.label)}}<span class="muted num"> {{c.id==='custom'?customDefs.length:c.types.length}}</span></button>
   </div>
-  <div class="pickergrid">
+  <template v-if="pickerCat==='custom'">
+   <p v-if="customErr" class="small" style="color:var(--danger,#c0392b)">{{customErr}}</p>
+   <div class="pickergrid">
+    <div v-for="def in customDefs" :key="def.id" class="pickernode customdef">
+     <button class="customadd" @click="addCustomNode(def)" :title="'添加到画布：'+(def.description||def.name)">
+      <span class="dot" :style="{background:def.color||'#00897b'}"></span>
+      <span class="customname">{{def.name}}</span>
+      <span class="muted small num">{{def.execution.kind}} · 入 {{(def.inputs||[]).length}} · 出 {{(def.outputs||[]).length}}</span>
+     </button>
+     <button class="customicon" title="编辑定义" @click="openCustomForm(def)">✎</button>
+     <button class="customicon" title="删除定义" @click="deleteCustomDef(def)">×</button>
+    </div>
+    <button class="pickernode" @click="openCustomForm(null)">
+     <span class="dot" style="background:#00897b"></span>＋ 新建自定义节点
+     <span class="muted small">prompt / code / http</span></button>
+   </div>
+   <p v-if="!customDefs.length&&!customBusy" class="muted small">
+    还没有自定义节点。点「新建」定义一个，或让 agent 调 POST /api/custom-nodes 注册，之后会出现在这里。</p>
+   <div v-if="customFormOpen" class="customform">
+    <div class="row" style="gap:8px;flex-wrap:wrap">
+     <div class="field" style="flex:2;min-width:160px"><label>名称 *</label>
+      <input class="inp" v-model="customForm.name" placeholder="如 价格格式化"></div>
+     <div class="field" style="flex:1;min-width:130px"><label>执行方式 *</label>
+      <select class="inp" v-model="customForm.kind">
+       <option value="prompt">prompt（模型）</option>
+       <option value="code">code（需审批）</option>
+       <option value="http">http（需审批）</option></select></div>
+    </div>
+    <div class="field"><label>描述</label>
+     <input class="inp" v-model="customForm.description" placeholder="一句话说明这个节点做什么"></div>
+    <template v-if="customForm.kind==='prompt'">
+     <div class="field"><label>Prompt（用 &#123;&#123;字段名&#125;&#125; 引用输入）*</label>
+      <textarea class="inp" rows="4" v-model="customForm.prompt"
+       placeholder="把下面的文本改写成正式语气：&#123;&#123;text&#125;&#125;"></textarea></div>
+     <div class="field"><label>角色 role</label>
+      <select class="inp" v-model="customForm.role">
+       <option v-for="r in ['researcher','analyst','coder','reviewer','planner','operator','writer']" :key="r">{{r}}</option>
+      </select></div>
+    </template>
+    <template v-if="customForm.kind==='code'">
+     <div class="field"><label>语言</label>
+      <select class="inp" v-model="customForm.language">
+       <option value="python">python</option><option value="javascript">javascript</option>
+      </select></div>
+     <div class="field"><label>代码（输入经 stdin JSON 传入，stdout 输出 JSON 对象按端口名映射）*</label>
+      <textarea class="inp num" rows="5" v-model="customForm.code"
+       placeholder="import sys, json; d=json.load(sys.stdin); print(json.dumps({'result': d}))"></textarea></div>
+    </template>
+    <template v-if="customForm.kind==='http'">
+     <div class="field"><label>URL / 方法（URL 与 body 可用 &#123;&#123;字段名&#125;&#125;）*</label>
+      <div class="row"><input class="inp num" style="flex:1" v-model="customForm.url" placeholder="https://…">
+       <select class="inp" style="width:110px" v-model="customForm.method">
+        <option v-for="m in ['GET','POST','PUT','PATCH','DELETE']" :key="m">{{m}}</option></select></div></div>
+     <div class="field"><label>请求体 body（可留空）</label>
+      <textarea class="inp num" rows="3" v-model="customForm.body"></textarea></div>
+    </template>
+    <div class="field"><label>输入字段（每行 名称:类型:required:标签，类型 text/number/boolean/json）</label>
+     <textarea class="inp num" rows="3" v-model="customForm.inputsSpec"></textarea></div>
+    <div class="field"><label>输出端口（逗号分隔，数量即端口数）*</label>
+     <input class="inp num" v-model="customForm.outputsSpec" placeholder="result, detail"></div>
+    <div class="row" style="justify-content:flex-end;gap:8px">
+     <button class="btn" @click="customFormOpen=false">取消</button>
+     <button class="btn primary" :disabled="customBusy" @click="saveCustomDef">
+      {{customEditId?'保存修改':'注册到节点库'}}</button>
+    </div>
+   </div>
+  </template>
+  <div v-else class="pickergrid">
    <button v-for="k in pickerTypes" :key="k" class="pickernode" @click="addNode(k)">
     <span class="dot" :style="{background:NODE_TYPES[k].color}"></span>{{t(NODE_TYPES[k].label)}}
     <span class="muted small num">{{k}}</span></button>
@@ -721,16 +859,17 @@ function doSearch(){const q=search.value.trim();if(!q)return
     <input class="inp search" v-model="search" placeholder="定位节点名称、类型…" @keyup.enter="doSearch">
   </div>
   <VueFlow v-model:nodes="flowNodes" v-model:edges="flowEdges" :node-types="{card:NodeCard}"
+    :delete-key-code="null"
     :default-viewport="{x:16,y:110,zoom:.64}" :min-zoom=".15" :max-zoom="2"
-    @init="onFlowInit" @connect="onConnect" @node-drag-stop="onDragStop" @node-click="e=>emit('select',e.node.id)"
-    @node-double-click="e=>enterSubgraph(props.nodes.find(n=>n.id===e.node.id))" @edge-click="e=>emit('update:edges',edges.filter((_,i)=>'e'+i!==e.edge.id))">
+    @init="onFlowInit" @connect="onConnect" :is-valid-connection="isValidConnection" @node-drag-stop="onDragStop" @node-click="e=>emit('select',e.node.id)"
+    @node-double-click="e=>enterSubgraph(props.nodes.find(n=>n.id===e.node.id))" @edge-click="onEdgeClick">
    <Background :gap="24" :size="1.3" pattern-color="var(--line)"/>
    <Controls position="bottom-right"/>
    <MiniMap position="bottom-left" pannable zoomable/>
   </VueFlow>
   <div v-if="legendOpen" class="legend">连线颜色即数据类型：
    <span v-for="(c,k) in PORT_COLOR" :key="k" class="chip" :style="{color:c}">{{PORT_LABEL[k]}}</span>
-   <span class="muted">拖端口连线 · 点连线删除 · 拖入配方 JSON 只预览不执行 · 串行执行</span>
+   <span class="muted">拖端口连线（条件真/假、分类每类一个出口） · 点连线删除 · Delete/Backspace 删除选中节点 · 拖入配方 JSON 只预览不执行 · 串行执行</span>
    <button class="legendx" aria-label="关闭图例" title="关闭图例" @click="setLegend(false)">✕</button></div>
   <button v-else class="legendmini" aria-label="显示图例" @click="setLegend(true)">图例</button>
  </div>
@@ -740,21 +879,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
    <div v-for="n in nodes.filter(n=>n.exposed)" :key="n.id" class="card" style="margin-bottom:12px">
     <div class="row"><span class="dot" :style="{background:NODE_TYPES[n.type]?.color||'var(--muted)'}"></span>
      <b>{{n.name}}</b><span class="muted small">{{t(NODE_TYPES[n.type]?.label||n.type)}}<span v-if="n.preset"> · {{n.preset}}</span></span></div>
-    <div class="field" style="margin-top:10px"><label>{{objLabel(n)}}</label>
-     <textarea class="inp" :class="{num:n.type==='code'}" v-model="n.objective" @input="syncConfig(n)"></textarea></div>
-    <div v-if="n.config&&n.type==='condition'" class="field"><label>所需分支 branch</label>
-     <input class="inp num" v-model="n.config.branch"></div>
-    <div v-if="n.config&&n.type==='classifier'" class="field"><label>分类 categories（逗号分隔）</label>
-     <input class="inp" v-model="n.config.categories"></div>
-    <div v-if="n.config&&n.type==='http'" class="field"><label>方法 method</label>
-     <select class="inp" v-model="n.config.method">
-      <option v-for="m in ['GET','POST','PUT','PATCH','DELETE']" :key="m">{{m}}</option></select></div>
-    <div v-if="n.config&&n.type==='knowledge'" class="field"><label>返回条数 top_k</label>
-     <input class="inp num" type="number" min="1" max="50" v-model.number="n.config.top_k"></div>
-    <div v-if="n.type==='code'" class="field"><label>语言 preset</label>
-     <select class="inp" v-model="n.preset" @change="syncConfig(n)">
-      <option value="python">python</option><option value="javascript">javascript</option>
-      <option value="shell">shell</option></select></div>
+    <div style="margin-top:10px"><NodeParams :node="n" compact/></div>
    </div>
    <p v-if="!nodes.some(n=>n.exposed)" class="muted">没有暴露参数的节点，去节点图里勾选。</p>
   </div>
@@ -781,14 +906,41 @@ function doSearch(){const q=search.value.trim();if(!q)return
  <div v-if="importOpen" class="modal-bg" @click.self="importOpen=false">
   <div class="modal">
    <h3 style="margin-top:0">{{t('导入配方')}}</h3>
-   <p class="muted small">选择「导出配方」生成的 recipe.json，或粘贴配方 JSON。导入前会校验版本/节点类型/连线，剥离密钥与 approved 等保留字段，先预览、确认后才载入画布（不自动执行）。</p>
-   <div class="field"><label>配方文件（.json，≤1MB）</label>
-    <input class="inp" type="file" accept=".json,application/json" @change="onImportFile"></div>
+   <p class="muted small">选择「导出配方」生成的 recipe.json、含多个工作流的 .zip 包，或粘贴配方 JSON。zip 会逐个预览，勾选后批量存入配方库（不载入画布、不执行）。导入前会校验版本/节点类型/连线，剥离密钥与 approved 等保留字段，先预览、确认后才载入画布（不自动执行）。</p>
+   <div class="field"><label>配方文件（.json ≤1MB / .zip ≤20MB）</label>
+    <input class="inp" type="file" accept=".json,.zip,application/json,application/zip" @change="onImportFile"></div>
    <div class="field"><label>或粘贴配方 JSON</label>
     <textarea class="inp num" rows="7" v-model="importText" placeholder='{"name":"workflow","version":1,"nodes":[...],"edges":[...]}'></textarea></div>
    <div class="row"><button class="btn" :disabled="importBusy" @click="previewRecipe(importText)">{{importBusy?'校验中…':'解析预览'}}</button>
     <button class="btn" @click="importOpen=false">取消</button></div>
    <p v-if="importErr" class="small" style="color:var(--danger,#c0392b)">{{importErr}}</p>
+   <div v-if="zipItems" class="card" style="margin-top:14px">
+    <b>zip 预览：{{zipPkg?.filename||zipFile?.name}}</b>
+    <span class="chip info">{{zipPkg?.ok_count??zipOkCount}} 可导入</span>
+    <span class="chip" v-if="zipPkg?.invalid_count">{{zipPkg.invalid_count}} 无效</span>
+    <span class="chip" v-if="zipPkg?.skipped_count">{{zipPkg.skipped_count}} 跳过</span>
+    <div style="max-height:300px;overflow:auto;margin-top:10px">
+     <div v-for="it in zipItems" :key="it.path" class="row" style="align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px solid var(--border,#8883)">
+      <input type="checkbox" :disabled="it.status!=='ok'||!!zipResult" v-model="zipSel[it.path]" style="margin-top:3px">
+      <div style="flex:1;min-width:0">
+       <div><b>{{it.name||it.path}}</b>
+        <span class="chip" :class="it.status==='ok'?'info':''">{{it.status==='ok'?'可导入':it.status==='invalid'?'无效':'跳过'}}</span>
+        <span class="chip" v-if="it.status==='ok'">{{it.node_count}} 节点</span>
+        <span class="chip" v-if="it.status==='ok'">{{it.edge_count}} 连线</span></div>
+       <div class="muted small num" style="word-break:break-all">{{it.path}}</div>
+       <div v-if="it.reason" class="small" :style="{color:it.status==='invalid'?'var(--danger,#c0392b)':'var(--muted,#888)'}">{{it.reason}}</div>
+       <div v-if="it.preview?.stripped?.length" class="muted small">已剥离秘密/保留字段：{{it.preview.stripped.join(', ')}}</div>
+      </div>
+     </div>
+    </div>
+    <div v-if="zipResult" class="small" style="margin-top:10px">
+     <div>已存入配方库 {{zipResult.saved?.length||0}} 个<span v-if="zipResult.saved?.length">：{{zipResult.saved.map(x=>x.recipe?.name||x.path).join('、')}}</span>（未执行，在配方库中载入画布）</div>
+     <div v-for="fl in (zipResult.failed||[])" :key="fl.path" style="color:var(--danger,#c0392b)">失败 {{fl.path}}：{{fl.reason||fl.code}}</div>
+    </div>
+    <div class="row" style="margin-top:10px">
+     <button v-if="!zipResult" class="btn primary" :disabled="importBusy||!zipSelCount" @click="confirmZipImport">{{importBusy?'处理中…':'批量存入配方库（'+zipSelCount+' 个）'}}</button>
+     <button class="btn" @click="zipResult?importOpen=false:resetZip()">{{zipResult?'完成':'重新选择'}}</button></div>
+   </div>
    <div v-if="importPreview" class="card" style="margin-top:14px">
     <b>预览：{{importPreview.name}}</b>
     <span class="chip info">v{{importPreview.version}}</span>
@@ -972,6 +1124,17 @@ background:var(--surface);color:var(--ink);border-radius:12px;padding:10px 12px;
 transition:border-color .25s,filter .25s,transform .35s cubic-bezier(.22,1.4,.36,1),box-shadow .25s}
 .pickernode:hover{border-color:var(--accent);filter:brightness(.96);transform:translateY(-1px) scale(1.015);
 box-shadow:0 8px 20px rgba(10,10,25,.12)}
+.customdef{padding:0;overflow:hidden}
+.customadd{flex:1;display:flex;align-items:center;gap:8px;text-align:left;border:0;
+ background:none;color:inherit;padding:10px 4px 10px 12px;cursor:pointer;min-width:0}
+.customname{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.customicon{border:0;background:none;color:var(--muted);cursor:pointer;
+ padding:10px 8px;font-size:14px}
+.customicon:hover{color:var(--ink)}
+.customform{margin-top:14px;border-top:1px solid var(--line);padding-top:12px;
+ max-height:46vh;overflow:auto}
+.customform .field{margin-bottom:10px}
+.customform label{display:block;font-size:12.5px;font-weight:650;margin-bottom:5px}
 .pickerclose{position:absolute;top:10px;right:14px;border:0;background:none;font-size:20px;color:var(--muted);
 transition:transform .35s cubic-bezier(.22,1.4,.36,1),color .25s}
 .pickerclose:hover{color:var(--ink);transform:rotate(90deg) scale(1.1)}
@@ -1054,7 +1217,12 @@ transition:background .22s,filter .22s,transform .3s cubic-bezier(.22,1.4,.36,1)
 .recipes-menu button:active{transform:scale(.96);box-shadow:inset 0 2px 6px rgba(0,0,0,.26)}
 .recipes-menu button.danger{color:var(--err)}
 .savemodal{max-width:400px}
-/* capability panel: identical liquid-glass shell to .recipes */
+/* capability panel: identical liquid-glass shell to .recipes, but
+   pinned under the recipes panel + its backdrop (z 29/28) so opening
+   recipes stacks above it without closing it; closing recipes
+   reveals it still open. Still above canvas/palette/title (≤12),
+   below the dock (30). */
+.cappanel{z-index:27}
 .captabs{position:relative;display:flex;gap:4px;padding:8px 10px 0;flex:none}
 .captabs button{flex:1;border:0;background:transparent;color:var(--muted);font-size:12px;
 font-weight:650;padding:6px 2px;border-radius:9px;white-space:nowrap;

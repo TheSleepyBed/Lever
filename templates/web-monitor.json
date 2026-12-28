@@ -78,5 +78,28 @@
    "name": "keyword",
    "type": "string"
   }
+ ],
+ "edges": [
+  {
+   "from": "read_previous",
+   "to": "compare",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "fetch_page",
+   "to": "compare",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "compare",
+   "to": "record",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

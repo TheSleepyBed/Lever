@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strings"
 
+	"lever/internal/customnode"
 	"lever/internal/state"
 )
 
@@ -148,6 +149,25 @@ func Decide(n state.Node) Decision {
 }
 
 func sideEffectLevel(n state.Node) (Level, bool) {
+	if n.Type == state.NodeCustom {
+		// The definition snapshot decides, never the declared
+		// side_effect: code/http custom nodes are L3 even when
+		// declared read_only; prompt is L0 model work; a missing
+		// or unknown snapshot fails closed at L3 (the executor
+		// loads the library entry and re-checks approval there).
+		switch customnode.KindOfSnapshot(n.Config["custom_definition"]) {
+		case customnode.KindPrompt:
+			if n.SideEffect == state.SideEffectDestructive {
+				return L4, true
+			}
+			return L0, true
+		default:
+			if n.SideEffect == state.SideEffectDestructive {
+				return L4, true
+			}
+			return L3, true
+		}
+	}
 	switch n.SideEffect {
 	case state.SideEffectReadOnly:
 		switch n.Type {
@@ -251,6 +271,7 @@ func Capabilities() []map[string]any {
 		mk("http", "http", []string{"request"}, "L3", "external", "HTTP request node (approval, SSRF-guarded, bounded response)"),
 		mk("start", "start", []string{"start"}, "L0", "read_only", "Workflow start: declares entry variables"),
 		mk("end", "end", []string{"end"}, "L0", "read_only", "Workflow end: collects final outputs"),
+		mk("custom", "custom", nil, "L0-L3", "external", "User/agent-defined node (prompt/code/http, declared inputs/output ports; preset = definition id, snapshot hash-pinned; code/http always L3 approval)"),
 		mk("dispatch", "dispatch", []string{"dispatch"}, "L1", "read_only", "Dispatch one disposable sub-agent task (fresh isolated session, serial lease, synchronous wait); dangerous inner actions still suspend for approval"),
 	}
 }
@@ -267,6 +288,13 @@ func ValidateNode(n state.Node) error {
 		return fmt.Errorf("policy: role %q is not a registered role", n.Role)
 	}
 	switch n.Type {
+	case state.NodeCustom:
+		// Preset is the custom-node definition id; the snapshot in
+		// config (or the library entry) is validated by the
+		// customnode package at convert/execute time.
+		if !presetNameOK(n.Preset) {
+			return fmt.Errorf("policy: custom preset %q must name a registered custom node definition", n.Preset)
+		}
 	case state.NodeSkill, state.NodeMCP:
 		// Preset names a registered skill/server; registry-checked
 		// (approved + hash-locked) at run time, well-formed here.

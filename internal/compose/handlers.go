@@ -15,6 +15,7 @@ import (
 
 	"lever/internal/approval"
 	"lever/internal/browser"
+	"lever/internal/customnode"
 	"lever/internal/fetch"
 	"lever/internal/memory"
 	"lever/internal/obs"
@@ -66,6 +67,7 @@ func (a *App) registerHandlers() map[workflow.NodeType]workflow.NodeHandler {
 		workflow.NodeStart:      h.start,
 		workflow.NodeEnd:        h.end,
 		workflow.NodeDispatch:   h.dispatch,
+		workflow.NodeCustom:     h.custom,
 	}
 }
 
@@ -846,6 +848,23 @@ func (e *nodeExecutor) Execute(ctx context.Context, wf *state.Workflow, n state.
 	if dec.NeedApproval && int(dec.Level) > a.cfg.Approval.AutoMaxLevel && !approved {
 		if a.approvals != nil {
 			files, commands, hash, scope := approvalBlastRadius(n.Config, n.Inputs)
+			if n.Type == state.NodeCustom {
+				// Show the approver exactly which definition (and
+				// which pinned hash) they are approving.
+				if def, err := customnode.FromSnapshot(n.Config["custom_definition"]); err == nil {
+					hash = def.ComputeHash()
+					scope = "自定义节点「" + def.Name + "」(" + def.Execution.Kind + ")"
+					switch def.Execution.Kind {
+					case customnode.KindCode:
+						commands = []string{def.Execution.Language + " 代码（" +
+							fmt.Sprint(len(def.Execution.Code)) + " 字节，见节点参数）"}
+					case customnode.KindHTTP:
+						commands = []string{def.Execution.Method + " " + def.Execution.URL}
+					}
+				} else if hash == "" {
+					hash, _ = n.Config["custom_hash"].(string)
+				}
+			}
 			if scope == "" {
 				scope = "风险等级 " + dec.Level.String() + " · " + string(n.Type) + " 节点"
 				if n.Preset != "" {

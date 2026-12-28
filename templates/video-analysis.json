@@ -79,5 +79,28 @@
    "name": "output_path",
    "type": "path"
   }
+ ],
+ "edges": [
+  {
+   "from": "understand_video",
+   "to": "answer_question",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "answer_question",
+   "to": "approve_save",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  },
+  {
+   "from": "approve_save",
+   "to": "save_notes",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

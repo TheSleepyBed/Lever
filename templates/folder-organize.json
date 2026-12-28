@@ -73,5 +73,28 @@
    "name": "rule",
    "type": "string"
   }
+ ],
+ "edges": [
+  {
+   "from": "walk_folder",
+   "to": "plan_moves",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "plan_moves",
+   "to": "approve_moves",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  },
+  {
+   "from": "approve_moves",
+   "to": "apply_moves",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

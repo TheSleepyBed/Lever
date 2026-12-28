@@ -2,7 +2,9 @@ import {createApp} from 'vue'
 import App from './App.vue'
 import './style.css'
 import './katex.css'
+import {startAgentUiBridge} from './agentUi.js'
 createApp(App).mount('#app')
+startAgentUiBridge()
 
 /* Sliding indicators for .seg / .tabs: a pill (or underline) glides to
    the active button with a spring; its translucent border/glow shows

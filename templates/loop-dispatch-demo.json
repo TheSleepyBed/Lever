@@ -54,5 +54,14 @@
    "type": "end"
   }
  ],
- "params": []
+ "params": [],
+ "edges": [
+  {
+   "from": "each_item",
+   "to": "done",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
+ ]
 }

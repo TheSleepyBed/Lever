@@ -132,5 +132,35 @@
    "name": "output_path",
    "type": "path"
   }
+ ],
+ "edges": [
+  {
+   "from": "list_videos",
+   "to": "each_video",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "each_video",
+   "to": "summarize_all",
+   "kind": "json",
+   "sourceHandle": "json",
+   "targetHandle": "json"
+  },
+  {
+   "from": "summarize_all",
+   "to": "approve_save",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  },
+  {
+   "from": "approve_save",
+   "to": "save_report",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

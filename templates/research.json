@@ -115,5 +115,42 @@
    "name": "output_path",
    "type": "path"
   }
+ ],
+ "edges": [
+  {
+   "from": "search_web",
+   "to": "fetch_pages",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "fetch_pages",
+   "to": "summarize",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "summarize",
+   "to": "write_report",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "write_report",
+   "to": "approve_save",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  },
+  {
+   "from": "approve_save",
+   "to": "save_report",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

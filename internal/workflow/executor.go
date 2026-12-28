@@ -332,7 +332,7 @@ func (e *Executor) Run(ctx context.Context, wf *Workflow, opts RunOptions) (*Run
 			res.States[n.ID] = StateRunning
 			running++
 			go func(n Node) {
-				if !n.Type.IsModel() {
+				if !n.IsModelNode() {
 					select {
 					case sem <- struct{}{}:
 						defer func() { <-sem }()
@@ -694,7 +694,7 @@ func (e *Executor) executeNode(ctx context.Context, wf *Workflow, n Node,
 	// Model nodes: strict serial + global lease. The lease is
 	// released as soon as the handler returns — in particular before
 	// any needs_approval suspension is reported (P1-11).
-	if n.Type.IsModel() {
+	if n.IsModelNode() {
 		e.modelMu.Lock()
 		defer e.modelMu.Unlock()
 		if e.Lease != nil {

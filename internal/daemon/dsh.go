@@ -190,7 +190,25 @@ func WriteDSHProfile(cfg *config.Config, dataDir string, mount CollabMount, extr
 		}
 	}
 	patchPath = filepath.Join(profileDir, "cordis.patch.yml")
-	if err := os.WriteFile(patchPath, []byte(GenerateDSHPatch(cfg, mount, extra...)), 0o644); err != nil {
+	// Never downgrade a configured patch to an empty model: a
+	// caller whose config seed has no model (collab-mcp child)
+	// regenerating the patch would erase the provider, and the
+	// next dsh start would reject dispatches with "unknown
+	// model option". Preserve the existing model/baseURL pair.
+	genCfg := cfg
+	if cfg.Model.Name == "" {
+		if raw, rerr := os.ReadFile(patchPath); rerr == nil {
+			if imp := ParseDSHProfileYAML(string(raw)); imp.Model != "" {
+				clone := *cfg
+				clone.Model.Name = imp.Model
+				if imp.BaseURL != "" {
+					clone.Model.BaseURL = imp.BaseURL
+				}
+				genCfg = &clone
+			}
+		}
+	}
+	if err := os.WriteFile(patchPath, []byte(GenerateDSHPatch(genCfg, mount, extra...)), 0o644); err != nil {
 		return "", fmt.Errorf("daemon: write cordis.patch.yml: %w", err)
 	}
 	return patchPath, nil

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"lever/internal/customnode"
 	"lever/internal/policy"
 	"lever/internal/state"
 	"lever/internal/workflow"
@@ -146,6 +147,16 @@ func normalizeNode(raw json.RawMessage, idx int) (state.Node, error) {
 			}
 		}
 	}
+	// Hand-authored parameters live in config (what the canvas form
+	// edits and recipes round-trip); lift the ones handlers read
+	// from inputs, and take role from config when the form set it
+	// there (llm/dispatch/skill role select).
+	workflow.LiftConfigInputs(config, inputs)
+	if role == "" {
+		if r, ok := config["role"].(string); ok && policy.Roles[r] {
+			role = r
+		}
+	}
 	// Preset normalization: canvas uses role names as preset for
 	// llm/search/browser/etc. Move role-like presets to Role and
 	// fill the type's default preset.
@@ -167,11 +178,31 @@ func normalizeNode(raw json.RawMessage, idx int) (state.Node, error) {
 	if (typ == "llm" || typ == "dispatch") && role == "" {
 		role = "researcher"
 	}
+	customKind := ""
+	if typ == "custom" {
+		kind, err := normalizeCustomNode(config, inputs, &preset, &role, &outputs)
+		if err != nil {
+			return state.Node{}, err
+		}
+		customKind = kind
+		// The definition kind decides the side effect, never the
+		// caller's declaration: code/http (or an id-only reference
+		// whose kind is not in the snapshot) is external/L3;
+		// prompt is read-only. A declared destructive stays L4.
+		if sideEffect != "destructive" {
+			if customKind == customnode.KindPrompt {
+				sideEffect = "read_only"
+			} else {
+				sideEffect = "external"
+			}
+		}
+	}
 	if sideEffect == "" {
 		sideEffect = defaultSideEffect(typ, preset)
 	}
 	if timeoutMs <= 0 {
 		if typ == "timer" || typ == "schedule" || typ == "llm" ||
+			(typ == "custom" && customKind == customnode.KindPrompt) ||
 			typ == "classifier" || typ == "extractor" || typ == "dispatch" ||
 			typ == "loop" || typ == "condition_loop" { // containers: rounds of sub-agents exceed any fixed cap
 			timeoutMs = 0 // model nodes: no deadline, run to completion
@@ -196,6 +227,62 @@ func normalizeNode(raw json.RawMessage, idx int) (state.Node, error) {
 	return node, nil
 }
 
+// normalizeCustomNode validates a custom node's definition
+// snapshot (if present), pins its hash into config, fills preset /
+// role / outputs from the definition, and merges canvas-filled
+// config.inputs values into node inputs. It returns the execution
+// kind ("" for an id-only reference without a snapshot, which the
+// policy gate treats as external until the executor loads the
+// library entry). A snapshot whose hash does not match
+// config.custom_hash is rejected: what runs must be what was
+// registered/approved.
+func normalizeCustomNode(config, inputs map[string]any, preset, role *string, outputs *[]string) (string, error) {
+	if *preset == "" {
+		if id, ok := config["custom_node_id"].(string); ok {
+			*preset = id
+		}
+	}
+	if snap, present := config["custom_definition"]; present && snap != nil {
+		def, err := customnode.FromSnapshot(snap)
+		if err != nil {
+			return "", fmt.Errorf("custom node: %w", err)
+		}
+		if *preset != "" && *preset != def.ID {
+			return "", fmt.Errorf("custom node: preset %q 与定义快照 id %q 不一致", *preset, def.ID)
+		}
+		*preset = def.ID
+		computed := def.ComputeHash()
+		if claimed, ok := config["custom_hash"].(string); ok && claimed != "" && claimed != computed {
+			return "", fmt.Errorf("custom node %s: 快照哈希不匹配（声明 %s，实际 %s），已拒绝", def.ID, claimed, computed)
+		}
+		// Re-emit the normalized snapshot so unknown/secret fields
+		// smuggled into the raw map never reach persistence.
+		def.Hash = computed
+		config["custom_definition"] = def.Snapshot()
+		config["custom_node_id"] = def.ID
+		config["custom_hash"] = computed
+		if len(*outputs) == 0 {
+			*outputs = def.OutputNames()
+		}
+		if def.Execution.Kind == customnode.KindPrompt && *role == "" {
+			*role = def.Execution.Role
+		}
+		if filled, ok := config["inputs"].(map[string]any); ok {
+			for k, v := range filled {
+				if _, exists := inputs[k]; !exists {
+					inputs[k] = v
+				}
+			}
+		}
+		return def.Execution.Kind, nil
+	}
+	if *preset == "" {
+		return "", fmt.Errorf("custom node: preset/custom_node_id 须指向已注册的自定义节点定义")
+	}
+	config["custom_node_id"] = *preset
+	return "", nil
+}
+
 func slugify(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	var b strings.Builder
@@ -217,8 +304,11 @@ func slugify(s string) string {
 // buildWorkflow validates nodes+edges into a persisted workflow.
 func buildWorkflow(title, templateID string, rawNodes []json.RawMessage,
 	edges []struct {
-		From string `json:"from"`
-		To   string `json:"to"`
+		From         string `json:"from"`
+		To           string `json:"to"`
+		Branch       string `json:"branch"`
+		SourcePort   string `json:"source_port"`
+		SourceHandle string `json:"sourceHandle"`
 	}) (*state.Workflow, error) {
 	if strings.TrimSpace(title) == "" {
 		return nil, fmt.Errorf("title 不能为空")
@@ -256,6 +346,25 @@ func buildWorkflow(title, templateID string, rawNodes []json.RawMessage,
 		}
 		if !found {
 			nodes[to].DependsOn = append(nodes[to].DependsOn, e.From)
+		}
+		// Branch port wiring: an edge leaving a condition true/false
+		// or classifier category handle gates the downstream node
+		// on that branch value (config.branches). The canvas also
+		// syncs the gate for display; this is the authoritative copy.
+		branch := e.Branch
+		if branch == "" {
+			branch = e.SourcePort
+		}
+		if branch == "" && e.SourceHandle != "" && e.SourceHandle != "out" {
+			if src := nodes[byID[e.From]]; src.Type == "condition" || src.Type == "classifier" {
+				branch = e.SourceHandle
+			}
+		}
+		if branch != "" {
+			if nodes[to].Config == nil {
+				nodes[to].Config = map[string]any{}
+			}
+			workflow.ApplyBranchGate(nodes[to].Config, branch)
 		}
 	}
 	// DAG check via workflow conversion.

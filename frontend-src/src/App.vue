@@ -4,7 +4,8 @@
 import {ref,reactive,computed,onMounted} from 'vue'
 import Canvas from './components/Canvas.vue'
 import Chat from './components/Chat.vue'
-import {api,asList,DEMO,TASK_ST} from './lib.js'
+import {api,asList,DEMO,TASK_ST,templateToCanvas} from './lib.js'
+import {validateNodeParams} from './nodeSchema.js'
 import {lang,setLang,t} from './i18n.js'
 const params=new URLSearchParams(location.search)
 const theme=ref(params.get('theme')||localStorage.getItem('pa-theme')||
@@ -96,12 +97,7 @@ async function loadLive(){
       objective:n.objective||n.prompt||n.config?.prompt||'',preset:n.preset||n.role||'',config:n.config||{},exposed:!!n.exposed,meta:n.meta||''}))
      if(Array.isArray(l[0].edges))S.edges=l[0].edges}}}]]
  await Promise.allSettled(jobs.map(async([p,fn])=>{try{const r=await api(p);if(r.ok)fn(r.data)}catch(e){}}))
- const known=new Set(S.skills.filter(x=>x.approval==='已批准').map(x=>String(x.id).toLowerCase()))
- const miss={}
- S.nodes.forEach(n=>{if((n.type==='skill'||n.type==='mcp')&&n.preset&&!known.has(String(n.preset).toLowerCase()))
-  miss[n.type+':'+n.preset]={name:n.type+': '+n.preset,kind:n.type,
-   refs:(miss[n.type+':'+n.preset]?.refs||0)+1,source:'',version:''}})
- S.missing=Object.values(miss)
+ computeMissing()
  try{const es=new EventSource('/api/events')
   es.onmessage=ev=>{let label=String(ev.data).slice(0,160)
    try{const e=JSON.parse(ev.data);label=(e.type||'event')+(e.workflow_id?' '+e.workflow_id:'')+(e.node_id?'/'+e.node_id:'')}catch(_){}
@@ -117,6 +113,10 @@ async function logout(){if(!S.demo)try{await api('/api/logout',{method:'POST',bo
  S.authed=false}
 /* canvas actions */
 async function runWorkflow(){
+ const bad=S.nodes.flatMap(n=>[...(n.missingParams||[]).map(m=>n.name+' 缺「'+(m.label||m.name)+'」'),
+  ...validateNodeParams(n).map(e=>n.name+' '+e)])
+ if(bad.length)return toast('还不能运行，缺失参数：'+[...new Set(bad)].join('；'))
+ if(S.missing.length)return toast('还不能运行，缺失能力：'+S.missing.map(m=>m.name).join('、')+'（见能力面板）')
  if(S.demo){S.nodes.forEach(n=>{if(n.status==='queued')n.status='running'})
   setTimeout(()=>S.nodes.forEach(n=>{if(n.status==='running')n.status='completed'}),1600)
   return toast('演示运行：节点状态已模拟推进')}
@@ -139,15 +139,31 @@ async function showTemplates(){
   S.templates=asList(r.data,'templates')||[]}
  modal.value={kind:'templates'}}
 async function runTemplate(t){
- if(S.demo)return toast('演示：模板将先出人话预览，确认才运行')
- const d=await api('/api/templates/'+encodeURIComponent(t.id))
- const preview=d.data?.preview||t.description||''
- if(!confirm('人话预览：\n'+preview+'\n\n确认运行？'))return
- const params={};(d.data?.template?.params||[]).forEach(p=>{params[p.name]=prompt('参数 '+p.name,'')||''})
- const r=await api('/api/templates/'+encodeURIComponent(t.id)+'/run',
-  {method:'POST',body:JSON.stringify({params})})
- toast(r.ok?'模板已运行：'+(r.data?.id||''):(r.data?.error?.message||'运行失败'))
- modal.value=null;loadLive()}
+ /* Direct load, no parameter prompt: defaults filled, required
+    params left empty -> red-framed nodes with missing labels;
+    missing capabilities summarized in toast + capability panel. */
+ let tpl=t
+ if(!S.demo){const d=await api('/api/templates/'+encodeURIComponent(t.id))
+  tpl=d.data?.template||t}
+ const r=templateToCanvas(tpl)
+ if(r.err)return toast('模板载入失败：'+r.err)
+ S.nodes=r.preview.nodes;S.edges=r.preview.edges
+ S.workflowName=r.preview.name;S.selected=S.nodes[0]?.id;S.view='canvas'
+ modal.value=null
+ const miss=computeMissing()
+ const mp=r.preview.missingParams||[]
+ const parts=['模板「'+r.preview.name+'」已载入画布']
+ if(mp.length)parts.push('缺失参数 '+mp.length+' 处：'+
+  [...new Set(mp.map(m=>m.nodeName+' 缺「'+m.label+'」'))].join('；')+'（红框节点，点开在参数里填）')
+ if(miss.length)parts.push('缺失能力 '+miss.length+' 项：'+miss.map(m=>m.name).join('、')+'（见能力面板）')
+ toast(parts.join('。'))}
+function computeMissing(){
+ const known=new Set(S.skills.filter(x=>x.approval==='已批准').map(x=>String(x.id).toLowerCase()))
+ const miss={}
+ S.nodes.forEach(n=>{if((n.type==='skill'||n.type==='mcp')&&n.preset&&!known.has(String(n.preset).toLowerCase()))
+  miss[n.type+':'+n.preset]={name:n.type+': '+n.preset,kind:n.type,
+   refs:(miss[n.type+':'+n.preset]?.refs||0)+1,source:'',version:''}})
+ S.missing=Object.values(miss);return S.missing}
 /* chat: components/Chat.vue（讨论/任务双模式、附件、思考档位） */
 /* tasks / approvals */
 async function cancelTask(t){t.status='cancelled'
@@ -512,6 +528,39 @@ async function dshSavePath(){if(S.demo)return toast('演示模式不真保存')
  if(r.ok){toast(S.dshPathInput.trim()?('dsh 路径已验证并保存：'+r.data.path+' · '+(r.data.version||'')):'已清除手动路径，恢复自动检测');sessionStorage.setItem('pa-dsh-prompted','1')}
  else toast(r.data?.error?.message||'路径验证失败')
  loadEnv()}
+/* Agent UI control hook (docs/agent-ui-api.md): bridge forwards
+   whitelisted /api/agent-ui commands; App owns the state they touch.
+   load_* only loads the canvas, run_current = the run button. */
+addEventListener('lever:agent-ui',async ev=>{
+ const {id,action,params={}}=ev.detail||{}
+ const ack=(ok,detail)=>dispatchEvent(new CustomEvent('lever:agent-ui-ack',
+  {detail:{command_id:id,ok,detail,workflow_name:S.workflowName,
+   selected_node:S.selected,node_count:S.nodes.length,edge_count:S.edges.length}}))
+ try{
+  if(action==='open_view'){
+   if(!NAV.some(n=>n[0]===params.view))return ack(false,'未知页面 '+params.view)
+   S.view=params.view;return ack(true,'已打开页面 '+params.view)}
+  if(action==='load_recipe'||action==='load_workflow'||action==='load_template'){
+   const src=params.preview||params
+   if(!Array.isArray(src.nodes)||!src.nodes.length)return ack(false,'载入内容没有节点')
+   S.nodes=structuredClone(src.nodes).map((n,i)=>({id:n.id||'n'+i,type:n.type||'llm',
+    name:n.name||n.title||n.id||'节点'+(i+1),x:n.x||40+i*300,y:n.y||160,
+    status:'queued',objective:n.objective||n.goal||n.config?.prompt||'',
+    preset:n.preset||'',config:n.config||{},exposed:!!n.exposed,meta:n.meta||'',
+    ...(n.outputs?{outputs:n.outputs}:{})}))
+   S.edges=structuredClone(src.edges||[])
+   S.workflowName=params.name||src.name||S.workflowName
+   S.selected=S.nodes[0].id;S.view='canvas'
+   return ack(true,'已载入画布（未运行）：'+S.workflowName)}
+  if(action==='run_current'){S.view='canvas';await runWorkflow();return ack(true,'已提交运行当前画布工作流')}
+  if(action==='select_node'){
+   if(!S.nodes.some(n=>n.id===params.node_id))return ack(false,'画布上没有节点 '+params.node_id)
+   S.view='canvas';S.selected=params.node_id;return ack(true,'已选中节点 '+params.node_id)}
+  if(action==='toast'){toast(params.message||'');return ack(true,'已提示')}
+  if(action==='refresh'){await loadLive();return ack(true,'已刷新数据')}
+  if(action==='snapshot')return ack(true,'结构化快照已回报')
+  ack(false,'不支持的动作 '+action)
+ }catch(e){ack(false,'执行失败：'+e.message)}})
 onMounted(async()=>{
  if(params.get('view')==='login'||params.get('view')==='setup'){
   S.setup=params.get('view')==='setup';return}
@@ -931,8 +980,8 @@ const stChip=s=>{const v=TASK_ST[s]||[s,''];return [t(v[0]),v[1]]}
 <div v-if="modal?.kind==='templates'" class="modal-bg" @click.self="modal=null">
  <div class="modal"><h3 style="margin-top:0">{{t('模板库')}}</h3>
   <div v-for="tpl in S.templates" :key="tpl.id" class="row" style="padding:10px 0;border-bottom:1px solid var(--line)">
-   <div style="flex:1"><b>{{tpl.title||tpl.id}}</b><div class="muted small">{{tpl.description}}</div></div>
-   <button class="btn sm primary" @click="runTemplate(tpl)">{{t('预览运行')}}</button></div>
+   <div style="flex:1"><b>{{tpl.name||tpl.title||tpl.id}}</b><div class="muted small">{{tpl.description}}</div></div>
+   <button class="btn sm primary" @click="runTemplate(tpl)">{{t('载入画布')}}</button></div>
   <p v-if="!S.templates.length" class="muted">{{t('暂无模板（演示模式不拉取）。')}}</p>
   <button class="btn" style="margin-top:12px" @click="modal=null">{{t('关闭')}}</button></div>
 </div>

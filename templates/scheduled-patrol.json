@@ -67,5 +67,21 @@
    "name": "interval_minutes",
    "type": "int"
   }
+ ],
+ "edges": [
+  {
+   "from": "fetch_target",
+   "to": "judge_health",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "judge_health",
+   "to": "record_result",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

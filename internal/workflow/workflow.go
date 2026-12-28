@@ -52,6 +52,7 @@ const (
 	NodeStart      NodeType = "start"
 	NodeEnd        NodeType = "end"
 	NodeDispatch   NodeType = "dispatch"
+	NodeCustom     NodeType = "custom"
 )
 
 // NodeTypes lists every legal node type, sorted.
@@ -59,7 +60,7 @@ func NodeTypes() []NodeType {
 	return []NodeType{NodeApproval, NodeBrowser, NodeFetch, NodeFile, NodeLLM,
 		NodeCondLoop, NodeLoop, NodeMCP, NodeMemory, NodePrompt, NodeSchedule,
 		NodeSearch, NodeSkill, NodeTimer, NodeTool,
-		NodeKnowledge, NodeCondition, NodeClassifier, NodeCode, NodeTemplate, NodeAggregator, NodeAssigner, NodeExtractor, NodeDocExtract, NodeHTTP, NodeStart, NodeEnd, NodeDispatch}
+		NodeKnowledge, NodeCondition, NodeClassifier, NodeCode, NodeTemplate, NodeAggregator, NodeAssigner, NodeExtractor, NodeDocExtract, NodeHTTP, NodeStart, NodeEnd, NodeDispatch, NodeCustom}
 }
 
 func (t NodeType) Valid() bool {
@@ -67,7 +68,7 @@ func (t NodeType) Valid() bool {
 	case NodeLLM, NodeTool, NodeSkill, NodeMCP, NodeSearch, NodeFetch,
 		NodeBrowser, NodeApproval, NodeMemory, NodeFile,
 		NodeTimer, NodeSchedule, NodePrompt, NodeLoop, NodeCondLoop,
-		NodeKnowledge, NodeCondition, NodeClassifier, NodeCode, NodeTemplate, NodeAggregator, NodeAssigner, NodeExtractor, NodeDocExtract, NodeHTTP, NodeStart, NodeEnd, NodeDispatch:
+		NodeKnowledge, NodeCondition, NodeClassifier, NodeCode, NodeTemplate, NodeAggregator, NodeAssigner, NodeExtractor, NodeDocExtract, NodeHTTP, NodeStart, NodeEnd, NodeDispatch, NodeCustom:
 		return true
 	}
 	return false
@@ -77,6 +78,27 @@ func (t NodeType) Valid() bool {
 // Model nodes always run strictly serially (P1-02).
 func (t NodeType) IsModel() bool {
 	return t == NodeLLM || t == NodeClassifier || t == NodeExtractor || t == NodeDispatch
+}
+
+// IsModelNode is the instance-level lease check: a custom node only
+// consumes the single model lease when its definition snapshot says
+// prompt; code/http custom nodes (and unknown snapshots, which fail
+// closed at the policy gate before running) do not.
+func (n Node) IsModelNode() bool {
+	if n.Type == NodeCustom {
+		return customKind(n.Config) == "prompt"
+	}
+	return n.Type.IsModel()
+}
+
+// customKind extracts execution.kind from a custom node's
+// config.custom_definition snapshot without importing the
+// customnode package (workflow stays dependency-light).
+func customKind(config map[string]any) string {
+	def, _ := config["custom_definition"].(map[string]any)
+	ex, _ := def["execution"].(map[string]any)
+	kind, _ := ex["kind"].(string)
+	return strings.ToLower(strings.TrimSpace(kind))
 }
 
 // Role is the closed enum of sub-agent roles (BUILD-CONTRACT).
@@ -127,6 +149,13 @@ func (n Node) EffectiveSideEffect() SideEffect {
 		return n.SideEffect
 	}
 	switch n.Type {
+	case NodeCustom:
+		// prompt = read-only model work; code/http (and an unknown
+		// or absent snapshot) fail towards external/approval.
+		if customKind(n.Config) == "prompt" {
+			return SideEffectReadOnly
+		}
+		return SideEffectExternal
 	case NodeFile:
 		if n.Preset == "file_list" || n.Preset == "file_read" || n.Preset == "file_walk" {
 			return SideEffectReadOnly
@@ -301,7 +330,7 @@ func ValidateNode(n Node) error {
 		if n.Preset != "" && !presets[n.Preset] {
 			return fmt.Errorf("workflow: node %s: preset %q is not registered for type %s", n.ID, n.Preset, n.Type)
 		}
-	} else { // skill / mcp: registry-checked identifier
+	} else { // skill / mcp / custom: registry-checked identifier (custom preset = definition id)
 		if !presetPattern.MatchString(n.Preset) {
 			return fmt.Errorf("workflow: node %s: preset %q must name a registered %s", n.ID, n.Preset, n.Type)
 		}
@@ -445,4 +474,131 @@ func ParseNode(raw []byte) (Node, error) {
 		return Node{}, err
 	}
 	return n, nil
+}
+
+// configInputKeys are the hand-authored node parameters (canvas
+// nodeSchema.js) that handlers read from inputs rather than config.
+// Config is the canonical store for hand-picked parameters — it is
+// what recipes round-trip — so conversion lifts these keys into
+// inputs when inputs does not already carry them. Branch gating
+// (branch/branches) deliberately stays config-only: it is routing,
+// not handler input.
+var configInputKeys = []string{
+	"path", "content", "from", "to", "overwrite", "max_bytes", "max_entries",
+	"program", "args", "script", "dir",
+	"query", "language", "time_range", "categories",
+	"url", "urls", "action", "offset", "limit",
+	"title", "detail", "scope", "files", "commands",
+	"key", "value", "tool", "tool_name", "text",
+}
+
+// LiftConfigInputs copies hand-authored config parameters into
+// inputs (existing inputs win) and normalizes legacy string forms
+// (headers "Name: value" lines, assignments "k = v" lines,
+// doc_extract source alias) into the map shapes handlers expect.
+// Both maps are mutated in place; nil maps are tolerated.
+func LiftConfigInputs(config, inputs map[string]any) {
+	if config == nil {
+		return
+	}
+	if _, ok := config["path"]; !ok {
+		if src, ok := config["source"].(string); ok && src != "" {
+			config["path"] = src
+		}
+	}
+	for _, key := range []string{"headers", "assignments", "variables", "patterns", "rules"} {
+		if s, ok := config[key].(string); ok {
+			config[key] = ParseConfigMap(s, key == "headers")
+		}
+	}
+	if inputs == nil {
+		return
+	}
+	for _, k := range configInputKeys {
+		if _, ok := inputs[k]; ok {
+			continue
+		}
+		if v, ok := config[k]; ok && v != nil {
+			if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+				continue
+			}
+			inputs[k] = v
+		}
+	}
+}
+
+// ParseConfigMap parses the line forms the canvas used to store
+// ("Name: value" for headers, "key = value" otherwise) into a map.
+// Values that parse as JSON scalars/objects keep their type.
+func ParseConfigMap(text string, colon bool) map[string]any {
+	out := map[string]any{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		i := strings.Index(line, ":")
+		if !colon {
+			if j := strings.Index(line, "="); j >= 0 && (i < 0 || j < i) {
+				i = j
+			}
+		}
+		if i <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:i])
+		v := strings.TrimSpace(line[i+1:])
+		if k == "" {
+			continue
+		}
+		if !colon && v != "" {
+			var parsed any
+			if json.Unmarshal([]byte(v), &parsed) == nil {
+				switch parsed.(type) {
+				case float64, bool, map[string]any, []any:
+					out[k] = parsed
+					continue
+				}
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// ApplyBranchGate merges an edge branch value (condition true/false
+// or a classifier category) into the downstream node's config gate
+// (config.branches), preserving any gate already declared there.
+func ApplyBranchGate(config map[string]any, branch string) {
+	branch = strings.TrimSpace(branch)
+	if config == nil || branch == "" || branch == "out" {
+		return
+	}
+	seen := map[string]bool{}
+	var branches []any
+	var add func(v any)
+	add = func(v any) {
+		switch t := v.(type) {
+		case string:
+			for _, part := range splitBranchList(t) {
+				if !seen[part] {
+					seen[part] = true
+					branches = append(branches, part)
+				}
+			}
+		case []any:
+			for _, e := range t {
+				add(e)
+			}
+		case []string:
+			for _, e := range t {
+				add(e)
+			}
+		}
+	}
+	add(config["branch"])
+	add(config["branches"])
+	add(branch)
+	config["branches"] = branches
+	delete(config, "branch")
 }

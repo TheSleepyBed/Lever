@@ -125,5 +125,35 @@
    "name": "output_path",
    "type": "path"
   }
+ ],
+ "edges": [
+  {
+   "from": "list_videos",
+   "to": "each_batch",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "each_batch",
+   "to": "merge_json",
+   "kind": "json",
+   "sourceHandle": "json",
+   "targetHandle": "json"
+  },
+  {
+   "from": "merge_json",
+   "to": "approve_save",
+   "kind": "text",
+   "sourceHandle": "text",
+   "targetHandle": "text"
+  },
+  {
+   "from": "approve_save",
+   "to": "save_report",
+   "kind": "envelope",
+   "sourceHandle": "envelope",
+   "targetHandle": "envelope"
+  }
  ]
 }

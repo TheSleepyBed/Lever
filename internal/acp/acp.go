@@ -4,8 +4,19 @@
 //
 // Spike findings baked in (dsh-P1尖峰实测.md):
 //   - ACP sessions do NOT inherit agent-default-model; every
-//     session must session/set_config_option model to
-//     ["<provider>","<model-id>"] before prompting.
+//     session must session/set_config_option model before
+//     prompting. The value is dsh's opaque selector
+//     JSON.stringify([provider, model]) — a *string* such as
+//     `["strata","<model-id>"]` (dsh-acp model-control.ts
+//     modelValue). It is only accepted when that exact value is
+//     in the catalog the running dsh loaded at startup, which
+//     session/new advertises as configOptions. A resident dsh
+//     started before the model was configured (or before a model
+//     change rewrote cordis.patch.yml) therefore answers
+//     "unknown model option: [...]" even though the format is
+//     right; NewSession resolves the advertised value and, on a
+//     stale catalog, restarts dsh once via Options.Restart so it
+//     reloads the patch, then retries.
 //   - initialize -> session/new -> set_config_option ->
 //     session/prompt; stopReason and usage come back on the
 //     prompt result; text arrives as session/update notifications.
@@ -53,6 +64,14 @@ type Options struct {
 	Provider string   // provider id for set_config_option
 	Model    string   // model id for set_config_option
 	Logger   obs.Logger
+	// Restart, when set, restarts the resident dsh process and
+	// waits until it has re-initialized (daemon wires this to the
+	// supervisor so restart accounting stays correct). Used once
+	// per NewSession when session/new's advertised model options
+	// do not contain Provider/Model — the stale-catalog case
+	// above. Nil disables the self-heal; the structured
+	// model_option_unknown error is returned instead.
+	Restart func(ctx context.Context) error
 	// Stderr receives dsh stderr (bounded by caller); nil discards
 	// into a small ring kept for error messages.
 	Stderr io.Writer
@@ -305,47 +324,194 @@ func (c *Client) sessionCwd(cwd string) (string, error) {
 	return abs, nil
 }
 
+// modelOptionValue is dsh's opaque ACP model selector:
+// JSON.stringify([provider, model]), sent as a string.
+func modelOptionValue(provider, model string) string {
+	value, _ := json.Marshal([]string{provider, model})
+	return string(value)
+}
+
+// advertisedModel is one entry of session/new's model config
+// option (grouped by provider in dsh; flat lists also occur in
+// ACP, so both shapes are read).
+type advertisedModel struct {
+	Group string // provider id ("" for flat options)
+	Name  string
+	Value string
+}
+
+// parseAdvertisedModels extracts the model config option from a
+// session/new result. ok=false means the result advertised no
+// model option at all (older dsh / fakes): the caller falls back
+// to the constructed selector value.
+func parseAdvertisedModels(raw json.RawMessage) (models []advertisedModel, ok bool) {
+	var res struct {
+		ConfigOptions []struct {
+			ID      string `json:"id"`
+			Options []struct {
+				Group   string `json:"group"`
+				Name    string `json:"name"`
+				Value   string `json:"value"`
+				Options []struct {
+					Name  string `json:"name"`
+					Value string `json:"value"`
+				} `json:"options"`
+			} `json:"options"`
+		} `json:"configOptions"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, false
+	}
+	for _, opt := range res.ConfigOptions {
+		if opt.ID != "model" {
+			continue
+		}
+		for _, entry := range opt.Options {
+			if len(entry.Options) > 0 {
+				for _, sub := range entry.Options {
+					models = append(models, advertisedModel{
+						Group: entry.Group, Name: sub.Name, Value: sub.Value})
+				}
+			} else if entry.Value != "" {
+				models = append(models, advertisedModel{
+					Name: entry.Name, Value: entry.Value})
+			}
+		}
+		return models, true
+	}
+	return nil, false
+}
+
+// resolveModelValue picks the advertised selector for
+// provider/model, returned verbatim (the value is opaque; never
+// reconstruct what dsh already handed us). Matching, in order:
+// exact constructed value, value parsing as [provider, model],
+// group==provider && name==model.
+func resolveModelValue(models []advertisedModel, provider, model string) (string, bool) {
+	want := modelOptionValue(provider, model)
+	for _, m := range models {
+		if m.Value == want {
+			return m.Value, true
+		}
+	}
+	for _, m := range models {
+		var pair []string
+		if json.Unmarshal([]byte(m.Value), &pair) == nil &&
+			len(pair) == 2 && pair[0] == provider && pair[1] == model {
+			return m.Value, true
+		}
+	}
+	for _, m := range models {
+		if m.Group == provider && m.Name == model && m.Value != "" {
+			return m.Value, true
+		}
+	}
+	return "", false
+}
+
+func advertisedValues(models []advertisedModel) string {
+	values := make([]string, 0, len(models))
+	for _, m := range models {
+		values = append(values, m.Value)
+	}
+	if len(values) == 0 {
+		return "（无）"
+	}
+	return strings.Join(values, ", ")
+}
+
 // NewSession creates a session and explicitly sets provider+model
 // (ACP does not inherit agent-default-model — spike pitfall).
 // cwd may be relative (e.g. the default "workspace"); it is made
 // absolute before session/new, which requires an absolute path.
+//
+// The selector is resolved against the model options session/new
+// advertises. If the running dsh does not advertise the
+// configured provider/model, its catalog predates the current
+// cordis.patch.yml (dsh reads the patch only at startup), so dsh
+// is restarted once via Options.Restart and session creation is
+// retried; a still-unknown option is a structured
+// model_option_unknown naming what dsh does advertise.
 func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
 	cwd, err := c.sessionCwd(cwd)
 	if err != nil {
 		return "", err
 	}
-	raw, err := c.Call(ctx, "session/new", map[string]any{
-		"cwd": cwd, "mcpServers": []any{},
-	})
-	if err != nil {
-		return "", err
-	}
-	var res struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil || res.SessionID == "" {
-		return "", errCode("bad_response", "session/new returned no sessionId: %s", truncate(string(raw), 200))
-	}
 	c.mu.Lock()
-	c.sessions[res.SessionID] = &strings.Builder{}
+	provider, model, restart := c.opts.Provider, c.opts.Model, c.opts.Restart
 	c.mu.Unlock()
-	if c.opts.Provider == "" || c.opts.Model == "" {
+	if provider == "" || model == "" {
 		// Never silently inherit dsh's builtin default route
 		// (deepseek-official): that surfaces as a confusing
 		// "llm-deepseek: no API key" deep inside a sub-agent.
 		return "", errCode("model_not_configured",
 			"本地模型未配置（provider=%q model=%q）：先在设置页填 base_url 与模型名并保存，子 agent 才会走本地模型而不是 dsh 官方路由",
-			c.opts.Provider, c.opts.Model)
+			provider, model)
 	}
-	{
-		value, _ := json.Marshal([]string{c.opts.Provider, c.opts.Model})
-		if _, err := c.Call(ctx, "session/set_config_option", map[string]any{
-			"sessionId": res.SessionID, "configId": "model", "value": string(value),
-		}); err != nil {
+	for attempt := 0; ; attempt++ {
+		sid, advertised, err := c.newSessionOnce(ctx, cwd, provider, model)
+		if err == nil {
+			return sid, nil
+		}
+		var ae *Error
+		if !errors.As(err, &ae) || ae.Code != "model_option_unknown" {
 			return "", err
 		}
+		if attempt > 0 || restart == nil {
+			return "", errCode("model_option_unknown",
+				"dsh 不认识模型选项 %s：运行中的 dsh 模型目录里只有 %s。cordis.patch.yml 只在 dsh 启动时加载——模型刚改过或 patch 被改过时需重启 dsh；也请核对设置页模型名与端点 /v1/models 的 id 一致",
+				modelOptionValue(provider, model), advertisedValues(advertised))
+		}
+		c.log.Warn("acp_model_option_stale_restarting_dsh",
+			"provider", provider, "model", model,
+			"advertised", advertisedValues(advertised))
+		if rerr := restart(ctx); rerr != nil {
+			return "", errCode("model_option_unknown",
+				"dsh 不认识模型选项 %s（目录里只有 %s），自动重启 dsh 重新加载 cordis.patch.yml 失败：%v",
+				modelOptionValue(provider, model), advertisedValues(advertised), rerr)
+		}
 	}
-	return res.SessionID, nil
+}
+
+// newSessionOnce is one session/new + set_config_option round.
+// A model_option_unknown error carries the advertised models so
+// the caller can decide on the stale-catalog restart.
+func (c *Client) newSessionOnce(ctx context.Context, cwd, provider, model string) (string, []advertisedModel, error) {
+	raw, err := c.Call(ctx, "session/new", map[string]any{
+		"cwd": cwd, "mcpServers": []any{},
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	var res struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil || res.SessionID == "" {
+		return "", nil, errCode("bad_response", "session/new returned no sessionId: %s", truncate(string(raw), 200))
+	}
+	value := modelOptionValue(provider, model)
+	if models, ok := parseAdvertisedModels(raw); ok {
+		resolved, found := resolveModelValue(models, provider, model)
+		if !found {
+			return "", models, errCode("model_option_unknown",
+				"unknown model option: %s", value)
+		}
+		value = resolved
+	}
+	c.mu.Lock()
+	c.sessions[res.SessionID] = &strings.Builder{}
+	c.mu.Unlock()
+	if _, err := c.Call(ctx, "session/set_config_option", map[string]any{
+		"sessionId": res.SessionID, "configId": "model", "value": value,
+	}); err != nil {
+		// Advertised yet rejected (catalog changed under us):
+		// same stale-catalog signature, same one-restart retry.
+		if strings.Contains(err.Error(), "unknown model option") {
+			return "", nil, errCode("model_option_unknown", "%v", err)
+		}
+		return "", nil, err
+	}
+	return res.SessionID, nil, nil
 }
 
 // SetModel hot-updates provider+model for future sessions (settings
@@ -355,6 +521,16 @@ func (c *Client) SetModel(provider, model string) {
 	defer c.mu.Unlock()
 	c.opts.Provider = provider
 	c.opts.Model = model
+}
+
+// SetRestartHook wires the stale-catalog self-heal (see
+// Options.Restart) after construction — the daemon builds the
+// supervisor around this client, so the hook cannot be an
+// Options field there.
+func (c *Client) SetRestartHook(restart func(ctx context.Context) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.opts.Restart = restart
 }
 
 // Prompt sends one prompt and waits for completion, collecting

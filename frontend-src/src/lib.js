@@ -26,16 +26,73 @@ export const NODE_TYPES={
  http:{label:"HTTP 请求",color:"#1565c0",out:"text",inn:"text"},
  start:{label:"开始",color:"#2e7d32",out:"envelope",inn:"envelope"},
  end:{label:"结束",color:"#c62828",out:"envelope",inn:"envelope"},
- dispatch:{label:"派发子 Agent",color:"#4527a0",out:"envelope",inn:"text"}};
+ dispatch:{label:"派发子 Agent",color:"#4527a0",out:"envelope",inn:"text"},
+ custom:{label:"自定义节点",color:"#00897b",out:"envelope",inn:"envelope"}};
 export const NODE_CATEGORIES=[
  {id:"trigger",label:"触发",types:["start","schedule","timer"]},
  {id:"reasoning",label:"推理",types:["llm","dispatch","classifier","extractor","prompt"]},
  {id:"control",label:"控制流",types:["condition","loop","condition_loop","approval","end"]},
  {id:"data",label:"数据处理",types:["template","aggregator","assigner","doc_extract"]},
  {id:"execution",label:"执行",types:["tool","code","http","browser","skill","mcp","search","fetch"]},
- {id:"storage",label:"存储",types:["knowledge","memory","file"]}];
-export const PORT_COLOR={envelope:"#7b4fd0",text:"#2f6fd0",file:"#d97a1f",approval:"#c9a100",tool:"#1f9d63"};
-export const PORT_LABEL={envelope:"信封",text:"文本",file:"文件",approval:"审批",tool:"工具结果"};
+ {id:"storage",label:"存储",types:["knowledge","memory","file"]},
+ /* custom: types is a placeholder; the picker lists registered
+    definitions from GET /api/custom-nodes instead. */
+ {id:"custom",label:"自定义",types:["custom"]}];
+export const PORT_COLOR={envelope:"#7b4fd0",text:"#2f6fd0",image:"#e91e63",file:"#d97a1f",url:"#0097a7",json:"#5e35b1",code:"#37474f",approval:"#c9a100",tool:"#1f9d63"};
+export const PORT_LABEL={envelope:"信封",text:"文本",image:"图片",file:"文件",url:"URL",json:"JSON",code:"代码",approval:"审批",tool:"工具结果"};
+/* Port caption shown once: typed ports are already named by their
+   type (label === PORT_LABEL[kind]), so appending the type again
+   rendered 文本·文本 / JSON·JSON. Only distinct labels (branch
+   真/假, classifier categories, custom fields) get label·type. */
+export function portText(port){
+ const type=PORT_LABEL[port?.kind]||port?.kind||''
+ const label=String(port?.label||'').trim()
+ if(!label||label===type||label===type+'·'+type||label===type+' · '+type)return type||label
+ if(label.endsWith('·'+type)||label.endsWith(' · '+type))return label
+ return label+'·'+type}
+/* Canvas port pill: one character per type keeps rows aligned and
+   uncrowded; the full name stays in the title tooltip and in the
+   parameter panel (portText). Distinct labels (真/假, categories,
+   custom fields) are shown as-is. */
+export const PORT_SHORT={envelope:"封",text:"文",image:"图",file:"件",url:"链",json:"J",code:"码",approval:"审",tool:"工"};
+export function portShort(port){
+ const type=PORT_LABEL[port?.kind]||port?.kind||''
+ const label=String(port?.label||'').trim()
+ if(!label||label===type||label===type+'·'+type)return PORT_SHORT[port?.kind]||type
+ return label}
+/* Independent typed ports per node type: text / image / file /
+   url / json / code are separate handles, never fused into one.
+   A line only connects same-kind ports (envelope to envelope). */
+export const NODE_PORTS={
+ llm:{inn:["text","image","file","json"],out:["text","json","envelope"]},
+ dispatch:{inn:["text","file","json"],out:["text","json","envelope"]},
+ skill:{inn:["text","file","json"],out:["text","json","envelope"]},
+ mcp:{inn:["text","json"],out:["text","json","tool"]},
+ tool:{inn:["text","json","code"],out:["text","json","tool"]},
+ search:{inn:["text"],out:["text","url","json"]},
+ fetch:{inn:["url","text"],out:["text","json"]},
+ browser:{inn:["url","text"],out:["text","image","json"]},
+ approval:{inn:["envelope","text","file"],out:["approval","envelope"]},
+ memory:{inn:["text","json","envelope"],out:["text","json"]},
+ file:{inn:["text","file","json","envelope"],out:["file","text"]},
+ timer:{inn:["envelope"],out:["envelope"]},
+ schedule:{inn:["envelope"],out:["envelope"]},
+ prompt:{inn:["text","json"],out:["text"]},
+ loop:{inn:["envelope","json","text","file"],out:["envelope","json"]},
+ condition_loop:{inn:["envelope","json","text"],out:["envelope","json"]},
+ knowledge:{inn:["text","file"],out:["text","json"]},
+ condition:{inn:["envelope","json","text"],out:["envelope"]},
+ classifier:{inn:["text","json"],out:["text"]},
+ code:{inn:["code","text","json","file"],out:["text","json","code"]},
+ template:{inn:["text","json"],out:["text","json"]},
+ aggregator:{inn:["text","json","file","image","url"],out:["text","json"]},
+ assigner:{inn:["json","envelope"],out:["json","envelope"]},
+ extractor:{inn:["text","json"],out:["json","text"]},
+ doc_extract:{inn:["file"],out:["text","json"]},
+ http:{inn:["url","text","json"],out:["text","json"]},
+ start:{inn:[],out:["text","file","image","url","json","envelope"]},
+ end:{inn:["text","file","image","url","json","envelope"],out:[]},
+ custom:{inn:["envelope","text","json"],out:["envelope","text","json"]}};
 // Status labels for every backend enum that can reach the canvas or
 // task list: node states (internal/state NodeStatus: pending, ready,
 // running, awaiting_approval, succeeded, failed, skipped, cancelled,
@@ -171,7 +228,12 @@ export function parseRecipeLocal(text){
   if(ids.has(id))return{err:'节点 id '+JSON.stringify(id)+' 重复，已拒绝导入'};ids.add(id)
   nodes.push({id,type:n.type,name:n.name||n.title||id,x:n.x??40+i*300,y:n.y??160,
    status:'queued',objective:n.objective||n.goal||n.config?.prompt||'',preset:n.preset||'',
-   config:n.config||{},exposed:!!n.exposed,meta:''})}
+   config:n.config||{},outputs:n.outputs||undefined,exposed:!!n.exposed,meta:'',
+   /* template-style params live in inputs; dropping them ran the
+      imported workflow on goal text alone (mirror of recipe.go) */
+   ...(n.inputs&&Object.keys(n.inputs).length?{inputs:n.inputs}:{}),
+   ...(n.role?{role:n.role}:{}),
+   ...(n.timeout_ms?{timeout_ms:n.timeout_ms}:{})})}
  const edges=[],seen=new Set()
  /* Template files carry depends_on instead of edges: derive links. */
  const rawEdges=(root.edges&&root.edges.length)?root.edges:
@@ -179,8 +241,51 @@ export function parseRecipeLocal(text){
  for(const e of rawEdges){const from=e.from||e.source,to=e.to||e.target
   if(!ids.has(from)||!ids.has(to))return{err:'连线 '+from+' → '+to+' 指向不存在的节点，已拒绝导入'}
   if(from===to)return{err:'节点 '+from+' 不能连自己'}
-  if(seen.has(from+'→'+to)){warnings.push('重复连线 '+from+'→'+to+' 已忽略');continue}
-  seen.add(from+'→'+to);edges.push({from,to,kind:e.kind||''})}
+  const branch=e.branch||e.source_port
+   ||(e.sourceHandle&&e.sourceHandle!=='out'?e.sourceHandle:'')
+  const key=from+'→'+to+'→'+branch
+  if(seen.has(key)){warnings.push('重复连线 '+from+'→'+to+' 已忽略');continue}
+  seen.add(key);edges.push({from,to,kind:e.kind||'',
+   ...(branch?{branch,source_port:branch,sourceHandle:e.sourceHandle||branch}:{}),
+   ...(e.targetHandle?{targetHandle:e.targetHandle}:{})})}
  return{preview:{name:root.name||root.title||'导入的配方',version:1,nodes,edges,
   models:(root.models||[]).filter(m=>typeof m==='string'),
   dependencies:root.dependencies||[],warnings,stripped}}}
+
+/* Template -> canvas, no parameter prompt: defaults are filled in,
+   required params without a default become empty and are recorded
+   per node as missingParams so the card can show a red frame plus
+   small "missing X" text; the user fills them in node params. */
+export function templateToCanvas(tpl){
+ const params=tpl?.params||[]
+ const byName={}
+ for(const p of params)byName[p.name]=p
+ const missingByNode={}
+ const sub=(v,nodeId)=>{
+  if(typeof v==='string')return v.replace(/\{\{param\.([\w-]+)\}\}/g,(m,name)=>{
+   const p=byName[name]
+   if(p&&p.default!==undefined&&p.default!==null)return String(p.default)
+   if(p?.required){(missingByNode[nodeId]??=[]).push({name,label:p.label||name})}
+   return ''})
+  if(Array.isArray(v))return v.map(x=>sub(x,nodeId))
+  if(v&&typeof v==='object'){const o={}
+   for(const[k,val]of Object.entries(v))o[k]=sub(val,nodeId);return o}
+  return v}
+ const nodes=(tpl?.nodes||[]).map(n=>{
+  const m=sub(JSON.parse(JSON.stringify(n)),n.id)
+  /* template inputs -> config so fields are visible/editable and
+     required-empty validation fires; upstream refs stay in inputs */
+  m.config=m.config||{}
+  for(const[k,v]of Object.entries(m.inputs||{}))
+   if(typeof v!=='string'||!v.includes('{{'))
+    if(m.config[k]===undefined)m.config[k]=v
+  return m})
+ const parsed=parseRecipeLocal(JSON.stringify({version:1,
+  name:tpl?.name||tpl?.title||tpl?.id||'模板',nodes,edges:tpl?.edges||[]}))
+ if(parsed.err)return parsed
+ for(const n of parsed.preview.nodes){
+  const miss=missingByNode[n.id]
+  if(miss?.length)n.missingParams=[...new Map(miss.map(x=>[x.name,x])).values()]}
+ parsed.preview.missingParams=parsed.preview.nodes
+  .flatMap(n=>(n.missingParams||[]).map(m=>({...m,node:n.id,nodeName:n.name})))
+ return parsed}
