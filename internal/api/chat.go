@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
@@ -31,6 +32,7 @@ import (
 const (
 	chatUploadMaxBytes  = 200 << 20 // per file (video-friendly, local tool)
 	chatImageInlineMax  = 8 << 20   // images above this go by path only
+	chatInlineImageCap  = 4         // max images inlined in the last user turn
 	chatHistoryMaxTurns = 40
 	chatHistoryMaxChars = 120_000
 )
@@ -69,6 +71,10 @@ type chatRequest struct {
 	DeepThink   *bool  `json:"deep_think"`
 	SmartSearch bool   `json:"smart_search"`
 	Workspace   string `json:"workspace"`
+	// IdempotencyKey makes task-mode retries safe: a retry after a
+	// lost response reuses the key and returns the existing task
+	// instead of creating a duplicate.
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 func (req *chatRequest) taskMode() bool {
@@ -132,18 +138,54 @@ func (s *Server) chatCreateTask(w http.ResponseWriter, req chatRequest) {
 	s.createTask(w, createTaskRequest{
 		Title: req.Title, Objective: objective, Role: role,
 		Context: strings.Join(ctxParts, "\n\n"), Source: "chat",
-		TimeoutMs: req.TimeoutMs,
+		TimeoutMs: req.TimeoutMs, IdempotencyKey: req.IdempotencyKey,
 	})
 }
 
 func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatRequest) {
+	// Streaming mode (Accept: text/event-stream): real detected
+	// state is pushed as it happens — queued for the model lease,
+	// searching, connecting, waiting for the first token, reasoning
+	// deltas, answer deltas, tool-call fragments, retries — then a
+	// final done/error event with the same payload as the JSON mode.
+	stream := strings.Contains(r.Header.Get("Accept"), "text/event-stream")
+	flusher, _ := w.(http.Flusher)
+	emit := func(ev map[string]any) {
+		if !stream || flusher == nil {
+			return
+		}
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		fmt.Fprintf(w, "data: %s\n\n", raw)
+		flusher.Flush()
+	}
+	if stream {
+		h := w.Header()
+		h.Set("Content-Type", "text/event-stream; charset=utf-8")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	fail := func(code int, errCode, msg string) {
+		if stream {
+			emit(map[string]any{"type": "error",
+				"error": map[string]any{"code": errCode, "message": msg}})
+			return
+		}
+		writeErr(w, code, errCode, msg)
+	}
 	if s.llm == nil {
-		writeErr(w, http.StatusServiceUnavailable, "provider_unavailable", "模型客户端未就绪")
+		fail(http.StatusServiceUnavailable, "provider_unavailable", "模型客户端未就绪")
 		return
 	}
 	thinking, ok := req.thinkingLevel()
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "bad_thinking",
+		fail(http.StatusBadRequest, "bad_thinking",
 			"thinking 只能是 low/medium/high/max")
 		return
 	}
@@ -151,14 +193,17 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 	if len(turns) == 0 {
 		text := firstNonEmpty(req.Text, req.Objective)
 		if strings.TrimSpace(text) == "" && len(req.Attachments) == 0 {
-			writeErr(w, http.StatusBadRequest, "bad_request", "消息不能为空")
+			fail(http.StatusBadRequest, "bad_request", "消息不能为空")
 			return
 		}
 		turns = []chatTurn{{Role: "user", Content: text, Attachments: req.Attachments}}
 	} else if len(req.Attachments) > 0 && len(turns[len(turns)-1].Attachments) == 0 {
 		turns[len(turns)-1].Attachments = req.Attachments
 	}
-	turns = trimHistory(turns)
+	turns = filterErrorTurns(trimHistory(turns))
+	if len(turns) == 0 {
+		turns = []chatTurn{{Role: "user", Content: "（空消息）"}}
+	}
 
 	system := "你是 Lever 的主 agent，正在对话中心与用户讨论项目。" +
 		"当前是讨论模式：只讨论、分析、给建议并帮用户拍板，不要声称已执行任何文件/命令/联网动作；" +
@@ -170,6 +215,7 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 
 	searchNote := ""
 	if req.SmartSearch {
+		emit(map[string]any{"type": "phase", "phase": "searching"})
 		query := lastUserText(turns)
 		d := s.dep()
 		switch {
@@ -190,8 +236,18 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 		}
 	}
 
+	// Only the last user turn inlines images (capped): re-sending
+	// every historical image as base64 each round bloats the prompt
+	// until the context overflows. History turns keep the attachment
+	// text digest (name + absolute path) only.
+	lastUser := -1
+	for i, t := range turns {
+		if t.Role != "assistant" && t.Role != "agent" {
+			lastUser = i
+		}
+	}
 	msgs := make([]provider.ConvMessage, 0, len(turns))
-	for _, t := range turns {
+	for i, t := range turns {
 		role := "user"
 		if t.Role == "assistant" || t.Role == "agent" {
 			role = "assistant"
@@ -204,15 +260,27 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 				content += "\n"
 			}
 			content += attachmentDigest(atts)
+			imageAtts := 0
 			for _, a := range atts {
-				if a.Kind == "image" {
+				if a.Kind != "image" {
+					continue
+				}
+				imageAtts++
+				if i == lastUser && len(images) < chatInlineImageCap {
 					if dataURL, err := imageDataURL(a.Path, a.Mime); err == nil {
 						images = append(images, dataURL)
 					}
 				}
 			}
-			if len(images) > 0 {
+			switch {
+			case len(images) > 0:
 				content += "\n（图片已随消息附上，可直接看图；视频/其他文件请按上面的绝对路径理解，讨论模式下不要声称已播放或已处理。）"
+				if imageAtts > len(images) {
+					content += fmt.Sprintf("\n（本轮共 %d 张图片，仅内联 %d 张，其余按上面的附件路径查看。）",
+						imageAtts, len(images))
+				}
+			case imageAtts > 0 && i != lastUser:
+				content += "\n（历史轮次的图片未随消息重发，仅保留上面的附件说明与路径；需要看图时请用户重新发送。）"
 			}
 		}
 		if strings.TrimSpace(content) == "" {
@@ -221,10 +289,62 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 		msgs = append(msgs, provider.ConvMessage{Role: role, Content: content, Images: images})
 	}
 
-	res, err := s.llm.ChatConversation(r.Context(), system, msgs,
-		provider.ConvOptions{Thinking: thinking})
+	// Single-model serial lease: discussion must not run
+	// concurrently with a dispatched task against the same local
+	// model (that concurrency was a frequent source of model
+	// 500/timeout errors). Wait for the lease; the request ctx
+	// cancels the wait if the user goes away.
+	if d := s.dep(); d.Tasks != nil {
+		emit(map[string]any{"type": "phase", "phase": "queued"})
+		release, lerr := d.Tasks.AcquireModelLease(r.Context(), "chat")
+		if lerr != nil {
+			fail(http.StatusServiceUnavailable, "model_busy",
+				"等待模型空闲被中断："+lerr.Error())
+			return
+		}
+		defer release()
+	}
+
+	// Context overflow is recoverable: halve the history (keeping
+	// the current user turn) and retry, at most twice, instead of
+	// surfacing a hard model error.
+	convOpts := provider.ConvOptions{Thinking: thinking,
+		OnEvent: func(ev provider.ConvEvent) {
+			if !stream {
+				return
+			}
+			out := map[string]any{"type": ev.Type, "phase": ev.Phase,
+				"reasoning_chars": ev.ReasoningChars, "text_chars": ev.TextChars}
+			if ev.ToolName != "" {
+				out["tool_name"] = ev.ToolName
+			}
+			if ev.Attempt > 0 {
+				out["attempt"] = ev.Attempt
+			}
+			if ev.Message != "" {
+				out["message"] = ev.Message
+			}
+			// Deep-think off: never stream reasoning text to the
+			// UI (activity counts still show the model is working).
+			if ev.Delta != "" && !(thinking == "off" && ev.Type == "reasoning_delta") {
+				out["delta"] = ev.Delta
+			}
+			emit(out)
+		}}
+	res, err := s.llm.ChatConversation(r.Context(), system, msgs, convOpts)
+	for halvings := 0; err != nil && provider.IsContextTooLong(err) && halvings < 2; halvings++ {
+		trimmed, ok := halveConvHistory(msgs)
+		if !ok {
+			break
+		}
+		msgs = trimmed
+		s.inc("chat_context_halved_total", map[string]string{"thinking": thinking})
+		emit(map[string]any{"type": "phase", "phase": "retrying",
+			"message": "上下文超限，砍半历史重试"})
+		res, err = s.llm.ChatConversation(r.Context(), system, msgs, convOpts)
+	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "model_error", err.Error())
+		fail(http.StatusBadGateway, "model_error", err.Error())
 		return
 	}
 	s.inc("chat_discuss_total", map[string]string{"thinking": thinking})
@@ -232,7 +352,7 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 	if s.cfg != nil {
 		ctxWindow = s.cfg.DSH.ContextWindow
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"mode": "discuss", "reply": res.Text, "reasoning": res.Reasoning,
 		"thinking": thinking, "model": s.llm.Settings().Model,
 		"search_note": searchNote,
@@ -240,7 +360,13 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 			"prompt_tokens": res.PromptTokens, "completion_tokens": res.CompletionTokens,
 			"duration_ms": res.DurationMs, "context_window": ctxWindow,
 		},
-	})
+	}
+	if stream {
+		payload["type"] = "done"
+		emit(payload)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // handleChatMeta feeds the composer: model, thinking levels,
@@ -498,6 +624,39 @@ func lastUserText(turns []chatTurn) string {
 	return ""
 }
 
+// filterErrorTurns drops assistant turns that are just a past
+// failure notice ("出错了：…" / "请求失败：…", as stored by the UI
+// when a chat call errored). Feeding them back poisons every later
+// round: the model treats its own outage as conversation content.
+func filterErrorTurns(turns []chatTurn) []chatTurn {
+	out := make([]chatTurn, 0, len(turns))
+	for _, t := range turns {
+		if t.Role == "assistant" || t.Role == "agent" {
+			content := strings.TrimSpace(t.Content)
+			if strings.HasPrefix(content, "出错了：") ||
+				strings.HasPrefix(content, "出错了:") ||
+				strings.HasPrefix(content, "请求失败：") ||
+				strings.HasPrefix(content, "请求失败:") {
+				continue
+			}
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// halveConvHistory drops the oldest half of the history, always
+// keeping the final message (the current user turn, images and
+// all). ok=false when there is no history left to drop.
+func halveConvHistory(msgs []provider.ConvMessage) ([]provider.ConvMessage, bool) {
+	if len(msgs) <= 1 {
+		return msgs, false
+	}
+	history := len(msgs) - 1
+	drop := (history + 1) / 2 // ceil: len 2 -> keep only the last turn
+	return msgs[drop:], true
+}
+
 func trimHistory(turns []chatTurn) []chatTurn {
 	if len(turns) > chatHistoryMaxTurns {
 		turns = turns[len(turns)-chatHistoryMaxTurns:]
@@ -515,7 +674,7 @@ func trimHistory(turns []chatTurn) []chatTurn {
 // historyDigest renders recent discussion for a task's context so the
 // sub-agent inherits what was decided in chat.
 func historyDigest(turns []chatTurn) string {
-	turns = trimHistory(turns)
+	turns = filterErrorTurns(trimHistory(turns))
 	if len(turns) <= 1 {
 		return ""
 	}

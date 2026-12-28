@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -272,5 +273,179 @@ func TestChatMetaAndTaskModeNeedsTaskService(t *testing.T) {
 	rec = doReq(t, h, "POST", "/api/chat", `{"objective":"旧调用"}`, cookie)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("legacy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// countImageParts counts image_url parts across model-bound messages
+// and returns the per-message counts.
+func countImageParts(msgs []any) (int, []int) {
+	total := 0
+	per := make([]int, len(msgs))
+	for i, m := range msgs {
+		parts, _ := m.(map[string]any)["content"].([]any)
+		for _, p := range parts {
+			if pm, _ := p.(map[string]any); pm["type"] == "image_url" {
+				per[i]++
+				total++
+			}
+		}
+	}
+	return total, per
+}
+
+func messagesText(msgs []any) string {
+	var b strings.Builder
+	for _, m := range msgs {
+		switch c := m.(map[string]any)["content"].(type) {
+		case string:
+			b.WriteString(c)
+		case []any:
+			for _, p := range c {
+				if pm, _ := p.(map[string]any); pm["type"] == "text" {
+					b.WriteString(pm["text"].(string))
+				}
+			}
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// Historical images must not be re-sent as base64 every round (only
+// the attachment text digest stays), past error notices stored as
+// assistant turns are filtered out, and the last user turn inlines
+// at most chatInlineImageCap images.
+func TestChatDiscussHistoryImagesNotResentAndErrorTurnsFiltered(t *testing.T) {
+	var last map[string]any
+	mock := chatMockModel(t, &last)
+	h, dataDir, _ := newChatServer(t, mock.URL)
+	cookie := setupAndLogin(t, h, dataDir)
+
+	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3}
+	code, resp := uploadFile(t, h, cookie, "shot.png", "image/png", png)
+	if code != http.StatusCreated {
+		t.Fatalf("png upload %d %v", code, resp)
+	}
+	imgID := resp["attachment"].(map[string]any)["id"].(string)
+
+	// Image is in a history turn; two stored error notices follow.
+	body := fmt.Sprintf(`{"mode":"discuss","messages":[`+
+		`{"role":"user","content":"看这张图","attachments":[{"id":%q}]},`+
+		`{"role":"assistant","content":"出错了：provider: HTTP 503"},`+
+		`{"role":"assistant","content":"请求失败：timeout"},`+
+		`{"role":"user","content":"继续刚才的问题"}]}`, imgID)
+	rec := doReq(t, h, "POST", "/api/chat", body, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("discuss %d %s", rec.Code, rec.Body.String())
+	}
+	msgs, _ := last["messages"].([]any)
+	if len(msgs) != 3 { // system + history user + current user
+		t.Fatalf("error turns not filtered: %d messages %v", len(msgs), msgs)
+	}
+	if total, _ := countImageParts(msgs); total != 0 {
+		t.Fatalf("history image re-sent: %d image parts", total)
+	}
+	text := messagesText(msgs)
+	if strings.Contains(text, "出错了") || strings.Contains(text, "请求失败") {
+		t.Fatalf("error notices leaked into prompt: %s", text)
+	}
+	if !strings.Contains(text, "shot.png") ||
+		!strings.Contains(text, "历史轮次的图片未随消息重发") {
+		t.Fatalf("history attachment digest/note missing: %s", text)
+	}
+
+	// Same image on the last user turn (x5) inlines, capped at 4,
+	// and only in that last message.
+	atts := strings.Repeat(fmt.Sprintf(`{"id":%q},`, imgID), 4) +
+		fmt.Sprintf(`{"id":%q}`, imgID)
+	body = fmt.Sprintf(`{"mode":"discuss","messages":[`+
+		`{"role":"user","content":"旧图","attachments":[{"id":%q}]},`+
+		`{"role":"assistant","content":"好"},`+
+		`{"role":"user","content":"再看这些","attachments":[%s]}]}`, imgID, atts)
+	rec = doReq(t, h, "POST", "/api/chat", body, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("discuss last-turn images %d %s", rec.Code, rec.Body.String())
+	}
+	msgs, _ = last["messages"].([]any)
+	total, per := countImageParts(msgs)
+	if total != chatInlineImageCap || per[len(per)-1] != chatInlineImageCap {
+		t.Fatalf("image inline cap wrong: total=%d per=%v", total, per)
+	}
+}
+
+// A context-too-long model error halves the history and retries
+// (twice max) instead of surfacing as a hard chat error.
+func TestChatDiscussContextTooLongHalvesHistory(t *testing.T) {
+	var counts []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs, _ := body["messages"].([]any)
+		counts = append(counts, len(msgs))
+		if len(msgs) > 3 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"This model's maximum context length is 8192 tokens"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"砍半后答上了\"},\"finish_reason\":\"stop\"}]}\n\n" +
+			"data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	h, dataDir, _ := newChatServer(t, srv.URL)
+	cookie := setupAndLogin(t, h, dataDir)
+
+	var turns strings.Builder
+	for i := 0; i < 7; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		fmt.Fprintf(&turns, `{"role":%q,"content":"第%d轮"},`, role, i)
+	}
+	body := `{"mode":"discuss","messages":[` + turns.String() +
+		`{"role":"user","content":"最后的问题"}]}`
+	rec := doReq(t, h, "POST", "/api/chat", body, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("halved retry must succeed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp["reply"] != "砍半后答上了" {
+		t.Fatalf("reply=%v", resp["reply"])
+	}
+	// system+8 turns = 9, halved to 5, halved again to 3.
+	if fmt.Sprint(counts) != "[9 5 3]" {
+		t.Fatalf("message counts per attempt = %v, want [9 5 3]", counts)
+	}
+}
+
+func TestChatDiscussStreamsDetectedState(t *testing.T) {
+	var last map[string]any
+	mock := chatMockModel(t, &last)
+	h, dataDir, _ := newChatServer(t, mock.URL)
+	cookie := setupAndLogin(t, h, dataDir)
+	req := httptest.NewRequest("POST", "/api/chat",
+		strings.NewReader(`{"mode":"discuss","thinking":"high","deep_think":true,"text":"hi"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Host = "127.0.0.1:8787"
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("status=%d ct=%s body=%s", rec.Code, rec.Header().Get("Content-Type"), body)
+	}
+	for _, want := range []string{`"phase":"connecting"`, `"phase":"waiting_first_token"`,
+		`"type":"reasoning_delta"`, `"delta":"想一想"`, `"type":"text_delta"`, `"type":"done"`,
+		`"reply":"结论：先讨论再拍板"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("stream missing %s in %s", want, body)
+		}
+	}
+	if strings.Index(body, "reasoning_delta") > strings.Index(body, `"type":"done"`) {
+		t.Fatalf("reasoning delta must arrive before done: %s", body)
 	}
 }

@@ -35,6 +35,33 @@ type ConvOptions struct {
 	// Empty means medium.
 	Thinking string
 	MaxOut   int
+	// OnEvent, when set, receives real stream activity as it
+	// arrives (phase changes, reasoning/text deltas, tool-call
+	// fragments, retries) so callers can show detected state
+	// instead of guessing from elapsed time. Called serially
+	// from the request goroutine; must not block.
+	OnEvent func(ConvEvent)
+}
+
+// ConvEvent is one detected stream-activity event. Type is one of
+// phase | reasoning_delta | text_delta | tool_call | retry. Phase
+// is connecting | waiting_first_token | thinking | answering |
+// tool_call | retrying. Char counts are cumulative for the attempt.
+type ConvEvent struct {
+	Type           string `json:"type"`
+	Phase          string `json:"phase,omitempty"`
+	Delta          string `json:"delta,omitempty"`
+	ReasoningChars int    `json:"reasoning_chars,omitempty"`
+	TextChars      int    `json:"text_chars,omitempty"`
+	ToolName       string `json:"tool_name,omitempty"`
+	Attempt        int    `json:"attempt,omitempty"`
+	Message        string `json:"message,omitempty"`
+}
+
+func (o ConvOptions) emit(ev ConvEvent) {
+	if o.OnEvent != nil {
+		o.OnEvent(ev)
+	}
 }
 
 // ConvResult is the assistant reply plus separated reasoning text
@@ -85,18 +112,69 @@ type convRequest struct {
 
 // ChatConversation sends a multi-turn conversation and returns the
 // reply. system may be empty; the thinking instruction is appended.
+//
+// Transient failures retry up to maxChatAttempts attempts (see
+// retry.go); an empty reply retries with thinking off. A 400 that
+// rejects the thinking fields retries once plain (not counted
+// against the transient budget) — except a context-too-long 400,
+// where plain would fail identically and the caller should shrink
+// history instead. If every attempt fails but some reply text was
+// received, that partial text is returned with an interruption note
+// and no error, so the user keeps what the model already said
+// (caller cancellation still returns an error).
 func (c *Client) ChatConversation(ctx context.Context, system string, msgs []ConvMessage, opts ConvOptions) (ConvResult, error) {
 	thinking, ok := NormalizeThinking(opts.Thinking)
 	if !ok {
 		return ConvResult{}, fmt.Errorf("provider: unknown thinking level %q", opts.Thinking)
 	}
 	start := time.Now()
-	res, err := c.chatConversation(ctx, system, msgs, opts, thinking, true)
-	if err != nil && isBadRequest(err) {
-		// Strict server rejected reasoning fields: retry plain once.
-		if res2, err2 := c.chatConversation(ctx, system, msgs, opts, thinking, false); err2 == nil {
-			res, err = res2, nil
+	effThinking := thinking
+	withThinkingFields := true
+	var res, best ConvResult
+	var err error
+	attempts := 0
+	for attempt := 1; ; attempt++ {
+		attempts = attempt
+		res, err = c.chatConversationAttempt(ctx, system, msgs, opts, effThinking, withThinkingFields)
+		if len(res.Text) > len(best.Text) {
+			best = res
 		}
+		if err == nil {
+			break
+		}
+		if isBadRequest(err) && withThinkingFields && !IsContextTooLong(err) {
+			// Strict server rejected reasoning fields: retry plain
+			// once, without consuming a transient-retry attempt.
+			withThinkingFields = false
+			attempt--
+			continue
+		}
+		if isEmptyContent(err) {
+			// Reasoning ate the whole budget: retry with thinking
+			// off (enable_thinking=false + /no_think).
+			effThinking = "off"
+		}
+		if attempt >= maxChatAttempts || !isRetryableErr(err) || ctx.Err() != nil {
+			break
+		}
+		opts.emit(ConvEvent{Type: "retry", Phase: "retrying",
+			Attempt: attempt + 1, Message: truncate(err.Error(), 200)})
+		if !sleepBackoff(ctx, attempt) {
+			err = fmt.Errorf("provider: %w", ctx.Err())
+			break
+		}
+	}
+	if err != nil && len(best.Text) > 0 {
+		// Keep the longest partial any attempt produced; a
+		// successful attempt's reply always wins as-is.
+		res = best
+	}
+	recovered := false
+	if err != nil && res.Text != "" && !errors.Is(err, context.Canceled) {
+		res.Text += "\n\n（回复中断：" + err.Error() +
+			"；以上为已收到的部分内容，可重新发送继续。）"
+		err = nil
+		recovered = true
 	}
 	if thinking == "off" {
 		// Deep-think off means off in the UI too: some servers
@@ -106,6 +184,7 @@ func (c *Client) ChatConversation(ctx context.Context, system string, msgs []Con
 	res.DurationMs = time.Since(start).Milliseconds()
 	if c.log != nil {
 		kv := []any{"model", c.Settings().Model, "thinking", thinking,
+			"attempts", attempts, "recovered_partial", recovered,
 			"turns", len(msgs), "latency_ms", time.Since(start).Milliseconds(),
 			"reply_chars", len(res.Text), "reasoning_chars", len(res.Reasoning)}
 		if err != nil {
@@ -131,7 +210,7 @@ func isBadRequest(err error) bool {
 	return errors.As(err, &he) && he.code == http.StatusBadRequest
 }
 
-func (c *Client) chatConversation(ctx context.Context, system string, msgs []ConvMessage, opts ConvOptions, thinking string, withThinkingFields bool) (ConvResult, error) {
+func (c *Client) chatConversationAttempt(ctx context.Context, system string, msgs []ConvMessage, opts ConvOptions, thinking string, withThinkingFields bool) (ConvResult, error) {
 	s := c.Settings()
 	if s.BaseURL == "" {
 		return ConvResult{}, errors.New("provider: base URL not configured")
@@ -198,12 +277,10 @@ func (c *Client) chatConversation(ctx context.Context, system string, msgs []Con
 	if err != nil {
 		return ConvResult{}, fmt.Errorf("provider: encode request: %w", err)
 	}
-	reqCtx := ctx
-	cancel := context.CancelFunc(nil)
-	if s.Timeout() > 0 {
-		reqCtx, cancel = context.WithTimeout(ctx, s.Timeout())
-		defer cancel()
-	}
+	// Idle timeout, not a total deadline (see retry.go): long
+	// thinking that keeps streaming is never killed by it.
+	guard, reqCtx := newIdleGuard(ctx, s.Timeout())
+	defer guard.stop()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
 		s.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
@@ -213,37 +290,53 @@ func (c *Client) chatConversation(ctx context.Context, system string, msgs []Con
 	if s.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+s.APIKey)
 	}
+	opts.emit(ConvEvent{Type: "phase", Phase: "connecting", Attempt: 1})
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return ConvResult{}, wrapCtxErr(reqCtx, err)
+		return ConvResult{}, guard.wrapTransportErr(err)
 	}
 	defer resp.Body.Close()
+	guard.touch() // headers arrived; the idle clock now watches the body
+	opts.emit(ConvEvent{Type: "phase", Phase: "waiting_first_token"})
+	bodyReader := idleReader{r: resp.Body, g: guard}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		raw, _ := io.ReadAll(io.LimitReader(bodyReader, 64<<10))
 		return ConvResult{}, &httpStatusError{resp.StatusCode,
 			truncate(strings.TrimSpace(string(raw)), 512)}
 	}
-	res, err := readConvStream(resp.Body)
+	res, err := readConvStream(bodyReader, opts)
 	if err != nil {
-		return res, wrapCtxErr(reqCtx, err)
+		return res, guard.wrapErr(err)
 	}
 	return res, nil
 }
 
-// readConvStream is readChatStream plus reasoning_content capture.
-func readConvStream(body io.Reader) (ConvResult, error) {
+type toolCallDelta struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// readConvStream is readChatStream plus reasoning_content capture
+// and real activity events (deltas / tool-call fragments).
+func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 	br := bufio.NewReaderSize(body, 64<<10)
 	peek, _ := br.Peek(1)
 	if len(peek) == 1 && peek[0] == '{' {
 		raw, err := io.ReadAll(io.LimitReader(br, maxStreamBytes))
 		if err != nil {
-			return ConvResult{}, fmt.Errorf("provider: read response: %w", err)
+			return ConvResult{}, fmt.Errorf("provider: read response: %w (%w)", err, errStreamInterrupted)
 		}
 		var cr struct {
 			Choices []struct {
 				Message struct {
 					Content          json.RawMessage `json:"content"`
 					ReasoningContent string          `json:"reasoning_content"`
+					ToolCalls        []toolCallDelta `json:"tool_calls"`
 				} `json:"message"`
 			} `json:"choices"`
 			Error *struct {
@@ -252,16 +345,28 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 			Usage *usageT `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &cr); err != nil {
-			return ConvResult{}, fmt.Errorf("provider: decode response: %w", err)
+			return ConvResult{}, fmt.Errorf("provider: decode response: %w (%w)", err, errTransientServer)
 		}
 		if cr.Error != nil && cr.Error.Message != "" {
-			return ConvResult{}, fmt.Errorf("provider: server error: %s", truncate(cr.Error.Message, 512))
+			return ConvResult{}, fmt.Errorf("provider: server error: %s (%w)", truncate(cr.Error.Message, 512), errTransientServer)
 		}
 		if len(cr.Choices) == 0 {
-			return ConvResult{}, errors.New("provider: response has no choices")
+			return ConvResult{}, fmt.Errorf("provider: response has no choices (%w)", errEmptyContent)
 		}
 		text, err := decodeContent(cr.Choices[0].Message.Content)
 		res := ConvResult{Text: text, Reasoning: cr.Choices[0].Message.ReasoningContent}
+		if res.Reasoning != "" {
+			opts.emit(ConvEvent{Type: "reasoning_delta", Phase: "thinking",
+				Delta: res.Reasoning, ReasoningChars: len([]rune(res.Reasoning))})
+		}
+		for _, tc := range cr.Choices[0].Message.ToolCalls {
+			opts.emit(ConvEvent{Type: "tool_call", Phase: "tool_call",
+				ToolName: tc.Function.Name, Delta: tc.Function.Arguments})
+		}
+		if text != "" {
+			opts.emit(ConvEvent{Type: "text_delta", Phase: "answering",
+				Delta: text, TextChars: len([]rune(text))})
+		}
 		if cr.Usage != nil {
 			res.PromptTokens, res.CompletionTokens = cr.Usage.PromptTokens, cr.Usage.CompletionTokens
 		}
@@ -269,6 +374,7 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 	}
 	var out, reasoning strings.Builder
 	var usage *usageT
+	toolNames := map[int]string{}
 	sc := bufio.NewScanner(br)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
@@ -285,6 +391,7 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 				Delta struct {
 					Content          json.RawMessage `json:"content"`
 					ReasoningContent string          `json:"reasoning_content"`
+					ToolCalls        []toolCallDelta `json:"tool_calls"`
 				} `json:"delta"`
 			} `json:"choices"`
 			Error *struct {
@@ -300,11 +407,21 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
 			return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
-				fmt.Errorf("provider: server error: %s", truncate(chunk.Error.Message, 512))
+				fmt.Errorf("provider: server error: %s (%w)", truncate(chunk.Error.Message, 512), errTransientServer)
 		}
 		for _, ch := range chunk.Choices {
-			if reasoning.Len() < maxStreamBytes {
+			if ch.Delta.ReasoningContent != "" && reasoning.Len() < maxStreamBytes {
 				reasoning.WriteString(ch.Delta.ReasoningContent)
+				opts.emit(ConvEvent{Type: "reasoning_delta", Phase: "thinking",
+					Delta:          ch.Delta.ReasoningContent,
+					ReasoningChars: len([]rune(reasoning.String()))})
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				toolNames[tc.Index] += tc.Function.Name
+				opts.emit(ConvEvent{Type: "tool_call", Phase: "tool_call",
+					ToolName: toolNames[tc.Index], Delta: tc.Function.Arguments,
+					ReasoningChars: len([]rune(reasoning.String())),
+					TextChars:      len([]rune(out.String()))})
 			}
 			if len(ch.Delta.Content) == 0 || string(ch.Delta.Content) == "null" {
 				continue
@@ -318,15 +435,20 @@ func readConvStream(body io.Reader) (ConvResult, error) {
 					errors.New("provider: streamed reply exceeds 64MiB cap")
 			}
 			out.WriteString(part)
+			if part != "" {
+				opts.emit(ConvEvent{Type: "text_delta", Phase: "answering",
+					Delta: part, TextChars: len([]rune(out.String())),
+					ReasoningChars: len([]rune(reasoning.String()))})
+			}
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
-			fmt.Errorf("provider: read stream: %w", err)
+			fmt.Errorf("provider: read stream: %w (%w)", err, errStreamInterrupted)
 	}
 	if out.Len() == 0 {
 		return ConvResult{Reasoning: reasoning.String()},
-			errors.New("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited)")
+			fmt.Errorf("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited) (%w)", errEmptyContent)
 	}
 	res := ConvResult{Text: out.String(), Reasoning: reasoning.String()}
 	if usage != nil {

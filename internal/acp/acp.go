@@ -24,6 +24,7 @@ package acp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -104,11 +105,34 @@ type Client struct {
 	sessions map[string]*strings.Builder
 	usage    map[string]Usage
 	closed   bool
+	// ready is true only after initialize completed for the
+	// current cmd; cmd alone being set (spawn done, initialize
+	// in flight) must never be read as "usable".
+	ready bool
+	// starting is the in-flight Start attempt, if any. Concurrent
+	// Start callers wait on it and share its result instead of
+	// observing a half-initialized process.
+	starting *startAttempt
 	stderr   *ringBuffer
 	done     chan struct{}
 	pid      int
 	exited   bool
 }
+
+// startAttempt is one Start execution shared by every concurrent
+// caller: done closes when the leader finished, err is its result
+// (written before done closes, so waiters may read it lock-free).
+type startAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+// maxACPLineBytes caps one JSON-RPC line from dsh. The old
+// bufio.Scanner died silently past 16MiB (a long tool result /
+// chunk line), leaving every pending call hanging forever; the
+// Reader loop tolerates lines up to this bound and fails pending
+// calls past it. A var so tests can shrink it.
+var maxACPLineBytes = 64 << 20
 
 type rpcMessage struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -121,6 +145,10 @@ type rpcMessage struct {
 		Message string          `json:"message"`
 		Data    json.RawMessage `json:"data,omitempty"`
 	} `json:"error,omitempty"`
+	// failErr carries a locally-generated failure (process exit,
+	// stdout EOF) to a pending call with its structured code
+	// intact, instead of laundering it into an rpc_error.
+	failErr error `json:"-"`
 }
 
 func New(opts Options) *Client {
@@ -172,13 +200,59 @@ func Version(ctx context.Context, path string) (string, error) {
 // Start spawns the resident dsh ACP process and initializes it.
 // A missing binary is a structured dsh_not_found error, never a
 // panic or a silent fallback.
+//
+// Concurrency: exactly one caller leads a start attempt; every
+// concurrent caller waits for that same attempt and returns its
+// result. Nobody returns early on a spawned-but-uninitialized
+// process (the old code released the lock while waiting for the
+// initialize response, so a second Start saw cmd set and returned
+// nil, and its session/new raced initialize and failed), and
+// nobody spawns a second process.
 func (c *Client) Start(ctx context.Context) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.cmd != nil && !c.exited {
+	if c.cmd != nil && c.ready && !c.closed && !c.exited {
+		c.mu.Unlock()
 		return nil
 	}
-	c.cmd, c.stdin, c.exited, c.closed = nil, nil, false, false
+	if att := c.starting; att != nil {
+		c.mu.Unlock()
+		select {
+		case <-att.done:
+			return att.err
+		case <-ctx.Done():
+			return errCode("cancelled", "waiting for dsh start: %v", ctx.Err())
+		}
+	}
+	att := &startAttempt{done: make(chan struct{})}
+	c.starting = att
+	err := c.startLocked(ctx) // mu held on entry and return
+	att.err = err
+	if c.starting == att {
+		c.starting = nil
+	}
+	close(att.done)
+	c.mu.Unlock()
+	return err
+}
+
+// startLocked is the leader's spawn+initialize. Caller holds c.mu
+// and gets it back held (callLocked releases it while waiting for
+// the initialize response, which is exactly when concurrent Start
+// callers queue on c.starting above).
+func (c *Client) startLocked(ctx context.Context) error {
+	// Replacing a previous generation (exited, closed, or killed
+	// after a failed initialize): its pending calls belong to a
+	// dead process and must fail now, not hang — and must fail
+	// before the new generation registers its own pending calls,
+	// so the old generation's late exit handlers (identity-checked
+	// in processExited) can never fail the new one's.
+	if c.cmd != nil && c.cmd.Process != nil && !c.exited {
+		_ = c.cmd.Process.Kill()
+	}
+	c.failPendingLocked(errCode("dsh_exit", "dsh process restarting"))
+	c.cmd, c.stdin, c.exited, c.closed, c.ready = nil, nil, false, false, false
+	c.sessions = map[string]*strings.Builder{}
+	c.usage = map[string]Usage{}
 	argv := c.opts.Command
 	if len(argv) == 0 {
 		path := DiscoverPath(c.opts.Path)
@@ -216,11 +290,12 @@ func (c *Client) Start(ctx context.Context) error {
 	if err != nil {
 		return errCode("dsh_exit", "stdout pipe: %v", err)
 	}
-	c.stderr = newRingBuffer(8192)
+	stderrBuf := newRingBuffer(8192)
+	c.stderr = stderrBuf
 	if c.opts.Stderr != nil {
-		cmd.Stderr = io.MultiWriter(c.stderr, c.opts.Stderr)
+		cmd.Stderr = io.MultiWriter(stderrBuf, c.opts.Stderr)
 	} else {
-		cmd.Stderr = c.stderr
+		cmd.Stderr = stderrBuf
 	}
 	if err := cmd.Start(); err != nil {
 		if errors.Is(err, exec.ErrNotFound) || os.IsNotExist(err) {
@@ -228,20 +303,19 @@ func (c *Client) Start(ctx context.Context) error {
 		}
 		return errCode("dsh_exit", "cannot start %s: %v", argv[0], err)
 	}
-	c.cmd, c.stdin, c.closed, c.exited = cmd, stdin, false, false
+	c.cmd, c.stdin, c.closed, c.exited, c.ready = cmd, stdin, false, false, false
 	c.pid = cmd.Process.Pid
 	c.done = make(chan struct{})
 	done := c.done
-	go c.readLoop(stdout)
+	go c.readLoop(stdout, cmd, stderrBuf)
 	go func() {
 		_ = cmd.Wait()
-		c.mu.Lock()
-		if c.cmd == cmd {
-			c.exited = true
-		}
-		c.mu.Unlock()
+		// Mark exited + fail pending before closing done, so a
+		// Close() waiter that wakes on done never observes a
+		// process that still looks alive with hanging calls.
+		c.processExited(cmd, errCode("dsh_exit",
+			"dsh process exited; stderr tail: %s", stderrBuf.String()))
 		close(done)
-		c.failPending(errCode("dsh_exit", "dsh process exited; stderr tail: %s", c.stderr.String()))
 	}()
 	c.log.Info("acp_started", "argv0", argv[0], "profile", c.opts.Profile)
 
@@ -257,13 +331,23 @@ func (c *Client) Start(ctx context.Context) error {
 		c.killLocked()
 		return err
 	}
+	if c.exited {
+		// Died between the initialize response and here: report
+		// the exit instead of declaring a dead process ready.
+		c.killLocked()
+		return errCode("dsh_exit", "dsh exited during initialize; stderr tail: %s", stderrBuf.String())
+	}
+	c.ready = true
 	return nil
 }
 
+// Running reports a spawned AND initialized process; during
+// initialize it is false, so supervisors/diagnostics never treat
+// a half-started dsh as usable.
 func (c *Client) Running() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.cmd != nil && !c.closed && !c.exited
+	return c.cmd != nil && c.ready && !c.closed && !c.exited
 }
 
 // PID returns the resident dsh pid (0 when not running).
@@ -627,6 +711,7 @@ func (c *Client) Close() error {
 	c.mu.Lock()
 	cmd, stdin, done := c.cmd, c.stdin, c.done
 	c.closed = true
+	c.ready = false
 	c.mu.Unlock()
 	if cmd == nil {
 		return nil
@@ -637,6 +722,7 @@ func (c *Client) Close() error {
 	if done != nil {
 		select {
 		case <-done:
+			c.failPendingFor(cmd, errCode("dsh_exit", "dsh process closed"))
 			return nil
 		case <-time.After(3 * time.Second):
 		}
@@ -650,38 +736,74 @@ func (c *Client) Close() error {
 		case <-time.After(2 * time.Second):
 		}
 	}
+	// Even if the process ignored EOF and the kill, no pending
+	// call may hang past Close. Identity-checked: a Start that
+	// already respawned a new generation keeps its own pending.
+	c.failPendingFor(cmd, errCode("dsh_exit", "dsh process closed"))
 	return nil
 }
 
 // killLocked is the immediate-kill path used when initialize
-// fails. Caller holds c.mu.
+// fails. Caller holds c.mu. Pending calls are failed here (the
+// exit handlers will identity-mismatch on cmd=nil and skip), so
+// nothing registered during the failed start can hang.
 func (c *Client) killLocked() {
 	if c.cmd == nil {
+		c.ready = false
 		return
 	}
+	cmd, stdin := c.cmd, c.stdin
 	c.closed = true
-	if c.stdin != nil {
-		c.stdin.Close()
-	}
-	if c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
-	}
+	c.ready = false
 	c.cmd = nil
+	c.stdin = nil
 	c.exited = true
+	if stdin != nil {
+		stdin.Close()
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	c.failPendingLocked(errCode("dsh_exit", "dsh process terminated"))
 }
 
-// Call issues one JSON-RPC request.
+// Call issues one JSON-RPC request. While a Start is in flight
+// (spawned, initialize pending) Call waits for it instead of
+// racing session/new ahead of initialize; the leader's own
+// initialize goes through callLocked directly.
 func (c *Client) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	c.mu.Lock()
-	raw, err := c.callLocked(ctx, method, params)
-	c.mu.Unlock()
-	return raw, err
+	for {
+		c.mu.Lock()
+		att := c.starting
+		if att == nil {
+			raw, err := c.callLocked(ctx, method, params)
+			c.mu.Unlock()
+			return raw, err
+		}
+		c.mu.Unlock()
+		select {
+		case <-att.done:
+			// Loop: callLocked's guards report the outcome
+			// (ready -> proceed; failed start -> structured
+			// not_started/dsh_exit) without trusting a stale
+			// attempt result if a newer start already ran.
+		case <-ctx.Done():
+			return nil, errCode("cancelled", "%s: %v", method, ctx.Err())
+		}
+	}
 }
 
 // callLocked requires c.mu held on entry and returns with it held;
 // the lock is released while waiting for the response.
 func (c *Client) callLocked(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	if c.cmd == nil || c.closed {
+	if c.exited || (c.cmd != nil && c.closed) {
+		// The exit handlers already failed the pending calls
+		// registered before death; a call registering after it
+		// must fail here instead of waiting on a response that
+		// can never arrive.
+		return nil, errCode("dsh_exit", "dsh process exited; stderr tail: %s", c.stderr.String())
+	}
+	if c.cmd == nil || c.stdin == nil {
 		return nil, errCode("not_started", "acp client not started")
 	}
 	c.nextID++
@@ -704,6 +826,9 @@ func (c *Client) callLocked(ctx context.Context, method string, params any) (jso
 	case <-ctx.Done():
 		return nil, errCode("cancelled", "%s: %v", method, ctx.Err())
 	case msg := <-ch:
+		if msg.failErr != nil {
+			return nil, msg.failErr
+		}
 		if msg.Error != nil {
 			return nil, errCode("rpc_error", "%s: [%d] %s", method, msg.Error.Code, msg.Error.Message)
 		}
@@ -714,7 +839,7 @@ func (c *Client) callLocked(ctx context.Context, method string, params any) (jso
 func (c *Client) notify(method string, params any) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cmd == nil || c.closed {
+	if c.cmd == nil || c.stdin == nil || c.closed || c.exited {
 		return errCode("not_started", "acp client not started")
 	}
 	payload, _ := json.Marshal(map[string]any{
@@ -724,49 +849,135 @@ func (c *Client) notify(method string, params any) error {
 	return err
 }
 
-func (c *Client) failPending(err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// failPendingLocked fails and forgets every pending call.
+// Caller holds c.mu. Sends are non-blocking: a call whose real
+// response already landed keeps that response.
+func (c *Client) failPendingLocked(err error) {
 	for id, ch := range c.pending {
+		delete(c.pending, id)
+		msgID := id
 		select {
-		case ch <- rpcMessage{ID: &id, Error: &struct {
-			Code    int             `json:"code"`
-			Message string          `json:"message"`
-			Data    json.RawMessage `json:"data,omitempty"`
-		}{Code: -32000, Message: err.Error()}}:
+		case ch <- rpcMessage{ID: &msgID, failErr: err}:
 		default:
 		}
 	}
 }
 
-func (c *Client) readLoop(stdout io.Reader) {
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64<<10), 16<<20)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var msg rpcMessage
-		if err := json.Unmarshal([]byte(line), &msg); err != nil {
-			c.log.Warn("acp_bad_line", "line", truncate(line, 200))
-			continue
-		}
-		if msg.ID != nil && msg.Method == "" {
-			c.mu.Lock()
-			ch := c.pending[*msg.ID]
-			c.mu.Unlock()
-			if ch != nil {
-				ch <- msg
-			}
-			continue
-		}
-		if msg.Method == "session/update" {
-			c.handleUpdate(msg.Params)
-		}
-		// Other notifications/requests from dsh are logged, not
-		// answered: clientCapabilities declare no fs/terminal.
+// failPendingFor fails pending calls only if cmd is still the
+// current generation, so a late exit/close handler from a
+// replaced process can never fail the new process's calls.
+func (c *Client) failPendingFor(cmd *exec.Cmd, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cmd != cmd {
+		return
 	}
+	c.failPendingLocked(err)
+}
+
+// processExited is the single exit path for both the Wait
+// goroutine and the readLoop (EOF / read error / over-long line):
+// mark exited, fail every pending call, and kill the process (a
+// stdout EOF with a lingering process must not leave a zombie
+// holding the model endpoint). Identity-checked against the
+// current generation; safe to call from both paths.
+func (c *Client) processExited(cmd *exec.Cmd, err error) {
+	c.mu.Lock()
+	if c.cmd != cmd {
+		c.mu.Unlock()
+		return
+	}
+	c.exited = true
+	c.ready = false
+	c.failPendingLocked(err)
+	c.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+// readLoop consumes dsh stdout line by line with a bufio.Reader:
+// unlike bufio.Scanner it has no hard token limit that silently
+// ends the loop on a long line. Lines up to maxACPLineBytes are
+// tolerated; EOF, a read error, or an over-long line all funnel
+// into processExited, which fails pending calls and kills the
+// process — the loop never just stops and leaves tasks hanging
+// on responses that will never come (holding the model lease).
+func (c *Client) readLoop(stdout io.Reader, cmd *exec.Cmd, stderr *ringBuffer) {
+	reader := bufio.NewReaderSize(stdout, 64<<10)
+	for {
+		line, err := readACPLine(reader, maxACPLineBytes)
+		if len(bytes.TrimSpace(line)) > 0 {
+			c.handleLine(line)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				c.processExited(cmd, errCode("dsh_exit",
+					"dsh stdout closed (EOF); stderr tail: %s", stderr.String()))
+			} else {
+				c.processExited(cmd, errCode("dsh_exit",
+					"reading dsh stdout: %v; stderr tail: %s", err, stderr.String()))
+			}
+			return
+		}
+	}
+}
+
+// readACPLine reads one '\n'-terminated line, accumulating across
+// buffer-full chunks. A partial final line is returned together
+// with io.EOF so it can still be dispatched before the exit is
+// processed. A line longer than max is an error (and its bytes
+// are dropped) rather than unbounded memory growth.
+func readACPLine(reader *bufio.Reader, max int) ([]byte, error) {
+	var buf []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(buf)+len(chunk) > max {
+			return nil, fmt.Errorf("acp line exceeds %d bytes", max)
+		}
+		buf = append(buf, chunk...)
+		switch {
+		case err == nil:
+			return buf, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			return buf, err
+		}
+	}
+}
+
+func (c *Client) handleLine(line []byte) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return
+	}
+	var msg rpcMessage
+	if err := json.Unmarshal(line, &msg); err != nil {
+		c.log.Warn("acp_bad_line", "line", truncate(string(line), 200))
+		return
+	}
+	if msg.ID != nil && msg.Method == "" {
+		c.mu.Lock()
+		ch := c.pending[*msg.ID]
+		c.mu.Unlock()
+		if ch != nil {
+			// Non-blocking: if failPending already delivered an
+			// exit error into the buffered channel, a late real
+			// response must not wedge the readLoop forever.
+			select {
+			case ch <- msg:
+			default:
+				c.log.Warn("acp_late_response_dropped", "id", *msg.ID)
+			}
+		}
+		return
+	}
+	if msg.Method == "session/update" {
+		c.handleUpdate(msg.Params)
+	}
+	// Other notifications/requests from dsh are logged, not
+	// answered: clientCapabilities declare no fs/terminal.
 }
 
 func (c *Client) handleUpdate(params json.RawMessage) {

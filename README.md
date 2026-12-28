@@ -4,6 +4,8 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
+Current release: **v0.16** — see [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
 Lever lets a capability-limited local model complete complex work under strict
 resource limits, through reliable tool calling, task decomposition, state
 management and error recovery.

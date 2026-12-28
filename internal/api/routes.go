@@ -243,13 +243,14 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 type createTaskRequest struct {
-	Title     string `json:"title"`
-	Objective string `json:"objective"`
-	Text      string `json:"text"`
-	Role      string `json:"role"`
-	Context   string `json:"context"`
-	Source    string `json:"source"`
-	TimeoutMs int    `json:"timeout_ms"`
+	Title          string `json:"title"`
+	Objective      string `json:"objective"`
+	Text           string `json:"text"`
+	Role           string `json:"role"`
+	Context        string `json:"context"`
+	Source         string `json:"source"`
+	TimeoutMs      int    `json:"timeout_ms"`
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, req createTaskRequest) {
@@ -273,6 +274,7 @@ func (s *Server) createTask(w http.ResponseWriter, req createTaskRequest) {
 	t, err := d.Tasks.Submit(task.SubmitRequest{
 		Role: req.Role, Title: title, Objective: objective,
 		Context: req.Context, TimeoutMs: req.TimeoutMs,
+		IdempotencyKey: req.IdempotencyKey,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "submit_failed", err.Error())

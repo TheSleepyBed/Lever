@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -58,6 +61,14 @@ func fakeAdvertised() (options []map[string]any, values map[string]bool) {
 }
 
 func runFakeACP() {
+	// Spawn accounting for the concurrent-Start test: one line
+	// per process start.
+	if f := os.Getenv("FAKE_ACP_SPAWN_FILE"); f != "" {
+		if fh, err := os.OpenFile(f, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			_, _ = fh.WriteString("spawn\n")
+			_ = fh.Close()
+		}
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 	enc := json.NewEncoder(os.Stdout)
@@ -79,6 +90,16 @@ func runFakeACP() {
 		}
 		switch msg.Method {
 		case "initialize":
+			if ms, err := strconv.Atoi(os.Getenv("FAKE_ACP_INIT_DELAY_MS")); err == nil && ms > 0 {
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+			}
+			if os.Getenv("FAKE_ACP_INIT_FAIL") == "1" {
+				if msg.ID != nil {
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": *msg.ID,
+						"error": map[string]any{"code": -32000, "message": "initialize boom"}})
+				}
+				continue
+			}
 			reply(map[string]any{"protocolVersion": 1})
 		case "session/new":
 			var p struct {
@@ -370,5 +391,206 @@ func TestStaleCatalogWithoutHookStructuredError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `["deepseek-official","deepseek-v4-flash"]`) {
 		t.Errorf("error must list advertised options: %v", err)
+	}
+}
+
+// Regression (readLoop hang): the old bufio.Scanner loop ended
+// silently on EOF / an over-long line, so pending calls waited
+// forever and the task held the model lease. EOF must fail every
+// pending call with structured dsh_exit and mark the client
+// exited; a long-but-legal line must be delivered first.
+func TestReadLoopEOFFailsPendingAndMarksExited(t *testing.T) {
+	c := New(Options{Provider: "strata", Model: "qwen-test"})
+	cmd := &exec.Cmd{}
+	c.cmd = cmd
+	answered := make(chan rpcMessage, 1)
+	hanging := make(chan rpcMessage, 1)
+	c.pending[1] = answered
+	c.pending[2] = hanging
+
+	// A chunk far past the old scanner's 64KiB initial buffer,
+	// then the response for id 1, then EOF with id 2 unanswered.
+	longText := strings.Repeat("x", 200<<10)
+	var input strings.Builder
+	input.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"` + longText + `"}}}}` + "\n")
+	input.WriteString(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}` + "\n")
+
+	done := make(chan struct{})
+	go func() {
+		c.readLoop(strings.NewReader(input.String()), cmd, newRingBuffer(8192))
+		close(done)
+	}()
+	select {
+	case msg := <-answered:
+		if msg.failErr != nil || !strings.Contains(string(msg.Result), "ok") {
+			t.Fatalf("answered msg = %+v failErr=%v", msg, msg.failErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("response after long line never delivered")
+	}
+	select {
+	case msg := <-hanging:
+		var ae *Error
+		if !errors.As(msg.failErr, &ae) || ae.Code != "dsh_exit" {
+			t.Fatalf("pending failErr = %v, want structured dsh_exit", msg.failErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("EOF did not fail pending call (task would hang holding the lease)")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("readLoop did not return after EOF")
+	}
+	c.mu.Lock()
+	exited, ready, pending := c.exited, c.ready, len(c.pending)
+	c.mu.Unlock()
+	if !exited || ready || pending != 0 {
+		t.Fatalf("after EOF exited=%v ready=%v pending=%d", exited, ready, pending)
+	}
+	if c.Running() {
+		t.Fatal("Running() true after stdout EOF")
+	}
+	// A call registering after death fails fast instead of hanging.
+	if _, err := c.Call(context.Background(), "session/new", map[string]any{}); err == nil {
+		t.Fatal("Call after exit must fail, not hang")
+	} else {
+		var ae *Error
+		if !errors.As(err, &ae) || ae.Code != "dsh_exit" {
+			t.Fatalf("Call after exit err = %v, want dsh_exit", err)
+		}
+	}
+}
+
+// An over-long line is a read error, not a silent loop exit:
+// pending calls fail with dsh_exit exactly like EOF.
+func TestReadLoopOverlongLineFailsPending(t *testing.T) {
+	old := maxACPLineBytes
+	maxACPLineBytes = 4096
+	defer func() { maxACPLineBytes = old }()
+
+	c := New(Options{Provider: "strata", Model: "qwen-test"})
+	cmd := &exec.Cmd{}
+	c.cmd = cmd
+	hanging := make(chan rpcMessage, 1)
+	c.pending[9] = hanging
+	c.readLoop(strings.NewReader(strings.Repeat("y", 10000)+"\n"), cmd, newRingBuffer(8192))
+	select {
+	case msg := <-hanging:
+		var ae *Error
+		if !errors.As(msg.failErr, &ae) || ae.Code != "dsh_exit" ||
+			!strings.Contains(msg.failErr.Error(), "exceeds") {
+			t.Fatalf("over-long line failErr = %v, want dsh_exit exceeds", msg.failErr)
+		}
+	default:
+		t.Fatal("over-long line did not fail pending call")
+	}
+	if !c.exited {
+		t.Fatal("client not marked exited after over-long line")
+	}
+}
+
+// Regression (Start race): cmd was set before initialize finished
+// and the lock was released while waiting, so a concurrent Start
+// returned nil early and its session/new raced initialize. All
+// concurrent callers must wait for the one attempt, share its
+// result, and spawn exactly one process.
+func TestConcurrentStartWaitsForInitializeAndSpawnsOnce(t *testing.T) {
+	spawnFile := filepath.Join(t.TempDir(), "spawns")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(Options{
+		Command: []string{exe},
+		Env: []string{"FAKE_ACP=1", "FAKE_ACP_INIT_DELAY_MS=400",
+			"FAKE_ACP_SPAWN_FILE=" + spawnFile},
+		Provider: "strata", Model: "qwen-test",
+	})
+	t.Cleanup(func() { c.Close() })
+
+	const callers = 8
+	errs := make([]error, callers)
+	elapsed := make([]time.Duration, callers)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := range callers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = c.Start(context.Background())
+			elapsed[i] = time.Since(start)
+		}(i)
+	}
+	wg.Wait()
+	for i := range callers {
+		if errs[i] != nil {
+			t.Fatalf("caller %d Start err = %v", i, errs[i])
+		}
+		if elapsed[i] < 350*time.Millisecond {
+			t.Fatalf("caller %d returned after %v, before initialize finished", i, elapsed[i])
+		}
+	}
+	if !c.Running() {
+		t.Fatal("not Running after concurrent Start")
+	}
+	raw, err := os.ReadFile(spawnFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), "spawn"); n != 1 {
+		t.Fatalf("spawned %d processes, want exactly 1", n)
+	}
+	// And the initialized client actually serves a task.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := c.RunTask(ctx, t.TempDir(), "hello"); err != nil {
+		t.Fatalf("RunTask after concurrent Start: %v", err)
+	}
+}
+
+// Concurrent Start on a failing initialize: every waiter gets the
+// leader's error (not nil, not a second spawn), and a later Start
+// may retry from scratch.
+func TestConcurrentStartSharesFailure(t *testing.T) {
+	spawnFile := filepath.Join(t.TempDir(), "spawns")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(Options{
+		Command: []string{exe},
+		Env: []string{"FAKE_ACP=1", "FAKE_ACP_INIT_DELAY_MS=200",
+			"FAKE_ACP_INIT_FAIL=1", "FAKE_ACP_SPAWN_FILE=" + spawnFile},
+		Provider: "strata", Model: "qwen-test",
+	})
+	t.Cleanup(func() { c.Close() })
+
+	const callers = 4
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = c.Start(context.Background())
+		}(i)
+	}
+	wg.Wait()
+	for i := range callers {
+		var ae *Error
+		if !errors.As(errs[i], &ae) || ae.Code != "rpc_error" {
+			t.Fatalf("caller %d err = %v, want shared rpc_error", i, errs[i])
+		}
+	}
+	raw, err := os.ReadFile(spawnFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), "spawn"); n != 1 {
+		t.Fatalf("spawned %d processes for one failed attempt, want 1", n)
+	}
+	if c.Running() {
+		t.Fatal("Running() true after failed initialize")
 	}
 }

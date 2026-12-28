@@ -4,6 +4,8 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
+当前版本：**v0.16** — 见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
+
 让能力有限的本地模型，在严格资源限制下，通过可靠的工具调用、任务拆解、状态管理和错误恢复，完成原本需要大模型才能完成的复杂工作。
 
 设计要点：主 agent 派单后休眠；子 agent 串行执行、独立上下文、结构化信封回收后销毁上下文；同一时刻只有一个会话调模型（租约）；写文件/联网/装扩展等动作先审批（fail-closed，挂起不占租约）；Go 单二进制 + Web UI，Linux/Windows 同一份代码，常驻约 20MiB。

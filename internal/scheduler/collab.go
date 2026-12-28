@@ -3,9 +3,11 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"lever/internal/acp"
 	"lever/internal/storage"
@@ -36,9 +38,22 @@ type ACPExecutor struct {
 	// fixing the path switches back automatically.
 	DSHAvailable func() bool
 
+	// runTask overrides Client.RunTask (tests inject a fake so
+	// retry classification is exercised without a model endpoint
+	// or a real dsh). Nil uses the ACP client.
+	runTask func(ctx context.Context, cwd, prompt string) (*acp.Result, error)
+	// retryDelay is the pause before the one transient retry;
+	// zero means the default (~2s). Tests shrink it.
+	retryDelay time.Duration
+
 	mu        sync.Mutex
 	lastUsage string
 }
+
+// defaultRetryDelay pauses between a transient failure and its
+// single retry: long enough for a restarting dsh / a Cloudflare
+// tunnel blip (524/530) to clear, short against task timeouts.
+const defaultRetryDelay = 2 * time.Second
 
 func (e *ACPExecutor) LastUsageJSON() string {
 	e.mu.Lock()
@@ -54,24 +69,59 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 			Detail:  t.Objective,
 		}}
 	}
-	if e.Client == nil || (e.DSHAvailable != nil && !e.DSHAvailable()) {
+	if e.runTask == nil && (e.Client == nil || (e.DSHAvailable != nil && !e.DSHAvailable())) {
 		return e.executeDirect(ctx, t, preset)
 	}
 	prompt := buildSubAgentPrompt(t, preset)
-	res, err := e.Client.RunTask(ctx, e.WorkspaceDir, prompt)
-	if err != nil {
+	run := e.runTask
+	if run == nil {
+		run = e.Client.RunTask
+	}
+	// One retry on a transient failure, in a fresh session
+	// (RunTask always creates one): a single dsh crash, endpoint
+	// 5xx/tunnel blip, or empty completion used to fail the whole
+	// task outright. Non-transient errors (bad cwd, unknown model
+	// option, approval — handled above) still fail immediately,
+	// ctx cancellation never retries, and dsh_not_found still
+	// degrades to provider-direct instead of retrying.
+	for attempt := 0; ; attempt++ {
+		res, err := run(ctx, e.WorkspaceDir, prompt)
+		if err == nil && res != nil {
+			if raw, merr := json.Marshal(res.Usage); merr == nil {
+				e.mu.Lock()
+				e.lastUsage = string(raw)
+				e.mu.Unlock()
+			}
+			if strings.TrimSpace(res.Text) != "" {
+				return ParseSubAgentEnvelope(res.Text), nil
+			}
+		}
 		if ctx.Err() != nil {
 			return task.Envelope{}, ctx.Err()
 		}
-		// dsh vanished between check and launch: degrade to
-		// provider-direct instead of failing the chat.
-		if ae, ok := err.(*acp.Error); ok && ae.Code == "dsh_not_found" {
-			return e.executeDirect(ctx, t, preset)
+		if err != nil {
+			// dsh vanished between check and launch: degrade to
+			// provider-direct instead of failing the chat.
+			var ae *acp.Error
+			if errors.As(err, &ae) && ae.Code == "dsh_not_found" {
+				return e.executeDirect(ctx, t, preset)
+			}
 		}
-		// Structured ACP errors (dsh_not_found etc.) become failed
-		// envelopes with an actionable hint, not crashes.
+		empty := err == nil // ran, but produced no text at all
+		if attempt == 0 && (empty || isTransientACPError(err)) {
+			if !e.waitRetry(ctx) {
+				return task.Envelope{}, ctx.Err()
+			}
+			continue
+		}
+		if empty {
+			return ParseSubAgentEnvelope(""), nil
+		}
+		// Structured ACP errors become failed envelopes with an
+		// actionable hint, not crashes.
 		hint := ""
-		if ae, ok := err.(*acp.Error); ok {
+		var ae *acp.Error
+		if errors.As(err, &ae) {
 			switch ae.Code {
 			case "dsh_not_found":
 				hint = "安装 @deepseek-ai/dsh@0.3.0-rc.5 或在配置中设置 dsh.path"
@@ -83,12 +133,52 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 		}
 		return task.Failed("子 Agent 执行失败："+truncate(err.Error(), 400), hint), nil
 	}
-	if raw, err := json.Marshal(res.Usage); err == nil {
-		e.mu.Lock()
-		e.lastUsage = string(raw)
-		e.mu.Unlock()
+}
+
+// waitRetry sleeps the retry delay, returning false if ctx ended
+// first (cancellation during the pause must not start the retry).
+func (e *ACPExecutor) waitRetry(ctx context.Context) bool {
+	delay := e.retryDelay
+	if delay <= 0 {
+		delay = defaultRetryDelay
 	}
-	return ParseSubAgentEnvelope(res.Text), nil
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(delay):
+		return true
+	}
+}
+
+// isTransientACPError reports whether err is worth one retry in a
+// fresh session: the dsh process died (a restart may succeed), or
+// the model endpoint / tunnel answered a transient status
+// (429/5xx, Cloudflare 524/530) or the connection itself failed
+// (timeout / connection reset / refused), surfaced as rpc_error
+// text from inside dsh. Configuration errors
+// (model_not_configured, model_option_unknown, invalid_cwd,
+// bad_response) and cancellation are not transient: retrying
+// them only burns the lease.
+func isTransientACPError(err error) bool {
+	var ae *acp.Error
+	if !errors.As(err, &ae) {
+		return false
+	}
+	switch ae.Code {
+	case "dsh_exit", "timeout":
+		return true
+	case "rpc_error":
+		msg := strings.ToLower(ae.Message)
+		for _, marker := range []string{
+			"429", "500", "502", "503", "504", "524", "530",
+			"timeout", "timed out", "connection",
+		} {
+			if strings.Contains(msg, marker) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // executeDirect runs the task through the model provider

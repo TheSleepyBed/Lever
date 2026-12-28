@@ -150,6 +150,77 @@ func (s *Service) List(status string, limit int) ([]*storage.Task, error) {
 
 func (s *Service) QueueSnapshot() []string { return s.queue.Snapshot() }
 func (s *Service) Lease() lease.Snapshot   { return s.lease.Current() }
+
+// AcquireModelLease blocks until the single-model lease is free
+// (or ctx ends), then holds it with a background heartbeat until
+// release is called. It exists for model callers outside the task
+// queue — the chat discussion mode — which otherwise ran
+// concurrently with a dispatched task against the same local
+// model, breaking the one-request-at-a-time lease rule. The
+// caller must call release (defer it) when the model call is
+// done; release is idempotent, stops the heartbeat first, then
+// frees the lease for the next waiter (task or chat).
+//
+// holder is a label for diagnostics (e.g. "chat"); a unique
+// suffix is appended per acquisition, so two chats passing the
+// same label still serialize instead of being read as one holder
+// renewing its own lease.
+func (s *Service) AcquireModelLease(ctx context.Context, holder string) (release func(), err error) {
+	if s.lease == nil {
+		return nil, errors.New("task: model lease not configured")
+	}
+	if strings.TrimSpace(holder) == "" {
+		holder = "chat"
+	}
+	effective := holder + "-" + newID("")
+	if err := s.lease.Acquire(ctx, effective); err != nil {
+		return nil, err
+	}
+	interval := s.opts.HeartbeatInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	// Never heartbeat slower than the lease TTL allows, or the
+	// lease expires between beats and another holder steals it
+	// mid-chat.
+	if ttl := s.lease.TTL(); ttl > 0 && interval > ttl/3 {
+		interval = ttl / 3
+	}
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	stop := make(chan struct{})
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		tick := time.NewTicker(interval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				if ok, herr := s.lease.Heartbeat(effective); herr != nil || !ok {
+					// Lost (expired and reclaimed): heartbeating
+					// a holder we no longer own cannot steal it
+					// back, so stop and leave a trace. The
+					// caller's release stays a safe no-op.
+					s.log.Warn("model_lease_heartbeat_lost", "holder", effective)
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			close(stop)
+			<-hbDone
+			_ = s.lease.Release(effective)
+		})
+	}
+	return release, nil
+}
 func (s *Service) Roles() map[string]RolePreset {
 	out := make(map[string]RolePreset, len(s.roles))
 	for k, v := range s.roles {

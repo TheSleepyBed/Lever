@@ -80,7 +80,11 @@ func (s Settings) Masked() Settings {
 	return s
 }
 
-// Timeout converts RequestTimeoutMs to a duration (0 = no deadline).
+// Timeout converts RequestTimeoutMs to a duration. It is an IDLE
+// timeout — how long a chat request may go without response headers
+// or stream bytes — not a cap on total generation time, so long
+// thinking that keeps streaming is never killed by it. 0 = no idle
+// limit.
 func (s Settings) Timeout() time.Duration {
 	if s.RequestTimeoutMs <= 0 {
 		return 0

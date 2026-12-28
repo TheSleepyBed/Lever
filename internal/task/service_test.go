@@ -249,3 +249,110 @@ func TestRolesFileRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// AcquireModelLease serializes chat-discussion model calls with
+// each other (same holder label included) and with queued tasks:
+// the second acquisition blocks until release, heartbeat keeps
+// the lease past its TTL, release is idempotent, and a cancelled
+// waiter gives up without disturbing the holder.
+func TestAcquireModelLeaseSerializesAndHeartbeats(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "a.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	// Short TTL vs heartbeat: without heartbeat renewal the lease
+	// would expire mid-hold and a second holder could steal it.
+	svc := NewService(db, lease.New(db, 300*time.Millisecond), &fakeExec{}, nil, nil, nil,
+		Options{HeartbeatInterval: 50 * time.Millisecond, AutoMaxLevel: 1})
+
+	ctx := context.Background()
+	release1, err := svc.AcquireModelLease(ctx, "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if holder := svc.Lease().Holder; !strings.HasPrefix(holder, "chat-") {
+		t.Fatalf("lease holder = %q, want chat-*", holder)
+	}
+
+	// Second chat, same label: must block, not renew-steal.
+	acquired := make(chan func(), 1)
+	go func() {
+		rel, err := svc.AcquireModelLease(ctx, "chat")
+		if err != nil {
+			acquired <- nil
+			return
+		}
+		acquired <- rel
+	}()
+	select {
+	case <-acquired:
+		t.Fatal("second AcquireModelLease did not block while first held")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// Hold past the 300ms TTL: heartbeat must keep it ours.
+	time.Sleep(500 * time.Millisecond)
+	if ok, err := svc.lease.TryAcquire("thief"); err != nil || ok {
+		t.Fatalf("lease stolen after TTL despite heartbeat: ok=%v err=%v", ok, err)
+	}
+	select {
+	case <-acquired:
+		t.Fatal("second waiter acquired while heartbeat held the lease")
+	default:
+	}
+
+	// A waiter whose ctx ends gives up; holder undisturbed.
+	waitCtx, cancelWait := context.WithTimeout(ctx, 150*time.Millisecond)
+	if _, err := svc.AcquireModelLease(waitCtx, "chat"); err == nil {
+		t.Fatal("cancelled waiter must error")
+	}
+	cancelWait()
+
+	release1()
+	release1() // idempotent: no panic, no double-free of next holder
+	var release2 func()
+	select {
+	case release2 = <-acquired:
+		if release2 == nil {
+			t.Fatal("second waiter errored after release")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second waiter never acquired after release")
+	}
+	// The double release above must not have freed holder 2.
+	if ok, _ := svc.lease.TryAcquire("thief"); ok {
+		t.Fatal("double release freed the next holder's lease")
+	}
+	release2()
+	if ok, _ := svc.lease.TryAcquire("thief"); !ok {
+		t.Fatal("lease not free after release2")
+	}
+	_ = svc.lease.Release("thief")
+}
+
+// A queued task and a chat lease exclude each other: while chat
+// holds the lease the dispatched task waits; after release it runs.
+func TestAcquireModelLeaseBlocksDispatchedTask(t *testing.T) {
+	exec := &fakeExec{}
+	svc, _ := newTestService(t, exec)
+	release, err := svc.AcquireModelLease(context.Background(), "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, err := svc.Submit(SubmitRequest{Role: "researcher", Objective: "behind-chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	exec.mu.Lock()
+	ran := len(exec.order)
+	exec.mu.Unlock()
+	if ran != 0 {
+		t.Fatalf("task executed %d times while chat held the model lease", ran)
+	}
+	release()
+	if env := waitTask(t, svc, queued.ID); env.Status != EnvelopeOK {
+		t.Fatalf("task after chat release = %+v", env)
+	}
+}

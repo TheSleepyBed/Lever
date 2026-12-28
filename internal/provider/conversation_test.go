@@ -81,3 +81,49 @@ func TestChatConversationRetriesPlainOn400(t *testing.T) {
 		t.Fatalf("res=%+v err=%v calls=%d", res, err, calls)
 	}
 }
+
+func TestChatConversationEmitsRealStreamEvents(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先拆\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"解问题\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"search_\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"web\",\"arguments\":\"\\\"x\\\"}\"}}]}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"content\":\"结论\"}}]}\n\n" +
+				"data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	c := NewWithSettings(Settings{BaseURL: srv.URL + "/v1", Model: "m", Temperature: -1}, nil, nil)
+	var events []ConvEvent
+	res, err := c.ChatConversation(context.Background(), "",
+		[]ConvMessage{{Role: "user", Content: "hi"}},
+		ConvOptions{Thinking: "high", OnEvent: func(ev ConvEvent) { events = append(events, ev) }})
+	if err != nil || res.Reasoning != "先拆解问题" || res.Text != "结论" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	var phases []string
+	var reasoning, toolName string
+	for _, ev := range events {
+		if ev.Phase != "" && (len(phases) == 0 || phases[len(phases)-1] != ev.Phase) {
+			phases = append(phases, ev.Phase)
+		}
+		if ev.Type == "reasoning_delta" {
+			reasoning += ev.Delta
+		}
+		if ev.Type == "tool_call" {
+			toolName = ev.ToolName
+		}
+	}
+	want := "connecting,waiting_first_token,thinking,tool_call,answering"
+	got := ""
+	for i, p := range phases {
+		if i > 0 {
+			got += ","
+		}
+		got += p
+	}
+	if got != want || reasoning != "先拆解问题" || toolName != "search_web" {
+		t.Fatalf("phases=%s reasoning=%q tool=%q events=%+v", got, reasoning, toolName, events)
+	}
+}

@@ -8,10 +8,12 @@
 // are reported as "unknown", never faked; KV cleanup is the provider's
 // business and is not promised here).
 //
-// The client makes exactly one attempt per Chat call: retry policy
-// belongs to the scheduler/policy layer, which knows whether the node is
-// idempotent. Prompt/response content is never logged (only lengths,
-// status and timing), because node inputs may contain private material.
+// Transient failures (connection resets, 429/5xx incl. tunnel
+// 524/530, cut streams, empty content) are retried inside the client
+// — see retry.go — because a local endpoint behind a tunnel drops
+// requests routinely and every caller wanted the same policy.
+// Prompt/response content is never logged (only lengths, status and
+// timing), because node inputs may contain private material.
 package provider
 
 import (
@@ -60,8 +62,9 @@ func (c *Client) Update(s Settings) {
 // New builds a Client. baseURL is the API root (usually ending in /v1);
 // a trailing slash is trimmed, and if the caller already passed the full
 // .../chat/completions URL it is normalised back to the root so Probe's
-// /models also works. timeout <= 0 means no client-side deadline (the
-// caller's ctx still applies). log and m may be nil.
+// /models also works. timeout is the idle timeout (silence bound, not
+// a total deadline — see retry.go); timeout <= 0 means no idle limit
+// (the caller's ctx still applies). log and m may be nil.
 func New(baseURL, model string, timeout time.Duration, log obs.Logger, m *obs.Metrics) *Client {
 	return NewWithSettings(Settings{
 		BaseURL: baseURL, Model: model,
@@ -143,15 +146,40 @@ const maxResponseBytes = 8 << 20 // a node reply is small; cap runaway bodies
 // omits max_tokens entirely so reasoning + answer run until the work
 // is done. Requests always stream (SSE): a long generation keeps
 // bytes flowing, so a Cloudflare-fronted endpoint does not 524 on a
-// silent non-streaming request. The request honours ctx
-// cancellation and the client timeout, whichever fires first; the
-// returned error wraps context.Canceled / context.DeadlineExceeded in
-// those cases so callers can tell "aborted, confirmed" apart from a
-// transport failure. Latency and outcome are recorded in metrics.
+// silent non-streaming request. The request honours ctx cancellation
+// and the configured idle timeout (RequestTimeoutMs bounds silence,
+// not total generation time; see retry.go); the returned error wraps
+// context.Canceled / context.DeadlineExceeded in those cases so
+// callers can tell "aborted, confirmed" apart from a transport
+// failure. Transient failures are retried up to maxChatAttempts
+// attempts; an empty reply (reasoning ate the budget) retries with
+// thinking switched off via /no_think. Latency and outcome are
+// recorded in metrics.
 func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (string, error) {
 	model := c.Settings().Model
 	start := time.Now()
-	text, usage, err := c.chat(ctx, system, user, maxOut)
+	var text string
+	var usage *usageT
+	var err error
+	noThink := false
+	attempts := 0
+	for attempt := 1; ; attempt++ {
+		attempts = attempt
+		text, usage, err = c.chatAttempt(ctx, system, user, maxOut, noThink)
+		if err == nil {
+			break
+		}
+		if isEmptyContent(err) {
+			noThink = true
+		}
+		if attempt >= maxChatAttempts || !isRetryableErr(err) || ctx.Err() != nil {
+			break
+		}
+		if !sleepBackoff(ctx, attempt) {
+			err = fmt.Errorf("provider: %w", ctx.Err())
+			break
+		}
+	}
 	elapsed := time.Since(start)
 
 	result := "ok"
@@ -174,7 +202,7 @@ func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (str
 		}
 	}
 	if c.log != nil {
-		kv := []any{"model", model, "result", result,
+		kv := []any{"model", model, "result", result, "attempts", attempts,
 			"latency_ms", elapsed.Milliseconds(),
 			"system_chars", len(system), "user_chars", len(user), "reply_chars", len(text)}
 		if err != nil {
@@ -186,17 +214,19 @@ func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (str
 	return text, err
 }
 
-func (c *Client) chat(ctx context.Context, system, user string, maxOut int) (string, *struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-}, error) {
+// chatAttempt is one Chat attempt. noThink appends the /no_think
+// soft switch (used when a previous attempt came back empty because
+// reasoning consumed the whole budget).
+func (c *Client) chatAttempt(ctx context.Context, system, user string, maxOut int, noThink bool) (string, *usageT, error) {
 	s := c.Settings()
 	if s.BaseURL == "" {
 		return "", nil, errors.New("provider: base URL not configured")
 	}
 	if s.Model == "" {
 		return "", nil, errors.New("provider: model not configured")
+	}
+	if noThink && !strings.Contains(user, "/no_think") {
+		user += " /no_think"
 	}
 	msgs := make([]chatMessage, 0, 2)
 	if strings.TrimSpace(system) != "" {
@@ -214,12 +244,11 @@ func (c *Client) chat(ctx context.Context, system, user string, maxOut int) (str
 		return "", nil, fmt.Errorf("provider: encode request: %w", err)
 	}
 
-	reqCtx := ctx
-	cancel := context.CancelFunc(nil)
-	if s.Timeout() > 0 {
-		reqCtx, cancel = context.WithTimeout(ctx, s.Timeout())
-		defer cancel()
-	}
+	// Idle timeout, not a total deadline: silence longer than
+	// RequestTimeoutMs (waiting for headers, or a stalled stream)
+	// aborts; a reply that keeps streaming runs as long as it needs.
+	guard, reqCtx := newIdleGuard(ctx, s.Timeout())
+	defer guard.stop()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, s.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return "", nil, fmt.Errorf("provider: build request: %w", err)
@@ -231,16 +260,19 @@ func (c *Client) chat(ctx context.Context, system, user string, maxOut int) (str
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", nil, wrapCtxErr(reqCtx, err)
+		return "", nil, guard.wrapTransportErr(err)
 	}
 	defer resp.Body.Close()
+	guard.touch() // headers arrived; the idle clock now watches the body
+	bodyReader := idleReader{r: resp.Body, g: guard}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return "", nil, fmt.Errorf("provider: chat completions HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 512))
+		raw, _ := io.ReadAll(io.LimitReader(bodyReader, 64<<10))
+		return "", nil, &httpStatusError{resp.StatusCode,
+			truncate(strings.TrimSpace(string(raw)), 512)}
 	}
-	text, usage, finish, err := readChatStream(resp.Body)
+	text, usage, finish, err := readChatStream(bodyReader)
 	if err != nil {
-		return "", usage, wrapCtxErr(reqCtx, err)
+		return "", usage, guard.wrapErr(err)
 	}
 	if finish == "length" && c.log != nil {
 		c.log.Warn("provider_chat_truncated", "model", s.Model, "reply_chars", len(text))
@@ -270,17 +302,17 @@ func readChatStream(body io.Reader) (string, *usageT, string, error) {
 	if len(peek) == 1 && peek[0] == '{' {
 		raw, err := io.ReadAll(io.LimitReader(br, maxStreamBytes))
 		if err != nil {
-			return "", nil, "", fmt.Errorf("provider: read response: %w", err)
+			return "", nil, "", fmt.Errorf("provider: read response: %w (%w)", err, errStreamInterrupted)
 		}
 		var cr chatResponse
 		if err := json.Unmarshal(raw, &cr); err != nil {
-			return "", nil, "", fmt.Errorf("provider: decode response: %w", err)
+			return "", nil, "", fmt.Errorf("provider: decode response: %w (%w)", err, errTransientServer)
 		}
 		if cr.Error != nil && cr.Error.Message != "" {
-			return "", cr.Usage, "", fmt.Errorf("provider: server error: %s", truncate(cr.Error.Message, 512))
+			return "", cr.Usage, "", fmt.Errorf("provider: server error: %s (%w)", truncate(cr.Error.Message, 512), errTransientServer)
 		}
 		if len(cr.Choices) == 0 {
-			return "", cr.Usage, "", errors.New("provider: response has no choices")
+			return "", cr.Usage, "", fmt.Errorf("provider: response has no choices (%w)", errEmptyContent)
 		}
 		text, err := decodeContent(cr.Choices[0].Message.Content)
 		return text, cr.Usage, cr.Choices[0].FinishReason, err
@@ -315,7 +347,7 @@ func readChatStream(body io.Reader) (string, *usageT, string, error) {
 			continue // keep-alive / partial frames from some servers
 		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
-			return out.String(), usage, finish, fmt.Errorf("provider: server error: %s", truncate(chunk.Error.Message, 512))
+			return out.String(), usage, finish, fmt.Errorf("provider: server error: %s (%w)", truncate(chunk.Error.Message, 512), errTransientServer)
 		}
 		if chunk.Usage != nil {
 			usage = chunk.Usage
@@ -338,20 +370,23 @@ func readChatStream(body io.Reader) (string, *usageT, string, error) {
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return out.String(), usage, finish, fmt.Errorf("provider: read stream: %w", err)
+		return out.String(), usage, finish, fmt.Errorf("provider: read stream: %w (%w)", err, errStreamInterrupted)
 	}
 	if out.Len() == 0 {
-		return "", usage, finish, errors.New("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited)")
+		return "", usage, finish, fmt.Errorf("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited) (%w)", errEmptyContent)
 	}
 	return out.String(), usage, finish, nil
 }
 
 func decodeContent(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return "", errors.New("provider: empty message content")
+		return "", fmt.Errorf("provider: empty message content (%w)", errEmptyContent)
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
+		if s == "" {
+			return "", fmt.Errorf("provider: empty message content (%w)", errEmptyContent)
+		}
 		return s, nil
 	}
 	var parts []contentPart
@@ -363,6 +398,7 @@ func decodeContent(raw json.RawMessage) (string, error) {
 		if b.Len() > 0 {
 			return b.String(), nil
 		}
+		return "", fmt.Errorf("provider: empty message content (%w)", errEmptyContent)
 	}
 	return "", fmt.Errorf("provider: unsupported message content shape: %s", truncate(string(raw), 200))
 }
