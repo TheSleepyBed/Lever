@@ -1,0 +1,5 @@
+# Cloudflare Pages project example. Rename to wrangler.toml in the
+# frontend project. Contains no secrets.
+name = "lever"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-12-27"

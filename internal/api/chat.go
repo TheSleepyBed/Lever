@@ -232,8 +232,15 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req chatReq
 	}
 
 	system := prompt.Get("main-chat.md")
-	if ws := strings.TrimSpace(req.Workspace); ws != "" {
-		system += "\n当前工作区: " + ws
+	ws := strings.TrimSpace(req.Workspace)
+	if ws == "" && s.cfg != nil {
+		ws = s.cfg.WorkspaceDir
+	}
+	if ws != "" {
+		if abs, err := filepath.Abs(ws); err == nil {
+			ws = abs
+		}
+		system += "\n工作区绝对路径: " + ws + "\n文件一律用绝对路径：工作区内免批，工作区外首次审批一次后记住；不要猜相对路径的根。"
 	}
 
 	searchNote := ""

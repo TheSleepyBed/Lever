@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -1064,7 +1065,19 @@ func (s *Server) handleDecideApproval(ok bool) http.HandlerFunc {
 			return
 		}
 		out := map[string]any{"ok": true}
-		if ok && body.AlwaysAllow && (cardAction != "" || cardPath != "") {
+		// Approve-once for outside-workspace absolute paths (user
+		// rule): approving the card remembers action+path, so the
+		// same absolute path never cards again. Workspace-internal
+		// paths never needed the card in the first place.
+		rememberPath := body.AlwaysAllow
+		if ok && !rememberPath && cardPath != "" && filepath.IsAbs(cardPath) && s.cfg != nil {
+			ws, _ := filepath.Abs(s.cfg.WorkspaceDir)
+			if rel, err := filepath.Rel(ws, filepath.Clean(cardPath)); err == nil &&
+				(rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+				rememberPath = true
+			}
+		}
+		if ok && rememberPath && (cardAction != "" || cardPath != "") {
 			rule := policy.WhitelistRule{Action: cardAction, Path: cardPath}
 			if err := policy.ValidateWhitelistRule(rule); err == nil {
 				perms := policy.LoadPermissions(s.dataDir)

@@ -1,0 +1,38 @@
+# Auth gate in front of SearXNG (P2-02).
+# - Only /search is proxied; everything else 404s.
+# - Every request must carry: Authorization: Bearer <SEARCH_API_TOKEN>
+#   (the Go client sends exactly this when an API key is configured).
+# - Plain HTTP on loopback only (see docker-compose.yml). For public
+#   HTTPS, replace ":8888" with your domain and publish 80/443 —
+#   Caddy then provisions certificates automatically. Never publish
+#   this port as plain HTTP on a public interface: the bearer token
+#   would travel in cleartext (the Go client refuses http:// vps
+#   URLs on non-loopback hosts for the same reason).
+{
+	auto_https off
+}
+
+:8888 {
+	@search path /search
+	@authed header Authorization "Bearer {$SEARCH_API_TOKEN}"
+
+	handle @search {
+		handle @authed {
+			reverse_proxy searxng:8080 {
+				header_up X-Real-IP {remote_host}
+				header_up X-Forwarded-For {remote_host}
+			}
+		}
+		handle {
+			respond "unauthorized" 401
+		}
+	}
+	handle {
+		respond "not found" 404
+	}
+
+	log {
+		output stderr
+		format console
+	}
+}

@@ -1,0 +1,29 @@
+# Lever v0.30
+
+**Small agents. Big tasks. One coordinated system.**
+
+Lever helps a small local model get complex work done. A main agent breaks a task into smaller parts and hands them to sub-agents one at a time. Each sub-agent starts fresh, does its part, and reports back. You can watch everything happen in the web interface and approve anything risky before it runs.
+
+## What is in this release
+
+- **Chat** — Talk to the main agent, or give it a task and watch the sub-agent work. Thinking, tool calls, and answers all stream in as they happen.
+- **Workflow canvas** — Build workflows by connecting nodes on a canvas. There are 28 built-in node types, and you can add your own. If a node is set up wrong, the canvas tells you before you run it, not after it fails.
+- **Task and approval centres** — See every task, what each sub-agent is doing, and approve or reject risky actions from one place. Approval cards also pop up on the canvas when a workflow needs your decision.
+- **Permissions** — Three modes: read-only, approval, and full access. Work inside your workspace runs without approval. A path outside the workspace asks once and is remembered after that.
+- **Knowledge base and browser** — Search your own documents, and let agents open web pages when a task needs it.
+- **Skills and MCP** — Import skill and MCP packages from zip files, turn them on or off, and keep them in sync.
+- **Editable prompts** — All agent prompts live in the `prompt/` folder. Edit them in any text editor; no rebuild needed.
+
+## Getting started
+
+Download the package for your system, unzip it, and run the program:
+
+- Windows: double-click `lever-windows.exe`
+- Linux: run `./lever-linux`
+
+Then open http://127.0.0.1:8787 in your browser and follow the setup steps. You will need a local model with an OpenAI-compatible API. DeepSeek Harness (dsh) is used for sub-agent tasks; if it is not installed, Lever will ask before downloading it, and chat still works without it.
+
+## Notes
+
+- The full source code is in this repository.
+- This is an early release. It works well for daily use, but some parts are still being polished. Please report problems with as much detail as you can.

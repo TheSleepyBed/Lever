@@ -34,7 +34,7 @@ import (
 	"lever/internal/obs"
 	"lever/internal/provider"
 	"lever/internal/state"
-	"lever/mcp-servers/collaboration"
+	"lever/server/mcp/collaboration"
 )
 
 func main() {
@@ -68,6 +68,12 @@ func main() {
 }
 
 func run() error {
+	// Anchor relative paths (config/data/workspace/prompt/skills)
+	// to the executable's directory, not the caller's cwd, so
+	// double-clicking the exe is the only entry point needed.
+	if exe, err := os.Executable(); err == nil {
+		_ = os.Chdir(filepath.Dir(exe))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "collab-mcp" {
 		return runCollabMCP(os.Args[2:])
 	}

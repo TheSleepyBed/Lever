@@ -272,9 +272,16 @@ func (a *App) onWatchdogReport(rep watchdog.Report) {
 		case watchdog.Degraded, watchdog.Unknown:
 			level = "warn"
 		}
+		var bad []string
+		for _, r := range rep.Results {
+			if r.Status != watchdog.OK {
+				bad = append(bad, r.Component+"="+string(r.Status)+" "+r.Detail)
+			}
+		}
 		data := map[string]any{
 			"overall": string(rep.Overall), "signature": sig.String(),
 			"components": components,
+			"message":    strings.Join(bad, "; "),
 		}
 		if suppressed > 0 {
 			data["suppressed_count"] = suppressed

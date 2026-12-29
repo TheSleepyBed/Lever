@@ -6,7 +6,7 @@ package compose
 // re-approved automatically because it ships with the binary.
 
 import (
-	"lever/prompt"
+	"lever/skills"
 	"lever/internal/skill"
 )
 
@@ -16,9 +16,9 @@ func (a *App) seedBuiltinSkills() {
 		Description:  "主动触发：用 API 看/改/跑工作流画布节点、填参数、查报错与缺失。主/子 agent 均可调用。",
 		Capabilities: []string{"workflow.canvas"},
 		Permissions:  []string{"read_only"},
-		Source:       "builtin:prompt/workflow-api-skill.md",
+		Source:       "builtin:skills/workflow-api/SKILL.md",
 	}
-	content := []byte(prompt.Get("workflow-api-skill.md"))
+	content := []byte(skills.Get("workflow-api"))
 	existing, err := a.skills.List()
 	first := true
 	if err == nil {
@@ -41,7 +41,7 @@ func (a *App) seedBuiltinSkills() {
 		a.log.Warn("builtin_skill_approve_failed", "err", err.Error())
 		return
 	}
-	a.toggles.SetSkillContent(manifest.ID, prompt.Get("workflow-api-skill.md"))
+	a.toggles.SetSkillContent(manifest.ID, skills.Get("workflow-api"))
 	if first {
 		a.toggles.SetSkillEnabled(manifest.ID, true)
 	}

@@ -13,7 +13,6 @@
 | subagent-task.md | 子 agent 任务包装模板（{{role_prompt}} 等占位符，含节点错误日志位置） |
 | subagent-direct.md | dsh 未就绪时直连降级说明 |
 | subagent-<role>.md | 七个角色预设 system prompt（researcher/analyst/coder/reviewer/planner/operator/writer） |
-| workflow-api-skill.md | 画布/节点 API skill（主/子 agent 主动触发，含错误日志读法） |
 | node-llm.md / node-classifier.md / node-extractor.md | llm/分类/参数提取节点 system prompt |
 
 角色的工具白名单与权限等级仍在 `configs/roles.yaml`（结构化

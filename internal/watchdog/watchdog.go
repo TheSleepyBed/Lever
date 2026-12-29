@@ -128,10 +128,11 @@ func DiskChecker(path string, thresholds resource.Thresholds) Checker {
 		m.TotalBytes, m.AvailableBytes = -1, -1
 		m.CommitLimitBytes, m.CommitUsedBytes, m.ProcessRSSBytes = -1, -1, -1
 		d := resource.Evaluate(m, thresholds)
-		switch d.Level {
-		case resource.Danger:
-			return Down, strings.Join(d.Reasons, "; ")
-		case resource.Warning:
+		// Memory pressure is expected beside a local model that
+		// occupies most of RAM; the resource gate already pauses
+		// dispatch. Report Degraded (warn), not Down (error), so
+		// diagnostics do not spam watchdog_down every patrol.
+		if d.Level == resource.Danger || d.Level == resource.Warning {
 			return Degraded, strings.Join(d.Reasons, "; ")
 		}
 		return OK, ""

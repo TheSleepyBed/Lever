@@ -176,7 +176,7 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 	if e.runTask == nil && (e.Client == nil || (e.DSHAvailable != nil && !e.DSHAvailable())) {
 		return e.executeDirect(ctx, t, preset)
 	}
-	prompt := buildSubAgentPrompt(t, preset)
+	prompt := buildSubAgentPrompt(t, preset, e.WorkspaceDir)
 	stream := e.coalescerFor(t.ID)
 	defer stream.close()
 	run := e.runTask
@@ -343,7 +343,7 @@ func (e *ACPExecutor) executeDirect(ctx context.Context, t *storage.Task, preset
 			"在设置页填模型 API（base_url/model_name），或在环境检测页填 dsh 路径/下载 dsh"), nil
 	}
 	system := preset.SystemPrompt + "\n\n" + prompt.Get("subagent-direct.md")
-	user := subAgentUserText(t)
+	user := subAgentUserText(t, e.WorkspaceDir)
 	var raw string
 	var err error
 	if e.DirectChatStream != nil {
@@ -370,10 +370,11 @@ func (e *ACPExecutor) executeDirect(ctx context.Context, t *storage.Task, preset
 	return env, nil
 }
 
-func buildSubAgentPrompt(t *storage.Task, preset task.RolePreset) string {
+func buildSubAgentPrompt(t *storage.Task, preset task.RolePreset, workspace string) string {
 	return prompt.Render("subagent-task.md", map[string]string{
 		"role_prompt":   preset.SystemPrompt,
 		"tools":         strings.Join(preset.Tools, ", "),
+		"workspace":     workspace,
 		"objective":     t.Objective,
 		"context_block": contextBlock(t),
 	})
@@ -389,8 +390,8 @@ func contextBlock(t *storage.Task) string {
 // subAgentUserText is the direct-mode user turn: objective +
 // context + envelope contract (the role/direct prompts ride in
 // the system turn there).
-func subAgentUserText(t *storage.Task) string {
-	user := "任务目标：\n" + t.Objective + contextBlock(t)
+func subAgentUserText(t *storage.Task, workspace string) string {
+	user := "工作区绝对路径：" + workspace + "\n文件一律用绝对路径，不要猜相对路径的根。\n\n任务目标：\n" + t.Objective + contextBlock(t)
 	user += "\n完成后只输出一个 JSON 对象作为最终答复，不要输出其他文字：" +
 		`{"status":"ok|failed|needs_approval","summary":"一句话总结","artifacts":[],"next_hint":""}`
 	return user

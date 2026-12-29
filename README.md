@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
-Current release: **v0.30** — see [RELEASE_NOTES.md](RELEASE_NOTES.md).
+Current release: **v0.30** — see [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
 Lever lets a capability-limited local model complete complex work under strict
 resource limits, through reliable tool calling, task decomposition, state
@@ -23,8 +23,8 @@ This repository contains the full source code:
 - `templates/` — 13 built-in workflow templates (JSON recipes); templates
   needing extra capabilities (dsh, a non-bundled skill, SearXNG) say so
   in the first line of their description
-- `dsh/` — DeepSeek Harness integration (profile template, collaboration MCP)
-- `deploy/` — SearXNG deployment (Docker and native variants)
+- `server/` — collaboration MCP server, DeepSeek Harness profile template, deployment examples
+- `prompt/` and `skills/` — agent prompts and built-in skills, editable on disk
 - `docs/` — design and feature documents
 
 Prebuilt packages are published on the

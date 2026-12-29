@@ -755,6 +755,11 @@ func decideWithOutsideExempt(n state.Node, p Permissions, workspace string, exem
 			}
 		}
 		for _, ow := range overwrites {
+			// Workspace-internal paths need no approval (user
+			// rule): only overwrites outside the workspace card.
+			if workspace != "" && len(OutsidePaths(state.Node{Preset: n.Preset, Config: map[string]any{"path": ow}}, workspace)) == 0 {
+				continue
+			}
 			if !p.whitelistedIn(action, ow, workspace, true) {
 				return Decision{Allow: false, NeedApproval: true, Level: L2,
 					Reason: "覆盖已有文件需审批：" + ow}

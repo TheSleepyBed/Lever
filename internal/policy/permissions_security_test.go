@@ -74,8 +74,9 @@ func TestSensitiveAndScriptDestinations(t *testing.T) {
 	}
 }
 
-// P1-2: overwriting an existing file needs approval; a path rule
-// exempts, an action-only rule does not.
+// Workspace-internal paths need no approval (user rule, v0.30
+// patch): overwriting inside the workspace is allowed; outside
+// still cards once, then the remembered path rule exempts.
 func TestOverwriteNeedsApproval(t *testing.T) {
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("old"), 0o644); err != nil {
@@ -89,13 +90,22 @@ func TestOverwriteNeedsApproval(t *testing.T) {
 		fileNode("file_write", map[string]any{"path": "main.go", "content": "new", "overwrite": true}),
 		fileNode("file_move", map[string]any{"from": "a.txt", "to": "main.go", "overwrite": true}),
 		fileNode("file_copy", map[string]any{"from": "a.txt", "to": "main.go", "overwrite": true}),
+		fileNode("file_write", map[string]any{"path": filepath.Join(ws, "main.go"), "content": "new", "overwrite": true}),
 	} {
-		if d := DecideWithPermissionsInWorkspace(n, approval, ws); d.Allow || !d.NeedApproval {
-			t.Errorf("%s overwrite must need approval: %+v", n.Preset, d)
+		if d := DecideWithPermissionsInWorkspace(n, approval, ws); !d.Allow {
+			t.Errorf("%s workspace-internal overwrite must be allowed: %+v", n.Preset, d)
 		}
 	}
-	write := fileNode("file_write", map[string]any{"path": "main.go", "content": "new", "overwrite": true})
-	pathWL := Permissions{Mode: ModeApproval, Whitelist: []WhitelistRule{{Path: ws}}}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "main.go"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outNode := fileNode("file_write", map[string]any{"path": filepath.Join(outside, "main.go"), "content": "new", "overwrite": true})
+	if d := DecideWithPermissionsInWorkspace(outNode, approval, ws); d.Allow || !d.NeedApproval {
+		t.Errorf("outside overwrite must need approval once: %+v", d)
+	}
+	write := outNode
+	pathWL := Permissions{Mode: ModeApproval, Whitelist: []WhitelistRule{{Path: outside}}}
 	if d := DecideWithPermissionsInWorkspace(write, pathWL, ws); !d.Allow {
 		t.Errorf("path whitelist should exempt overwrite: %+v", d)
 	}

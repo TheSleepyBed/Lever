@@ -1,0 +1,41 @@
+# SearXNG native settings (no Docker, no Valkey) for lever.
+# Copy to /etc/searxng/settings.yml and replace secret_key with a real
+# random value (openssl rand -hex 32). Never commit the real value.
+use_default_settings: true
+
+general:
+  instance_name: "lever-search"
+  debug: false
+  enable_metrics: false
+
+search:
+  safe_search: 1
+  autocomplete: ""
+  default_lang: "zh-CN"
+  formats:
+    - json          # required by the Go client; html stays off (API-only)
+
+server:
+  secret_key: "CHANGE_ME_openssl_rand_hex_32"
+  limiter: false    # no Valkey on a 2c2g box; Bearer gate / SSH tunnel
+                    # is the protection instead. Never expose directly.
+  image_proxy: false
+  method: "GET"
+  default_http_headers:
+    X-Content-Type-Options: nosniff
+    X-Robots-Tag: noindex, nofollow
+    Referrer-Policy: no-referrer
+
+# No redis/valkey section: limiter is off, nothing connects to it.
+
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 8.0
+  pool_connections: 20
+  pool_maxsize: 10
+  enable_http2: true
+
+ui:
+  static_use_hash: true
+  default_theme: simple
+  query_in_title: false

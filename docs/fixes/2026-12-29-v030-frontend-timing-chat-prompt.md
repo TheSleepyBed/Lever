@@ -89,3 +89,10 @@ docs/fixes/2026-12-29-v030-node-param-validation.md。
 - 提示词瘦身去污染：主/子 prompt 只留骨干+方法，对用户态度
   （自然易懂专业）与对代码态度（先读后改/根因/自测）分开写；
   workflow-api-skill 6.1KB→3.1KB，main-agent 英文规则改中文骨干。
+- 路径规则（用户）：agent 拿到工作区绝对路径（子 agent prompt/
+  直连/对话中心注入），文件一律绝对路径；工作区内免批（含覆盖）；
+  工作区外绝对路径审批一次后自动记住 action+path，不再弹卡。
+- 目录归类（用户）：skills 正源 skills/workflow-api/SKILL.md
+  （删 prompt 副本+根指针），MCP 进 server/mcp/，dsh/deploy 进
+  server/，契约/API/Release 进 docs/，删 dsh/AGENTS 同步副本、
+  双份配置、启动脚本；相对路径锚定 exe 目录，双击 exe 即可。
