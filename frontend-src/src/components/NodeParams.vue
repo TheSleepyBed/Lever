@@ -20,8 +20,8 @@ const gate=computed(()=>{const c=props.node.config||{}
 /* Text drafts for structured fields (kv/list/tags/json): parsing on
    every keystroke would eat trailing newlines, so keep the raw text
    locally and write the parsed value into config. */
-const drafts=reactive({})
-function draftsClear(){for(const k of Object.keys(drafts))delete drafts[k]}
+const drafts=reactive({}),draftErrs=reactive({})
+function draftsClear(){for(const k of Object.keys(drafts))delete drafts[k];for(const k of Object.keys(draftErrs))delete draftErrs[k]}
 const isDraft=f=>['kv','kvlist','list','tags','json'].includes(f.kind)
 function draftText(f){
  if(drafts[f.k]!==undefined)return drafts[f.k]
@@ -30,7 +30,7 @@ function draftText(f){
  if(f.kind==='kvlist')return formatKV(v,{listValues:true})
  if(f.kind==='list')return Array.isArray(v)?v.join('\n'):String(v||'')
  if(f.kind==='tags')return Array.isArray(v)?v.join(', '):String(v||'')
- if(f.kind==='json')return v&&Object.keys(v).length?JSON.stringify(v,null,1):''
+ if(f.kind==='json')return v&&typeof v==='object'&&Object.keys(v).length?JSON.stringify(v,null,1):(v?String(v):'')
  return ''}
 function onDraft(f,text){
  drafts[f.k]=text
@@ -39,16 +39,26 @@ function onDraft(f,text){
  else if(f.kind==='kvlist')v=parseKV(text,{listValues:true})
  else if(f.kind==='list')v=text.split('\n').map(x=>x.trim()).filter(Boolean)
  else if(f.kind==='tags')v=text.split(/[,;，、\n]/).map(x=>x.trim()).filter(Boolean)
- else{try{v=text.trim()?JSON.parse(text):{}}catch(_){return} /* keep last good */
-  if(!v||typeof v!=='object'||Array.isArray(v))return}
+ else{try{v=text.trim()?JSON.parse(text):{}}catch(_){
+   draftErrs[f.k]='JSON 解析失败，未保存（仍是上次的值）';return}
+  if(!v||typeof v!=='object'||Array.isArray(v)){
+   draftErrs[f.k]='须是 JSON 对象，未保存';return}}
+ delete draftErrs[f.k]
  setFieldValue(props.node,f,v);emit('change',props.node)}
-function onValue(f,v){setFieldValue(props.node,f,v);if(!validateNodeParams(props.node).length)delete props.node.missingParams;emit('change',props.node)}
+function onValue(f,v){setFieldValue(props.node,f,v)
+ const text=JSON.stringify([props.node.name,props.node.objective,props.node.config,props.node.inputs||{}])
+ if(props.node.missingParams){
+  props.node.missingParams=props.node.missingParams.filter(m=>text.includes('{{param.'+m.name+'}}'))
+  if(!props.node.missingParams.length)delete props.node.missingParams}
+ emit('change',props.node)}
 /* Path picker: the backend only accepts workspace-relative paths and
    there is no workspace browse API, so picking a local file fills its
    name and the user prefixes the workspace directory. */
 function pickPath(f,ev){const file=ev.target.files?.[0];ev.target.value=''
  if(file)onValue(f,file.name)}
 const isLoop=computed(()=>['loop','condition_loop'].includes(props.node.type))
+const isPackage=computed(()=>props.node.type==='custom'&&
+ props.node.config?.custom_definition?.execution?.kind==='subgraph')
 /* Run timing lives ONLY in this params panel (never in the node
    card): live-ticking while running, settled duration after. */
 const nowMs=ref(Date.now());let tick=null
@@ -92,7 +102,7 @@ const runtime=computed(()=>{const n=props.node
 <template>
 <div class="nodeparams">
  <div v-if="!compact" class="runtime" :class="{live:runtime.running}">
-  <div class="row" style="justify-content:space-between;align-items:center">
+  <div class="row u-justify-between u-items-center">
    <b class="small">{{t('运行状态')}}</b>
    <span class="chip" :class="runtime.chip">{{t(runtime.label)}}</span></div>
   <div class="runtime-dur num">{{runtime.ms==null?'尚未运行':(runtime.running?'已运行 ':'耗时 ')+fmtDur(runtime.ms)}}</div>
@@ -126,13 +136,14 @@ const runtime=computed(()=>{const n=props.node
    :min="f.min" :max="f.max" :step="f.step||1" :value="getFieldValue(node,f)"
    @input="onValue(f,$event.target.value===''?undefined:+$event.target.value)">
   <div v-else-if="f.kind==='path'" class="row pathrow">
-   <input class="inp num" style="flex:1;min-width:0" :value="getFieldValue(node,f)||''"
+   <input class="inp num u-flex-1 u-minw-0" :value="getFieldValue(node,f)||''"
     :placeholder="f.ph" @input="onValue(f,$event.target.value)">
    <label class="btn sm pathpick">{{t('选择…')}}
     <input type="file" hidden @change="pickPath(f,$event)"></label></div>
   <textarea v-else-if="isDraft(f)" class="inp" :class="{num:f.mono||f.kind!=='list'}"
    :rows="f.rows||3" :placeholder="f.ph" :value="draftText(f)"
    @input="onDraft(f,$event.target.value)"></textarea>
+  <p v-if="isDraft(f)&&draftErrs[f.k]" class="small err">{{draftErrs[f.k]}}</p>
   <textarea v-else-if="f.kind==='textarea'" class="inp" :class="{num:f.mono}"
    :rows="f.rows||4" :placeholder="f.ph" :value="getFieldValue(node,f)||''"
    @input="onValue(f,$event.target.value)"></textarea>
@@ -141,6 +152,9 @@ const runtime=computed(()=>{const n=props.node
    :value="getFieldValue(node,f)||''" @input="onValue(f,$event.target.value)">
   <p v-if="f.help" class="muted small help">{{f.help}}</p>
  </div>
+ <div v-if="isPackage" class="field"><label>Package 内部</label>
+  <div class="row"><button class="btn sm" @click="emit('enter-subgraph',node)">进入二级工作流（双击节点也可）</button></div>
+  <p class="muted small help">内部 {{node.config.custom_definition.execution.workflow?.nodes?.length||0}} 个节点 · 对外只露端口与参数表，内部细节隐藏</p></div>
  <div v-if="isLoop" class="field"><label>{{t('子图')}}</label>
   <div class="row"><button class="btn sm" @click="emit('enter-subgraph',node)">进入子图编辑（双击节点也可）</button>
   <button class="btn sm" @click="emit('export-subgraph',node)">导出子图配方</button></div>
@@ -158,36 +172,36 @@ const runtime=computed(()=>{const n=props.node
    <span class="switch"><input type="checkbox" v-model="node.exposed"><i></i></span>
    <span class="exposetext">在表单运行中暴露此节点参数
     <span class="muted">{{node.exposed?'（开：表单里可改）':'（关：表单里不显示）'}}</span></span></label>
-  <div style="margin-top:14px"><button class="btn sm" @click="emit('delete',node)">删除节点</button></div>
+  <div class="u-mt-14"><button class="btn sm" @click="emit('delete',node)">删除节点</button></div>
  </template>
 </div>
 </template>
 <style scoped>
-.nodeparams .field{margin-bottom:12px}
-.nodeparams label{display:block;font-size:12.5px;font-weight:650;margin-bottom:5px}
-.nodeparams .req{color:var(--err,#c0392b)}
-.nodeparams .help{margin:5px 0 0;line-height:1.45}
-.nodeparams .switchrow{display:flex;align-items:center;gap:8px}
-.nodeparams .pathrow{display:flex;gap:6px;align-items:center}
+.nodeparams .field{margin-bottom:var(--sp-12)}
+.nodeparams label{display:block;font-size:var(--text-12-5);font-weight:650;margin-bottom:var(--sp-5)}
+.nodeparams .req{color:var(--err)}
+.nodeparams .help{margin:var(--sp-5) var(--sp-0) var(--sp-0);line-height:1.45}
+.nodeparams .switchrow{display:flex;align-items:center;gap:var(--sp-8)}
+.nodeparams .pathrow{display:flex;gap:var(--sp-6);align-items:center}
 .nodeparams .pathpick{cursor:pointer;flex:none}
-.nodeparams .ports{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 8px}
-.nodeparams .pdot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:5px}
-.nodeparams .err{color:var(--err,#c0392b);margin:3px 0}
-.runtime{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:14px;
+.nodeparams .ports{display:flex;flex-wrap:wrap;gap:var(--sp-6);margin:var(--sp-4) var(--sp-0) var(--sp-8)}
+.nodeparams .pdot{width:8px;height:8px;border-radius:var(--radius-round);display:inline-block;margin-right:var(--sp-5)}
+.nodeparams .err{color:var(--err);margin:var(--sp-3) var(--sp-0)}
+.runtime{border:1px solid var(--line);border-radius:var(--radius-12);padding:var(--sp-10) var(--sp-12);margin-bottom:var(--sp-14);
  background:color-mix(in srgb,var(--surface) 82%,transparent)}
-.runtime.live{border-color:color-mix(in srgb,var(--accent) 45%,#fff);
- box-shadow:0 0 16px color-mix(in srgb,var(--accent) 30%,#fff)}
-.runtime-dur{font-size:19px;font-weight:750;margin:5px 0 2px;letter-spacing:.01em}
-.failbox{border:1px solid color-mix(in srgb,var(--err,#d92d20) 55%,#fff);border-radius:12px;
- padding:10px 12px;margin-bottom:14px;
- background:color-mix(in srgb,var(--err,#d92d20) 7%,var(--surface))}
-.failhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--err,#d92d20)}
+.runtime.live{border-color:color-mix(in srgb,var(--accent) 45%,var(--white));
+ box-shadow:var(--shadow-runtime-live)}
+.runtime-dur{font-size:var(--text-19);font-weight:750;margin:var(--sp-5) var(--sp-0) var(--sp-2);letter-spacing:.01em}
+.failbox{border:1px solid color-mix(in srgb,var(--err) 55%,var(--white));border-radius:var(--radius-12);
+ padding:var(--sp-10) var(--sp-12);margin-bottom:var(--sp-14);
+ background:color-mix(in srgb,var(--err) 7%,var(--surface))}
+.failhead{display:flex;align-items:center;gap:var(--sp-8);flex-wrap:wrap;color:var(--err)}
 .failcode{user-select:all;word-break:break-all}
-.failmsg{margin:7px 0 0;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
-.failhint{margin:6px 0 0;line-height:1.5}
+.failmsg{margin:var(--sp-7) var(--sp-0) var(--sp-0);font-size:var(--text-13);line-height:1.55;white-space:pre-wrap;word-break:break-word}
+.failhint{margin:var(--sp-6) var(--sp-0) var(--sp-0);line-height:1.5}
 /* Expose switch row: explicit flex (the generic label{display:block}
    above otherwise wins over .row and the text overlaps the switch). */
-.nodeparams .exposerow{display:flex;align-items:center;gap:10px;margin-top:12px;
+.nodeparams .exposerow{display:flex;align-items:center;gap:var(--sp-10);margin-top:var(--sp-12);
  cursor:pointer;font-weight:600;line-height:1.4}
 .nodeparams .exposerow .switch{flex:none;display:inline-block}
 .nodeparams .exposetext{flex:1;min-width:0}

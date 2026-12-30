@@ -6,19 +6,22 @@
    result is reported back with a structured snapshot. Whitelist
    actions only — the server rejects anything else, and this bridge
    never evals or clicks arbitrary selectors. */
+import {api,openEvents} from './api.js'
+import {SESSION_KEYS,sessionGet,sessionGetJSON,sessionSet,sessionSetJSON} from './storage.js'
+
 const VIEWS = ['chat', 'canvas', 'tasks', 'approvals', 'memory', 'knowledge',
   'diag', 'settings', 'skills', 'browser', 'env', 'system']
 
-let clientId = sessionStorage.getItem('pa-agent-ui-client')
+let clientId = sessionGet(SESSION_KEYS.agentUiClient)
 if (!clientId) {
   clientId = 'tab-' + Math.random().toString(36).slice(2, 10)
-  sessionStorage.setItem('pa-agent-ui-client', clientId)
+  sessionSet(SESSION_KEYS.agentUiClient, clientId)
 }
-const executed = new Set(JSON.parse(sessionStorage.getItem('pa-agent-ui-done') || '[]'))
+const executed = new Set(sessionGetJSON(SESSION_KEYS.agentUiDone, []) || [])
 function markExecuted(id) {
   if (!id) return
   executed.add(id)
-  sessionStorage.setItem('pa-agent-ui-done', JSON.stringify([...executed].slice(-50)))
+  sessionSetJSON(SESSION_KEYS.agentUiDone, [...executed].slice(-50))
 }
 
 const visibleText = els => [...els]
@@ -44,11 +47,11 @@ export function agentUiSnapshot() {
 
 async function report(body) {
   try {
-    const r = await fetch('/api/agent-ui/report', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const r = await api('/api/agent-ui/report', {
+      method: 'POST', notify: false,
       body: JSON.stringify({ client_id: clientId, ...body }),
     })
-    return r.ok ? await r.json() : null
+    return r.ok ? r.data : null
   } catch { return null }
 }
 
@@ -104,7 +107,7 @@ async function executeInner(cmd) {
 
 let es = null
 function connect() {
-  try { es = new EventSource('/api/events') } catch { return setTimeout(connect, 5000) }
+  try { es = openEvents() } catch { return setTimeout(connect, 5000) }
   es.onmessage = ev => {
     try {
       const e = JSON.parse(ev.data)

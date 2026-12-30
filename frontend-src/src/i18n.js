@@ -2,9 +2,10 @@
 // English string when lang=en and a translation exists, otherwise
 // falls back to the Chinese original (never blank).
 import {ref} from 'vue'
+import {STORAGE_KEYS,storageGet,storageSet} from './storage.js'
 const params=new URLSearchParams(location.search)
-export const lang=ref(params.get('lang')||localStorage.getItem('pa-lang')||'zh')
-export function setLang(l){lang.value=l==='en'?'en':'zh';localStorage.setItem('pa-lang',lang.value);
+export const lang=ref(params.get('lang')||storageGet(STORAGE_KEYS.lang)||'zh')
+export function setLang(l){lang.value=l==='en'?'en':'zh';storageSet(STORAGE_KEYS.lang,lang.value);
  document.documentElement.lang=lang.value==='en'?'en':'zh-CN'}
 setLang(lang.value)
 export const EN={
