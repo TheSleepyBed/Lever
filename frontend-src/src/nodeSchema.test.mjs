@@ -32,7 +32,8 @@ test('legacy objective-as-param nodes migrate into config',()=>{
  assert.equal(doc.config.source,undefined)
  assert.equal(doc.objective,'')
  const code=normalizeNodeParams({type:'code',preset:'shell',objective:'print(1)',config:{}})
- assert.equal(code.preset,'python')
+ assert.equal(code.preset,'shell') /* not silently rewritten to python */
+ assert.ok(validateNodeParams(code).some(e=>e.includes('不支持')))
  assert.equal(code.config.code,'print(1)')
  const llm=normalizeNodeParams({type:'llm',preset:'coder',objective:'改代码',config:{}})
  assert.equal(llm.preset,'accurate')
@@ -88,3 +89,22 @@ test('custom node fields and ports come from its definition',()=>{
  assert.deepEqual(visibleFields(n).slice(1).map(f=>f.k),['inputs.topic','inputs.count'])
  assert.deepEqual(portsFor(n).outputs.map(p=>p.id),['result','raw'])
  assert.equal(n.objective,'描述')})
+
+test('validate: number range, param placeholder, search query optional',()=>{
+ const b=defaultNode('browser');b.preset='snapshot';b.config.offset=-1
+ assert.ok(validateNodeParams(b).some(e=>e.includes('不能小于')))
+ const s=defaultNode('search');s.config.query=''
+ assert.ok(!validateNodeParams(s).some(e=>e.includes('搜索词')))
+ const l=defaultNode('llm');l.objective='处理 {{param.topic}}'
+ assert.ok(validateNodeParams(l).some(e=>e.includes('{{param.topic}} 未填')))})
+
+test('canvas schema projects to the committed contract snapshot',async()=>{
+ /* Lock with the backend declarative schema
+    (internal/workflow/workflow/schema.go): this side asserts
+    nodeSchema.js == snapshot, the Go contract test asserts
+    backend == snapshot. Regenerate after an intentional change:
+    node scripts/dump-node-schema.mjs, then update schema.go. */
+ const {readFileSync}=await import('node:fs')
+ const {projectNodeSchema}=await import('../../scripts/dump-node-schema.mjs')
+ const snap=JSON.parse(readFileSync(new URL('./nodeSchema.snapshot.json',import.meta.url),'utf8'))
+ assert.deepEqual(projectNodeSchema(),snap)})

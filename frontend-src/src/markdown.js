@@ -17,7 +17,7 @@ function inline(s){
  s=s.replace(/__([^_]+)__/g,'<strong>$1</strong>')
  s=s.replace(/(^|[^*])\*([^*\n]+)\*/g,'$1<em>$2</em>')
  s=s.replace(/~~([^~]+)~~/g,'<del>$1</del>')
- s=s.replace(/\u0001(\d+)\u0001/g,(m,i)=>`<code>${codes[+i]}</code>`)
+ s=s.replace(/\u0001(\d+)\u0001/g,(m,i)=>codes[+i]!==undefined?`<code>${codes[+i]}</code>`:'')
  return s}
 export function prettyJsonText(src){
  const t=String(src??'').trim()
@@ -42,14 +42,21 @@ export function humanizeText(src){
   parts.push('```json\n'+pretty+'\n```')
   return parts.join('\n\n')}
  return '```json\n'+pretty+'\n```'}
+const mdCache=new Map()
 export function renderMd(src){
+ const key=String(src??'')
+ const hit=mdCache.get(key);if(hit!==undefined)return hit
+ const html=renderMdUncached(key)
+ if(mdCache.size>300)mdCache.clear()
+ mdCache.set(key,html);return html}
+function renderMdUncached(src){
  const maths=[]
  const stash=(tex,display)=>{let html
   try{html=katex.renderToString(tex,{displayMode:display,trust:false,throwOnError:false})}
   catch(e){html='<code>'+esc(tex)+'</code>'}
   maths.push(display?`<div class="math-block">${html}</div>`:html)
   return '\u0002'+(maths.length-1)+'\u0002'}
- let text=humanizeText(src)
+ let text=humanizeText(src).replace(/[\u0001\u0002]/g,'') /* user text must not forge stash sentinels */
  text=text.replace(/\$\$([\s\S]+?)\$\$/g,(m,t)=>stash(t.trim(),true))
  text=text.replace(/(^|[^\\$])\$([^$\n]+?)\$/g,(m,p,t)=>
   /^\s|\s$/.test(t)?m:p+stash(t,false))
@@ -80,7 +87,7 @@ export function renderMd(src){
   closeQuote()
   const aligns=raw.includes('|')?isSep(lines[li+1]):null
   if(aligns){closeList();const head=splitRow(raw),n=Math.max(head.length,aligns.length)
-   const cell=(tag,c,i)=>`<${tag}${aligns[i]&&aligns[i]!=='left'?` style="text-align:${aligns[i]}"`:''}>${inline(c??'')}</${tag}>`
+   const cell=(tag,c,i)=>`<${tag}${aligns[i]&&aligns[i]!=='left'?` class="u-align-${aligns[i]}"`:''}>${inline(c??'')}</${tag}>`
    let html='<div class="mdtable"><table><thead><tr>'
    for(let i=0;i<n;i++)html+=cell('th',head[i],i)
    html+='</tr></thead><tbody>';li+=2
@@ -99,4 +106,4 @@ export function renderMd(src){
   out.push(`<p>${inline(raw)}</p>`)}
  if(code!==null)out.push(codeBlock(code,codeLang))
  closeList();closeQuote()
- return out.join('\n').replace(/\u0002(\d+)\u0002/g,(m,i)=>maths[+i])}
+ return out.join('\n').replace(/\u0002(\d+)\u0002/g,(m,i)=>maths[+i]??'')}

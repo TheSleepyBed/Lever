@@ -1,5 +1,6 @@
 import {createApp} from 'vue'
 import App from './App.vue'
+import './tokens.css'
 import './style.css'
 import './katex.css'
 import {startAgentUiBridge} from './agentUi.js'

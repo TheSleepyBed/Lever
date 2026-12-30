@@ -1,0 +1,1239 @@
+{
+ "roles": [
+  "researcher",
+  "analyst",
+  "coder",
+  "reviewer",
+  "planner",
+  "operator",
+  "writer"
+ ],
+ "types": {
+  "llm": {
+   "default_preset": "accurate",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "accurate",
+      "fast",
+      "long"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "role",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "researcher",
+      "analyst",
+      "coder",
+      "reviewer",
+      "planner",
+      "operator",
+      "writer"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "objective",
+     "kind": "textarea",
+     "store": "objective",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "tool": {
+   "default_preset": "file_list",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "file_list",
+      "file_read",
+      "run_command",
+      "shell"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "path",
+     "kind": "path",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "path",
+     "kind": "path",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "max_bytes",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    },
+    {
+     "key": "program",
+     "kind": "text",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "args",
+     "kind": "list",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "script",
+     "kind": "textarea",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "dir",
+     "kind": "path",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "skill": {
+   "default_preset": "",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "text",
+     "store": "preset",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "role",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "researcher",
+      "analyst",
+      "coder",
+      "reviewer",
+      "planner",
+      "operator",
+      "writer"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "objective",
+     "kind": "textarea",
+     "store": "objective",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "mcp": {
+   "default_preset": "",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "text",
+     "store": "preset",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "tool",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "args",
+     "kind": "json",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "search": {
+   "default_preset": "web_search",
+   "fields": [
+    {
+     "key": "query",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "language",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "",
+      "zh-CN",
+      "en"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "time_range",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "",
+      "day",
+      "week",
+      "month",
+      "year"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "categories",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "fetch": {
+   "default_preset": "fetch_url",
+   "fields": [
+    {
+     "key": "url",
+     "kind": "url",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "urls",
+     "kind": "list",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "browser": {
+   "default_preset": "open_page",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "open_page",
+      "snapshot",
+      "act"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "url",
+     "kind": "url",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "offset",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    },
+    {
+     "key": "limit",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    },
+    {
+     "key": "action",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "navigate",
+      "snapshot",
+      "click",
+      "type",
+      "press",
+      "scroll",
+      "wait",
+      "screenshot",
+      "source",
+      "mouse",
+      "screenshot_grid"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "args.url",
+     "kind": "url",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "args.ref",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    },
+    {
+     "key": "args.text",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "args.key",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "args.dy",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "args.selector",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "args",
+     "kind": "json",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "approval": {
+   "default_preset": "approve",
+   "fields": [
+    {
+     "key": "title",
+     "kind": "text",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "detail",
+     "kind": "textarea",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "scope",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "files",
+     "kind": "list",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "commands",
+     "kind": "list",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "memory": {
+   "default_preset": "memory_read",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "memory_read",
+      "memory_propose"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "query",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "path",
+     "kind": "path",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "key",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "content",
+     "kind": "textarea",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "file": {
+   "default_preset": "file_list",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "file_list",
+      "file_read",
+      "file_write",
+      "file_move",
+      "file_copy",
+      "file_walk",
+      "file_trash"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "path",
+     "kind": "path",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "path",
+     "kind": "path",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "content",
+     "kind": "textarea",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "from",
+     "kind": "path",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "to",
+     "kind": "path",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "overwrite",
+     "kind": "switch",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "max_bytes",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    },
+    {
+     "key": "max_entries",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    }
+   ]
+  },
+  "timer": {
+   "default_preset": "delay",
+   "fields": [
+    {
+     "key": "delay_seconds",
+     "kind": "number",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": 0,
+     "max": null
+    }
+   ]
+  },
+  "schedule": {
+   "default_preset": "cron",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "cron",
+      "at_time"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "cron",
+     "kind": "text",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "at",
+     "kind": "text",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "prompt": {
+   "default_preset": "prompt",
+   "fields": [
+    {
+     "key": "prompt",
+     "kind": "textarea",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "loop": {
+   "default_preset": "count",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "count",
+      "each"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "count",
+     "kind": "number",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": 1,
+     "max": 100
+    },
+    {
+     "key": "items",
+     "kind": "list",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "extensions",
+     "kind": "tags",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "batch_size",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 1,
+     "max": null
+    }
+   ]
+  },
+  "condition_loop": {
+   "default_preset": "until",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "until",
+      "while"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "op",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "contains",
+      "not_contains",
+      "equals",
+      "gt",
+      "lt",
+      "gte",
+      "lte",
+      "status_ok"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "arg",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "max_iterations",
+     "kind": "number",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": 1,
+     "max": 100
+    }
+   ]
+  },
+  "knowledge": {
+   "default_preset": "search",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "search",
+      "read",
+      "write_candidate"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "query",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "top_k",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 1,
+     "max": 50
+    },
+    {
+     "key": "id",
+     "kind": "text",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "title",
+     "kind": "text",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "content",
+     "kind": "textarea",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "category",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "tags",
+     "kind": "tags",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "condition": {
+   "default_preset": "if_else",
+   "fields": [
+    {
+     "key": "op",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "contains",
+      "not_contains",
+      "equals",
+      "gt",
+      "lt",
+      "gte",
+      "lte",
+      "status_ok"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "arg",
+     "kind": "text",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "text",
+     "kind": "textarea",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "classifier": {
+   "default_preset": "classify",
+   "fields": [
+    {
+     "key": "categories",
+     "kind": "tags",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "rules",
+     "kind": "kvlist",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "use_model",
+     "kind": "switch",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "text",
+     "kind": "textarea",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "code": {
+   "default_preset": "python",
+   "fields": [
+    {
+     "key": "preset",
+     "kind": "select",
+     "store": "preset",
+     "required": false,
+     "options": [
+      "python",
+      "javascript"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "code",
+     "kind": "textarea",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "timeout_ms",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    }
+   ]
+  },
+  "template": {
+   "default_preset": "render",
+   "fields": [
+    {
+     "key": "template",
+     "kind": "textarea",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "variables",
+     "kind": "kv",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "aggregator": {
+   "default_preset": "aggregate",
+   "fields": [
+    {
+     "key": "mode",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "",
+      "concat_items"
+     ],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "assigner": {
+   "default_preset": "assign",
+   "fields": [
+    {
+     "key": "assignments",
+     "kind": "kv",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "extractor": {
+   "default_preset": "extract",
+   "fields": [
+    {
+     "key": "fields",
+     "kind": "tags",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "patterns",
+     "kind": "kv",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "use_model",
+     "kind": "switch",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "text",
+     "kind": "textarea",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "doc_extract": {
+   "default_preset": "extract",
+   "fields": [
+    {
+     "key": "path",
+     "kind": "path",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "http": {
+   "default_preset": "request",
+   "fields": [
+    {
+     "key": "method",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "HEAD"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "url",
+     "kind": "url",
+     "store": "",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "headers",
+     "kind": "kv",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "body",
+     "kind": "textarea",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "timeout_ms",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    },
+    {
+     "key": "allow_private",
+     "kind": "switch",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "start": {
+   "default_preset": "start",
+   "fields": [
+    {
+     "key": "variables",
+     "kind": "kv",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "end": {
+   "default_preset": "end",
+   "fields": [
+    {
+     "key": "output_keys",
+     "kind": "tags",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    }
+   ]
+  },
+  "dispatch": {
+   "default_preset": "dispatch",
+   "fields": [
+    {
+     "key": "objective",
+     "kind": "textarea",
+     "store": "objective",
+     "required": true,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "role",
+     "kind": "select",
+     "store": "",
+     "required": false,
+     "options": [
+      "researcher",
+      "analyst",
+      "coder",
+      "reviewer",
+      "planner",
+      "operator",
+      "writer"
+     ],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "context",
+     "kind": "textarea",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "title",
+     "kind": "text",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": null,
+     "max": null
+    },
+    {
+     "key": "timeout_ms",
+     "kind": "number",
+     "store": "",
+     "required": false,
+     "options": [],
+     "min": 0,
+     "max": null
+    }
+   ]
+  }
+ }
+}

@@ -1,44 +1,50 @@
+/* Colours are design tokens (src/tokens.css); JS holds var()
+   references, applied through style bindings. Exception:
+   CUSTOM_NODE_COLOR is persisted in custom-node definitions
+   and fed to <input type="color">, so it stays a hex string
+   mirroring --cat-custom. */
+export const CUSTOM_NODE_COLOR="#38bdf8";
 export const NODE_TYPES={
- llm:{label:"LLM 推理",color:"#7b4fd0",out:"envelope",inn:"text"},
- tool:{label:"工具直调",color:"#1f9d63",out:"tool",inn:"text"},
- skill:{label:"Skill",color:"#0e9594",out:"envelope",inn:"text"},
- mcp:{label:"MCP 工具",color:"#5b5bd6",out:"tool",inn:"text"},
- search:{label:"联网搜索",color:"#2f6fd0",out:"text",inn:"text"},
- fetch:{label:"网页抓取",color:"#3a86c8",out:"text",inn:"text"},
- browser:{label:"极简浏览器",color:"#b0529e",out:"text",inn:"text"},
- approval:{label:"人工审批",color:"#c9a100",out:"approval",inn:"envelope"},
- memory:{label:"记忆读写",color:"#8a6d3b",out:"text",inn:"envelope"},
- file:{label:"文件产物",color:"#d97a1f",out:"file",inn:"envelope"},
- timer:{label:"定时器",color:"#0e7c86",out:"envelope",inn:"envelope"},
- schedule:{label:"定时任务",color:"#5b5bd6",out:"envelope",inn:"envelope"},
- prompt:{label:"Prompt",color:"#c2185b",out:"text",inn:"text"},
- loop:{label:"循环容器",color:"#00838f",out:"envelope",inn:"envelope"},
- condition_loop:{label:"条件循环",color:"#6a1b9a",out:"envelope",inn:"envelope"},
- knowledge:{label:"知识检索",color:"#2e7d5b",out:"text",inn:"text"},
- condition:{label:"条件分支",color:"#ad6800",out:"envelope",inn:"envelope"},
- classifier:{label:"问题分类器",color:"#7b1fa2",out:"text",inn:"text"},
- code:{label:"代码执行",color:"#37474f",out:"text",inn:"text"},
- template:{label:"模板转换",color:"#00897b",out:"text",inn:"text"},
- aggregator:{label:"变量聚合",color:"#5d4037",out:"text",inn:"text"},
- assigner:{label:"变量赋值",color:"#6d4c41",out:"envelope",inn:"envelope"},
- extractor:{label:"参数提取器",color:"#8e24aa",out:"text",inn:"text"},
- doc_extract:{label:"文档提取器",color:"#ef6c00",out:"text",inn:"file"},
- http:{label:"HTTP 请求",color:"#1565c0",out:"text",inn:"text"},
- start:{label:"开始",color:"#2e7d32",out:"envelope",inn:"envelope"},
- end:{label:"结束",color:"#c62828",out:"envelope",inn:"envelope"},
- dispatch:{label:"派发子 Agent",color:"#4527a0",out:"envelope",inn:"text"},
- custom:{label:"自定义节点",color:"#00897b",out:"envelope",inn:"envelope"}};
+ llm:{label:"LLM 推理",desc:"调用模型推理/生成文本",color:"var(--node-llm)",out:"envelope",inn:"text"},
+ tool:{label:"工具直调",desc:"直接调用一个工具",color:"var(--node-tool)",out:"tool",inn:"text"},
+ skill:{label:"Skill",desc:"运行已批准的 Skill",color:"var(--node-skill)",out:"envelope",inn:"text"},
+ mcp:{label:"MCP 工具",desc:"调用 MCP 服务器工具",color:"var(--node-mcp)",out:"tool",inn:"text"},
+ search:{label:"联网搜索",desc:"联网搜索资料",color:"var(--node-search)",out:"text",inn:"text"},
+ fetch:{label:"网页抓取",desc:"抓取网页正文",color:"var(--node-fetch)",out:"text",inn:"text"},
+ browser:{label:"极简浏览器",desc:"用极简浏览器打开/操作网页",color:"var(--node-browser)",out:"text",inn:"text"},
+ approval:{label:"人工审批",desc:"暂停等人工批准后继续",color:"var(--node-approval)",out:"approval",inn:"envelope"},
+ memory:{label:"记忆读写",desc:"读写长期记忆",color:"var(--node-memory)",out:"text",inn:"envelope"},
+ file:{label:"文件产物",desc:"生成或整理文件产物",color:"var(--node-file)",out:"file",inn:"envelope"},
+ timer:{label:"定时器",desc:"等待一段时间",color:"var(--node-timer)",out:"envelope",inn:"envelope"},
+ schedule:{label:"定时任务",desc:"按计划定时触发",color:"var(--node-schedule)",out:"envelope",inn:"envelope"},
+ prompt:{label:"Prompt",desc:"固定提示词/文本模板",color:"var(--node-prompt)",out:"text",inn:"text"},
+ loop:{label:"循环容器",desc:"循环执行子图",color:"var(--node-loop)",out:"envelope",inn:"envelope"},
+ condition_loop:{label:"条件循环",desc:"条件成立时重复子图",color:"var(--node-condition_loop)",out:"envelope",inn:"envelope"},
+ knowledge:{label:"知识检索",desc:"检索知识库文档",color:"var(--node-knowledge)",out:"text",inn:"text"},
+ condition:{label:"条件分支",desc:"按条件走真/假分支",color:"var(--node-condition)",out:"envelope",inn:"envelope"},
+ classifier:{label:"问题分类器",desc:"把输入分类到不同出口",color:"var(--node-classifier)",out:"text",inn:"text"},
+ code:{label:"代码执行",desc:"执行一段代码",color:"var(--node-code)",out:"text",inn:"text"},
+ template:{label:"模板转换",desc:"模板拼接转换文本",color:"var(--node-template)",out:"text",inn:"text"},
+ aggregator:{label:"变量聚合",desc:"聚合多个上游变量",color:"var(--node-aggregator)",out:"text",inn:"text"},
+ assigner:{label:"变量赋值",desc:"给变量赋值",color:"var(--node-assigner)",out:"envelope",inn:"envelope"},
+ extractor:{label:"参数提取器",desc:"从文本提取结构化参数",color:"var(--node-extractor)",out:"text",inn:"text"},
+ doc_extract:{label:"文档提取器",desc:"提取文档文本",color:"var(--node-doc_extract)",out:"text",inn:"file"},
+ http:{label:"HTTP 请求",desc:"发送 HTTP 请求",color:"var(--node-http)",out:"text",inn:"text"},
+ start:{label:"开始",desc:"工作流入口",color:"var(--node-start)",out:"envelope",inn:"envelope"},
+ end:{label:"结束",desc:"工作流出口",color:"var(--node-end)",out:"envelope",inn:"envelope"},
+ dispatch:{label:"派发子 Agent",desc:"派发子 Agent 执行任务",color:"var(--node-dispatch)",out:"envelope",inn:"text"},
+ custom:{label:"自定义节点",desc:"你定义的自定义节点",color:"var(--node-custom)",out:"envelope",inn:"envelope"}};
 export const NODE_CATEGORIES=[
- {id:"trigger",label:"触发",types:["start","schedule","timer"]},
- {id:"reasoning",label:"推理",types:["llm","dispatch","classifier","extractor","prompt"]},
- {id:"control",label:"控制流",types:["condition","loop","condition_loop","approval","end"]},
- {id:"data",label:"数据处理",types:["template","aggregator","assigner","doc_extract"]},
- {id:"execution",label:"执行",types:["tool","code","http","browser","skill","mcp","search","fetch"]},
- {id:"storage",label:"存储",types:["knowledge","memory","file"]},
+ {id:"trigger",label:"触发",color:"var(--cat-trigger)",types:["start","schedule","timer"]},
+ {id:"reasoning",label:"推理",color:"var(--cat-reasoning)",types:["llm","dispatch","classifier","extractor","prompt"]},
+ {id:"control",label:"控制流",color:"var(--cat-control)",types:["condition","loop","condition_loop","approval","end"]},
+ {id:"data",label:"数据处理",color:"var(--cat-data)",types:["template","aggregator","assigner","doc_extract"]},
+ {id:"execution",label:"执行",color:"var(--cat-execution)",types:["tool","code","http","browser","skill","mcp","search","fetch"]},
+ {id:"storage",label:"存储",color:"var(--cat-storage)",types:["knowledge","memory","file"]},
  /* custom: types is a placeholder; the picker lists registered
     definitions from GET /api/custom-nodes instead. */
- {id:"custom",label:"自定义",types:["custom"]}];
-export const PORT_COLOR={envelope:"#7b4fd0",text:"#2f6fd0",image:"#e91e63",file:"#d97a1f",url:"#0097a7",json:"#5e35b1",code:"#37474f",approval:"#c9a100",tool:"#1f9d63"};
+ {id:"custom",label:"自定义",color:"var(--cat-custom)",types:["custom"]}];
+export const PORT_COLOR={envelope:"var(--port-envelope)",text:"var(--port-text)",image:"var(--port-image)",file:"var(--port-file)",url:"var(--port-url)",json:"var(--port-json)",code:"var(--port-code)",approval:"var(--port-approval)",tool:"var(--port-tool)"};
 export const PORT_LABEL={envelope:"信封",text:"文本",image:"图片",file:"文件",url:"URL",json:"JSON",code:"代码",approval:"审批",tool:"工具结果"};
 /* Port caption shown once: typed ports are already named by their
    type (label === PORT_LABEL[kind]), so appending the type again
@@ -105,14 +111,9 @@ export const TASK_ST={queued:["排队中","info"],pending:["待运行","info"],r
  waiting_approval:["等审批","warn"],awaiting_approval:["等审批","warn"],needs_approval:["等审批","warn"],
  completed:["已完成","ok"],succeeded:["已完成","ok"],ok:["已完成","ok"],
  failed:["失败","err"],skipped:["已跳过",""],cancelled:["已取消",""],unknown:["待确认","err"]};
-export async function api(path,opts={}){
- let r
- try{r=await fetch(path,{headers:{"Content-Type":"application/json"},...opts})}
- catch(e){if(e?.name!=='AbortError')
-   dispatchEvent(new CustomEvent('lever:backend-down'));throw e}
- dispatchEvent(new CustomEvent('lever:backend-up'))
- let data=null;try{data=await r.json()}catch(e){}
- return{ok:r.ok,status:r.status,data};}
+/* Backend requests live in api.js (single client: cookie auth,
+   normalised errors, unified timeout). lib.js keeps node/port
+   metadata, demo data and recipe parsing only. */
 export const asList=(d,k)=>Array.isArray(d)?d:(d&&Array.isArray(d[k])?d[k]:(d&&Array.isArray(d.items)?d.items:null));
 export const DEMO={
  workflowName:"探索→改码→验证.json",
@@ -251,7 +252,7 @@ export function parseRecipeLocal(text){
   const srcType=nodes.find(n=>n.id===from)?.type
   const branch=(srcType==='condition'||srcType==='classifier')
    ?(e.branch||e.source_port||(e.sourceHandle&&e.sourceHandle!=='out'?e.sourceHandle:'')):''
-  const key=from+'→'+to+'→'+branch
+  const key=from+'→'+to+'→'+branch+'→'+(e.kind||'')+'→'+(e.sourceHandle||'')+'→'+(e.targetHandle||'')
   if(seen.has(key)){warnings.push('重复连线 '+from+'→'+to+' 已忽略');continue}
   seen.add(key);edges.push({from,to,kind:e.kind||'',
    ...(branch?{branch,source_port:branch}:{}),

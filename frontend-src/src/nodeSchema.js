@@ -52,7 +52,7 @@ export const NODE_FIELDS={
    ph:'已批准并启用的 MCP 服务名'},
   {k:'tool',label:'工具名 tool（留空只列工具）',kind:'text',mono:1,ph:'如 search / read_file'},
   {k:'args',label:'工具参数 args（JSON 对象）',kind:'json',rows:4,mono:1,ph:'{"query": "..."}'}],
- search:[{k:'query',label:'搜索词 query',kind:'text',req:1,ph:'留空则用上游输入作搜索词'},
+ search:[{k:'query',label:'搜索词 query',kind:'text',ph:'留空则用上游输入作搜索词'},
   {k:'language',label:'语言 language',kind:'select',
    options:[['','不限'],['zh-CN','zh-CN 中文'],['en','en 英文']]},
   {k:'time_range',label:'时间范围 time_range',kind:'select',
@@ -307,7 +307,7 @@ export function normalizeNodeParams(n){
    if(typeof c.rules==='string')c.rules=parseKV(c.rules,{listValues:true})
    delete c.instruction;delete c.branch;delete c.branches;break
   case 'code':if(c.language&&!n.preset)n.preset=c.language
-   if(n.preset==='shell')n.preset='python';delete c.language
+   if(n.preset==='shell')c._unsupported_language='shell';delete c.language
    if(!c.code&&obj)c.code=obj;break
   case 'template':if(!c.template&&obj)c.template=obj
    if(typeof c.variables==='string')c.variables=parseKV(c.variables,{jsonValues:true});break
@@ -338,7 +338,8 @@ export function normalizeNodeParams(n){
   if(c[k]===undefined)c[k]=JSON.parse(JSON.stringify(v))
  const fields=NODE_FIELDS[n.type]||[]
  const presetField=fields.find(f=>f.store==='preset'&&f.kind==='select')
- if(presetField&&!presetField.options.some(([v])=>v===n.preset))
+ if(presetField&&!presetField.options.some(([v])=>v===n.preset)
+   &&!c._unsupported_language)
   n.preset=DEFAULT_PRESET[n.type]||presetField.options[0][0]
  if(!presetField&&!n.preset)n.preset=DEFAULT_PRESET[n.type]||''
  if(n.type==='condition')c.expression=composeExpression(c.op,c.arg)
@@ -364,10 +365,11 @@ export function portsFor(n){
   out=(cats.length?cats:['分类']).map(cat=>({id:cat,label:cat,kind:'text'}))}
  else if(n?.type==='custom'){
   const def=n.config?.custom_definition
+  const kindOf=f=>PORT_LABEL[f?.kind]?f.kind:(PORT_LABEL[f?.type]?f.type:'text')
   if(def?.inputs?.length)inn=def.inputs.map(f=>({id:f.name||f,
-   label:f.label||f.name||f,kind:PORT_LABEL[f.type]?f.type:'text'}))
-  const names=(n.outputs?.length?n.outputs:(def?.outputs||[]).map(o=>o.name||o))
-  out=names.length?names.map(name=>({id:name,label:name,kind:'envelope'}))
+   label:f.label||f.name||f,kind:kindOf(f)}))
+  const outs=(def?.outputs||[]).map(o=>typeof o==='string'?{name:o}:o)
+  out=outs.length?outs.map(o=>({id:o.name,label:o.label||o.name,kind:kindOf(o)}))
    :spec.out.map(mk)}
  else out=spec.out.map(mk)
  return{inputs:inn,outputs:out}}
@@ -394,7 +396,7 @@ export function visibleFields(n){
   const def=n.config?.custom_definition
   if(!def)return[{k:'custom_node_id',label:'自定义节点定义 id',kind:'text',mono:1,req:1,
    help:'该节点没有定义快照，按 id 从节点库加载；或从节点库「自定义」分类重新拖入。'}]
-  const kindLabel={prompt:'Prompt 模型',code:'代码执行（需审批）',http:'HTTP 请求（需审批）'}[def.execution?.kind]||def.execution?.kind
+  const kindLabel={prompt:'Prompt 模型',agent:'子 Agent 任务',template:'纯提示词模板',code:'脚本命令（需审批）',http:'HTTP 请求（需审批）',subgraph:'Package 子图（双击进入）'}[def.execution?.kind]||def.execution?.kind
   const fields=[{k:'_custom_kind',label:'执行方式',kind:'text',
    help:`「${def.name}」· ${kindLabel} · 输出端口：${(def.outputs||[]).map(o=>o.name||o).join(' / ')}。定义在节点库「自定义」分类里编辑；已拖入画布的节点用快照，改定义不影响它。`}]
   for(const f of def.inputs||[]){
@@ -402,11 +404,17 @@ export function visibleFields(n){
    fields.push({k:'inputs.'+name,label:(f.label||name)+' '+name,req:f.required?1:0,
     kind:f.type==='number'?'number':f.type==='boolean'?'switch':f.type==='json'?'textarea':'text',
     mono:f.type==='json'?1:0,rows:3,help:f.description||undefined})}
+  /* Declared parameter table: auto-generated form, values in
+     config.params.<name>; select renders a dropdown. */
+  for(const f of def.params||[]){
+   fields.push({k:'params.'+f.name,label:'参数 · '+(f.label||f.name),req:f.required?1:0,
+    kind:f.type==='select'?'select':f.type==='number'?'number':f.type==='boolean'?'switch':'text',
+    options:(f.options||[]).map(o=>[o,o]),help:f.description||undefined})}
   return fields}
  return(NODE_FIELDS[n?.type]||[]).filter(f=>!f.when||f.when(n))}
 export function getFieldValue(n,f){
  if(f.k==='_custom_kind'){const d=n.config?.custom_definition
-  return d?d.name+' · '+d.execution.kind:''}
+  return d?d.name+' · '+(d.execution?.kind||'定义不完整'):''}
  if(f.store==='preset')return n.preset
  if(f.store==='objective')return n.objective
  return f.k.split('.').reduce((o,k)=>o?.[k],n.config)}
@@ -448,8 +456,17 @@ export function validateNodeParams(n){
   if(f.kind==='path'&&v&&looksLikeNaturalLanguagePath(String(v)))
    errs.push(`「${f.label}」看起来是自然语言，不是路径（填具体文件/目录路径）`)
   if(f.kind==='number'&&v!==undefined&&v!==null&&v!==''&&isNaN(Number(v)))
-   errs.push(`「${f.label}」须是数字`)}
+   errs.push(`「${f.label}」须是数字`)
+  if(f.kind==='number'&&v!==undefined&&v!==null&&v!==''&&!isNaN(Number(v))){
+   if(f.min!==undefined&&Number(v)<f.min)errs.push(`「${f.label}」不能小于 ${f.min}`)
+   if(f.max!==undefined&&Number(v)>f.max)errs.push(`「${f.label}」不能大于 ${f.max}`)}}
  const c=n.config||{}
+ if(c._unsupported_language)
+  errs.push('code 节点语言「'+c._unsupported_language+'」不支持（仅 python/javascript），请改语言或改用 tool shell 节点')
+ const{custom_definition:_snap,...cNoSnap}=c
+ const phText=JSON.stringify([n.name,n.objective,cNoSnap,n.inputs||{}])
+ for(const m of phText.matchAll(/\{\{param\.([\w-]+)\}\}/g))
+  errs.push('参数 {{param.'+m[1]+'}} 未填')
  if(n.type==='schedule'&&n.preset==='cron'&&c.cron&&c.cron.trim().split(/\s+/).length!==5)
   errs.push('cron 须为 5 段表达式')
  if(n.type==='classifier'&&splitList(c.categories).length===1)

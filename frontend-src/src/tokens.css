@@ -1,0 +1,114 @@
+/* ===== Lever design tokens — single source of truth =====
+   Every colour / spacing / type / radius / shadow / z-index /
+   duration / easing / glass recipe used by the UI is declared
+   here, with the exact value it had before tokenisation
+   (behaviour and visuals unchanged). Component CSS references
+   tokens only; literal colours live in this file alone, except:
+   - data-URI chevrons in style.css (an SVG data URI cannot read
+     CSS variables; its two stroke colours mirror --chevron /
+     --chevron-focus below),
+   - stored custom-node colours in JS (a hex string is persisted
+     and fed to <input type="color">; see CUSTOM_NODE_COLOR in
+     lib.js, mirroring --cat-custom),
+   - third-party katex.css.
+   Local dynamic variables stay local on purpose: --cat / --glow
+   (per-node/category colour from data), --dockscale and the
+   dock metrics derived from it (Canvas), --fs (user font-size
+   slider, set from App). color-mix() percentages against a
+   token are recipe parameters, not new colours. */
+:root{
+ /* theme colours (light) */
+ --bg:#f4f4f2;--surface:#fff;--surface2:#ececea;--ink:#1b1c1e;--muted:#4f5257;--line:#dededa;
+ --accent:#5b4bd6;--accent-ink:#fff;--ok:#1c8a54;--warn:#b97d0a;--err:#c93b3b;
+ --glass:rgba(255,255,255,.72);--hist:#2563eb;
+ /* semantic colours. The danger reds keep their distinct
+    pre-token values (visuals unchanged) but now have one
+    spelling each: --err is the theme error colour; --danger
+    is the former var(--danger,#c0392b) fallback made real. */
+ --danger:#c0392b;--danger-strong:#d92d20;--danger-bright:#e03131;--danger-badge:#e5484d;
+ --danger-tint-bg:rgba(220,53,69,.12);--danger-tint-border:rgba(220,53,69,.45);
+ --warn-tint-bg:rgba(217,164,32,.14);--warn-tint-border:rgba(217,164,32,.5);
+ --status-done:#22a06b;--status-waiting:#e8a13a;
+ --switch-on:#22c55e;--switch-on-border:#16a34a;
+ --white:#fff;--white-85:rgba(255,255,255,.85);--black:#000;
+ --border-faint:#8883;--shadow-ink-16:rgba(20,20,30,.16);--modal-scrim:rgba(15,15,20,.45);
+ --chevron:#888;--chevron-focus:#5b4bd6;
+ --progress-from:#7c6cf0;
+ /* running-node halo palette */
+ --halo-sky-light:#7dd3fc;--halo-violet:#a78bfa;--halo-fuchsia:#e879f9;
+ --halo-pink:#f472b6;--halo-orange:#fb923c;--halo-amber-pale:#fde68a;
+ /* node-type colours (lib.js NODE_TYPES) */
+ --node-llm:#7b4fd0;--node-tool:#1f9d63;--node-skill:#0e9594;--node-mcp:#5b5bd6;--node-search:#2f6fd0;--node-fetch:#3a86c8;--node-browser:#b0529e;--node-approval:#c9a100;--node-memory:#8a6d3b;--node-file:#d97a1f;--node-timer:#0e7c86;--node-schedule:#5b5bd6;--node-prompt:#c2185b;--node-loop:#00838f;--node-condition_loop:#6a1b9a;--node-knowledge:#2e7d5b;--node-condition:#ad6800;--node-classifier:#7b1fa2;--node-code:#37474f;--node-template:#00897b;--node-aggregator:#5d4037;--node-assigner:#6d4c41;--node-extractor:#8e24aa;--node-doc_extract:#ef6c00;--node-http:#1565c0;--node-start:#2e7d32;--node-end:#c62828;--node-dispatch:#4527a0;--node-custom:#00897b;
+ /* node-category colours (lib.js NODE_CATEGORIES) */
+ --cat-trigger:#2e7d32;--cat-reasoning:#7b4fd0;--cat-control:#ad6800;--cat-data:#00897b;--cat-execution:#1565c0;--cat-storage:#8a6d3b;--cat-custom:#38bdf8;--cat-custom-strong:#0ea5e9;
+ /* typed-port colours (lib.js PORT_COLOR) */
+ --port-envelope:#7b4fd0;--port-text:#2f6fd0;--port-image:#e91e63;--port-file:#d97a1f;--port-url:#0097a7;--port-json:#5e35b1;--port-code:#37474f;--port-approval:#c9a100;--port-tool:#1f9d63;
+ /* fonts */
+ --font:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+ --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+ /* spacing scale (padding/margin/gap values in use) */
+ --sp-neg-130:-130px;--sp-neg-44:-44px;--sp-neg-7:-7px;--sp-neg-4:-4px;--sp-neg-1:-1px;--sp-0:0;--sp-0-1-em:.1em;--sp-0-18-em:.18em;--sp-0-2-em:.2em;--sp-0-35-em:.35em;--sp-0-38-em:.38em;--sp-0-4-em:.4em;--sp-0-5-em:.5em;--sp-0-55-em:.55em;--sp-0-7-em:.7em;--sp-0-8-em:.8em;--sp-1:1px;--sp-1-4-em:1.4em;--sp-2:2px;--sp-3:3px;--sp-4:4px;--sp-5:5px;--sp-6:6px;--sp-7:7px;--sp-8:8px;--sp-9:9px;--sp-10:10px;--sp-11:11px;--sp-12:12px;--sp-13:13px;--sp-14:14px;--sp-16:16px;--sp-18:18px;--sp-20:20px;--sp-22:22px;--sp-26:26px;--sp-30:30px;--sp-36:36px;--sp-44:44px;--sp-52:52px;--sp-58:58px;--sp-64:64px;--sp-76:76px;--sp-130:130px;
+ /* type scale */
+ --text-0-92-em:.92em;--text-0-94-em:.94em;--text-1-05-em:1.05em;--text-1-1-em:1.1em;--text-1-22-em:1.22em;--text-1-35-em:1.35em;--text-8:8px;--text-9:9px;--text-10:10px;--text-11:11px;--text-11-5:11.5px;--text-12:12px;--text-12-5:12.5px;--text-13:13px;--text-13-5:13.5px;--text-14:14px;--text-14-5:14.5px;--text-15:15px;--text-16:16px;--text-17:17px;--text-19:19px;--text-26:26px;
+ /* radius scale; --r/--r-card/--r-panel/--r-pill are the
+    pre-existing tier names, kept as aliases of the scale */
+ --radius-none:0;--radius-2:2px;--radius-6:6px;--radius-8:8px;--radius-9:9px;--radius-10:10px;--radius-11:11px;--radius-12:12px;--radius-13:13px;--radius-14:14px;--radius-16:16px;--radius-18:18px;--radius-21:21px;--radius-22:22px;--radius-24:24px;--radius-27:27px;--radius-28:28px;--radius-round:50%;--radius-99:99px;--radius-999:999px;--r:var(--radius-14);--r-card:var(--radius-14);
+ --r-panel:var(--radius-18);--r-pill:var(--radius-999);
+ /* z-index layers in use, low to high */
+ --z-neg-1:-1;--z-1:1;--z-2:2;--z-3:3;--z-5:5;--z-6:6;--z-8:8;--z-10:10;--z-11:11;--z-12:12;--z-20:20;--z-25:25;--z-27:27;--z-28:28;--z-29:29;--z-30:30;--z-40:40;--z-41:41;--z-55:55;--z-60:60;--z-90:90;--z-99:99;
+ /* animation/transition durations (ms in the name) */
+ --dur-reduced:.01ms;--dur-40:.04s;--dur-50:.05s;--dur-100:.1s;--dur-140:.14s;--dur-150:.15s;--dur-180:.18s;--dur-200:.2s;--dur-220:.22s;--dur-240:.24s;--dur-250:.25s;--dur-280:.28s;--dur-300:.3s;--dur-320:.32s;--dur-350:.35s;--dur-380:.38s;--dur-400:.4s;--dur-450:.45s;--dur-480:.48s;--dur-500:.5s;--dur-520:.52s;--dur-550:.55s;--dur-580:.58s;--dur-600:.6s;--dur-650:.65s;--dur-700:.7s;--dur-800:.8s;--dur-1000:1s;--dur-1200:1.2s;--dur-1400:1.4s;--dur-1600:1.6s;--dur-2000:2s;--dur-2400:2.4s;--dur-3600:3.6s;
+ /* easing: --ease no overshoot, --spring* overshoot amount in
+    the name (x100), --apple is the former Canvas-local name
+    for the 1.25 spring, kept so call sites read as before */
+ --ease:cubic-bezier(.22,1,.36,1);--spring:cubic-bezier(.22,1.32,.36,1);
+ --spring-soft:cubic-bezier(.22,1.18,.36,1);--apple:cubic-bezier(.22,1.25,.36,1);
+ --spring-115:cubic-bezier(.22,1.15,.36,1);--spring-130:cubic-bezier(.22,1.3,.36,1);
+ --spring-135:cubic-bezier(.22,1.35,.36,1);--spring-140:cubic-bezier(.22,1.4,.36,1);
+ --spring-150:cubic-bezier(.22,1.5,.36,1);
+ /* shadows */
+ --shadow:0 1px 2px rgba(20,20,30,.05),0 8px 28px rgba(20,20,30,.07);--shadow-press-btn:inset 0 2px 6px rgba(0,0,0,.28),0 1px 2px rgba(0,0,0,.18);--shadow-press:inset 0 2px 5px rgba(0,0,0,.22);--shadow-press-inset-24:inset 0 2px 6px rgba(0,0,0,.24);--shadow-press-inset-26:inset 0 2px 6px rgba(0,0,0,.26);--shadow-press-inset-28:inset 0 2px 6px rgba(0,0,0,.28);--shadow-press-inset-30:inset 0 2px 6px rgba(0,0,0,.30);--shadow-dock-btn-press:inset 0 2px 7px rgba(0,0,0,.30),0 1px 2px rgba(0,0,0,.16);--shadow-focus-ring:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent);--shadow-focus-ring-strong:0 0 0 4px color-mix(in srgb,var(--accent) 16%,transparent);--shadow-seg-on:0 1px 4px rgba(0,0,0,.12);--shadow-knob:0 1px 4px rgba(0,0,0,.25);--shadow-btn-hover:0 4px 14px rgba(10,10,25,.10);--shadow-seg-ind:0 1px 5px rgba(10,10,25,.14);--shadow-tab-glow:0 0 0 1px color-mix(in srgb,var(--accent) 45%,transparent),0 2px 10px color-mix(in srgb,var(--accent) 55%,transparent);--shadow-card-hover:0 2px 4px rgba(10,10,25,.05),0 16px 38px rgba(10,10,25,.12);--shadow-glass:inset 0 1px 0 color-mix(in srgb,var(--white) 55%,transparent),inset 0 -1px 0 color-mix(in srgb,var(--ink) 8%,transparent),inset 1px 0 0 color-mix(in srgb,var(--white) 22%,transparent),0 18px 44px rgba(10,10,25,.20);--shadow-glass-banner:inset 0 1px 0 color-mix(in srgb,var(--white) 55%,transparent),0 18px 44px rgba(10,10,25,.20);--shadow-glass-menu:inset 0 1px 0 color-mix(in srgb,var(--white) 55%,transparent),0 14px 34px rgba(10,10,25,.22);--shadow-problem-chip:0 8px 24px rgba(0,0,0,.16);--shadow-dock-drag:inset 0 1px 0 color-mix(in srgb,var(--white) 55%,transparent),0 26px 56px rgba(10,10,25,.30);--shadow-dock-add:0 10px 24px color-mix(in srgb,var(--ink) 38%,transparent),inset 0 1px 0 color-mix(in srgb,var(--bg) 35%,transparent);--shadow-dock-tpl:0 6px 16px rgba(10,10,25,.14),inset 0 1px 0 color-mix(in srgb,var(--white) 50%,transparent);--shadow-dock-run:0 8px 20px color-mix(in srgb,var(--accent) 45%,transparent),inset 0 1px 0 rgba(255,255,255,.35);--shadow-dock-dot-ring:0 0 0 2px color-mix(in srgb,var(--surface) 70%,transparent);--shadow-tip:0 8px 22px rgba(10,10,25,.28);--shadow-crumb-back:inset 0 1px 0 color-mix(in srgb,var(--white) 55%,transparent),0 6px 16px rgba(10,10,25,.16);--shadow-pick-hover:0 0 0 2px color-mix(in srgb,var(--accent) 35%,transparent),0 16px 36px rgba(10,10,25,.22);--shadow-histrail:0 2px 6px rgba(10,10,25,.06),0 14px 36px rgba(10,10,25,.13);--shadow-histrail-open:0 4px 10px rgba(10,10,25,.08),0 26px 60px rgba(10,10,25,.20);--shadow-hist-on:0 4px 14px color-mix(in srgb,var(--hist) 45%,transparent);--shadow-hist-new:0 5px 16px color-mix(in srgb,var(--hist) 42%,transparent);--shadow-node:0 2px 6px rgba(20,20,30,.08),0 14px 34px rgba(20,20,30,.10);--shadow-node-missing:0 0 0 2px color-mix(in srgb,var(--err) 35%,transparent),0 14px 34px rgba(20,20,30,.12);--shadow-node-del:0 4px 12px rgba(0,0,0,.3);--shadow-node-done:0 0 0 2px color-mix(in srgb,var(--status-done) 28%,transparent),0 0 22px color-mix(in srgb,var(--status-done) 35%,var(--white)),0 14px 34px rgba(20,20,30,.10);--shadow-node-waiting:0 0 0 2px color-mix(in srgb,var(--status-waiting) 30%,transparent),0 0 18px color-mix(in srgb,var(--status-waiting) 32%,var(--white)),0 14px 34px rgba(20,20,30,.10);--shadow-node-run-a:0 0 0 2px rgba(255,255,255,.75),-14px -8px 34px rgba(56,189,248,.45),14px -6px 34px rgba(167,139,250,.45),12px 12px 38px rgba(244,114,182,.42),-12px 12px 38px rgba(251,146,60,.40),0 14px 34px rgba(20,20,30,.12);--shadow-node-run-b:0 0 0 3px rgba(255,255,255,.9),-20px -12px 52px rgba(56,189,248,.60),20px -10px 52px rgba(232,121,249,.55),18px 18px 56px rgba(244,114,182,.55),-18px 18px 56px rgba(251,191,36,.52),0 14px 34px rgba(20,20,30,.12);--shadow-node-fail-a:0 0 0 2px color-mix(in srgb,var(--danger-strong) 35%,transparent),0 0 14px color-mix(in srgb,var(--danger-strong) 30%,var(--white)),0 14px 34px rgba(20,20,30,.10);--shadow-node-fail-b:0 0 0 3px color-mix(in srgb,var(--danger-strong) 55%,transparent),0 0 28px color-mix(in srgb,var(--danger-strong) 50%,var(--white)),0 14px 34px rgba(20,20,30,.10);--shadow-node-preview:0 1px 4px rgba(20,20,30,.07),0 8px 20px rgba(20,20,30,.09);--shadow-runtime-live:0 0 16px color-mix(in srgb,var(--accent) 30%,var(--white));
+ /* glass recipes: backdrop filters */
+ --glass-filter-bar:blur(18px);--glass-filter-modal:blur(4px);
+ --glass-filter-savebar:blur(14px);--glass-filter-search:blur(16px) saturate(1.5);
+ --glass-filter-pill:blur(20px) saturate(1.6);--glass-filter-chip:blur(18px) saturate(1.6);
+ --glass-filter-hist:blur(22px) saturate(1.5);
+ --glass-filter-approval:blur(24px) saturate(1.8);--glass-filter-panel:blur(26px) saturate(1.8);
+ /* glass recipes: liquid-glass surfaces. The variants differ
+    only in surface opacity stops, as before. */
+ --glass-liquid-bg:linear-gradient(150deg,color-mix(in srgb,var(--surface) 62%,transparent),color-mix(in srgb,var(--surface) 34%,transparent) 55%,color-mix(in srgb,var(--surface) 48%,transparent));
+ --glass-liquid-bg-approval:linear-gradient(150deg,color-mix(in srgb,var(--surface) 62%,transparent),color-mix(in srgb,var(--surface) 38%,transparent) 55%,color-mix(in srgb,var(--surface) 50%,transparent));
+ --glass-liquid-bg-banner:linear-gradient(150deg,color-mix(in srgb,var(--surface) 58%,transparent),color-mix(in srgb,var(--surface) 34%,transparent) 55%,color-mix(in srgb,var(--surface) 46%,transparent));
+ --glass-liquid-bg-menu:linear-gradient(150deg,color-mix(in srgb,var(--surface) 78%,transparent),color-mix(in srgb,var(--surface) 55%,transparent));
+ --glass-liquid-bg-custom:linear-gradient(150deg,color-mix(in srgb,var(--surface) 92%,transparent),color-mix(in srgb,var(--surface) 86%,transparent) 55%,color-mix(in srgb,var(--surface) 90%,transparent));
+ --glass-liquid-border:color-mix(in srgb,var(--ink) 13%,transparent);
+ --glass-sheen:linear-gradient(180deg,color-mix(in srgb,var(--white) 26%,transparent),transparent 42%);
+}
+[data-theme=dark]{ --bg:#141517;--surface:#1e2023;--surface2:#26282c;--ink:#ececee;
+ --muted:#9a9da3;--line:#33363c;--accent:#8b7cf0;--ok:#3fb97c;--warn:#e0a63c;
+ --err:#e06565;--glass:rgba(30,32,35,.72);--hist:#60a5fa;
+ --shadow:0 1px 2px rgba(0,0,0,.4),0 10px 30px rgba(0,0,0,.35)}
+/* pixel font (Press Start 2P; CJK falls back to system fonts) */
+[data-font=pixel]{--font:"Press Start 2P","PingFang SC","Microsoft YaHei",sans-serif;
+ --mono:"Press Start 2P",ui-monospace,Consolas,monospace}
+/* ===== shared liquid glass (was Canvas-scoped .glass) =====
+   One recipe for dock + every secondary panel (recipes /
+   capability / picker L2+L3 / crumb): same material, same
+   sheen. Approval card/banner and the recipes menu are the
+   same material at their own opacity/blur stops. */
+.glass{color:var(--ink);background:var(--glass-liquid-bg);
+ backdrop-filter:var(--glass-filter-panel);-webkit-backdrop-filter:var(--glass-filter-panel);
+ border:1px solid var(--glass-liquid-border);box-shadow:var(--shadow-glass)}
+.glass::before{content:"";position:absolute;inset:0;border-radius:inherit;
+ pointer-events:none;background:var(--glass-sheen)}
+.glass-approval{color:var(--ink);background:var(--glass-liquid-bg-approval);
+ backdrop-filter:var(--glass-filter-approval);-webkit-backdrop-filter:var(--glass-filter-approval);
+ border:1px solid var(--glass-liquid-border);box-shadow:var(--shadow-glass)}
+.glass-approval::before{content:"";position:absolute;inset:0;border-radius:inherit;
+ pointer-events:none;background:var(--glass-sheen)}
+.glass-banner{color:var(--ink);background:var(--glass-liquid-bg-banner);
+ backdrop-filter:var(--glass-filter-approval);-webkit-backdrop-filter:var(--glass-filter-approval);
+ border:1px solid var(--glass-liquid-border);box-shadow:var(--shadow-glass-banner)}
+.glass-menu{background:var(--glass-liquid-bg-menu);
+ backdrop-filter:var(--glass-filter-approval);-webkit-backdrop-filter:var(--glass-filter-approval);
+ border:1px solid var(--glass-liquid-border);box-shadow:var(--shadow-glass-menu)}
