@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
-当前版本：**v0.30** — 见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
+当前版本：**v0.40** — 见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
 
 让能力有限的本地模型，在严格资源限制下，通过可靠的工具调用、任务拆解、状态管理和错误恢复，完成原本需要大模型才能完成的复杂工作。
 
@@ -203,7 +203,7 @@ go vet ./... && go test ./...
 ```
 
 直接依赖并锁版本：modernc.org/sqlite（纯 Go SQLite）、golang.org/x/crypto、golang.org/x/sys、golang.org/x/text（见 `go.mod`，Go 1.23+）。
-PowerShell 脚本纯 ASCII（`tests/stress/windows-verify.ps1` 为 Windows 真机验证用；打包用 `scripts/package.ps1` / `scripts/package.sh v0.30`，产出带版本号、顶层 `Lever/` 的双包并断言无 data/秘密/node_modules/截图混入）。
+PowerShell 脚本纯 ASCII（`tests/stress/windows-verify.ps1` 为 Windows 真机验证用；打包用 `scripts/package.ps1` / `scripts/package.sh v0.40`，产出带版本号、顶层 `Lever/` 的双包并断言无 data/秘密/node_modules/截图混入）。
 
 ## 已知限制
 
