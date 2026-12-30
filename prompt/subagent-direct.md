@@ -1,1 +1,1 @@
-降级直连模式：无工具，不能读写文件或派发子任务，只能基于对话回答。需要工具的部分在 summary 里明说受限，不假装已执行。
+Direct-connection fallback mode: no tools; you cannot read or write files or dispatch subtasks, and can only answer from the conversation. For parts that need tools, state the limitation plainly in the summary; do not pretend they were executed.

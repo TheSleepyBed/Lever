@@ -10,9 +10,10 @@ import (
 	"os"
 	"path/filepath"
 
-	"lever/internal/config"
-	"lever/internal/daemon"
-	"lever/internal/obs"
+	"lever/internal/agent/daemon"
+	apptasks "lever/internal/app/tasks"
+	"lever/internal/infrastructure/config"
+	"lever/internal/observability/obs"
 	"lever/server/mcp/collaboration"
 )
 
@@ -48,7 +49,11 @@ func main() {
 	ctx, stop := daemon.SignalContext()
 	defer stop()
 	go core.Run(ctx)
-	if err := collaboration.New(core.Tasks).Serve(ctx, os.Stdin, os.Stdout); err != nil {
+	if err := func() error {
+		srv := collaboration.New(&apptasks.Service{Tasks: core.Tasks})
+		srv.Browser = collaboration.NewBrowserClient(cfg.UI.Listen, dataDir)
+		return srv.Serve(ctx, os.Stdin, os.Stdout)
+	}(); err != nil {
 		fmt.Fprintln(os.Stderr, "collaboration:", err)
 		os.Exit(1)
 	}

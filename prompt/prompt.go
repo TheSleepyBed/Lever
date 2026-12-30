@@ -11,6 +11,7 @@ package prompt
 
 import (
 	"embed"
+	"lever/internal/infrastructure/env"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,7 +37,7 @@ var (
 // diskCandidates lists where an editable copy may live.
 func diskCandidates(name string) []string {
 	var out []string
-	if dir := os.Getenv("LEVER_PROMPT_DIR"); dir != "" {
+	if dir := env.Get(env.LeverPromptDir); dir != "" {
 		out = append(out, filepath.Join(dir, name))
 	}
 	out = append(out, filepath.Join("prompt", name))

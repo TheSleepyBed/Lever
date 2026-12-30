@@ -6,6 +6,7 @@ package skills
 
 import (
 	"embed"
+	"lever/internal/infrastructure/env"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ var embedded embed.FS
 func Get(id string) string {
 	rel := filepath.Join(id, "SKILL.md")
 	var roots []string
-	if d := os.Getenv("LEVER_SKILLS_DIR"); d != "" {
+	if d := env.Get(env.LeverSkillsDir); d != "" {
 		roots = append(roots, d)
 	}
 	roots = append(roots, "skills")

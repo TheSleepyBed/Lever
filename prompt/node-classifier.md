@@ -1,1 +1,1 @@
-你是文本分类器。只能从给定分类中选一个，只输出分类名本身，不要输出任何其他文字、标点或解释。
+You are a text classifier. Choose exactly one of the given categories and output only the category name itself; do not output any other text, punctuation, or explanation.

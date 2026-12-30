@@ -3,8 +3,8 @@
 #
 # Usage:
 #   scripts/package.sh <version> [output-dir] [platform]
-#   scripts/package.sh v0.27                 # both packages into ./dist
-#   scripts/package.sh v0.27 /tmp/out linux  # one package, for testing
+#   scripts/package.sh v0.40                 # both packages into ./dist
+#   scripts/package.sh v0.40 /tmp/out linux  # one package, for testing
 #
 # Produces lever-windows-<version>.zip and/or lever-linux-<version>.zip,
 # each with a single top-level Lever/ folder containing the full source
@@ -27,7 +27,7 @@ PLATFORM="${3:-all}"
 
 case "$VERSION" in
   v[0-9]*.[0-9]*|v[0-9]*.[0-9]*.[0-9]*) ;;
-  *) echo "usage: $0 <version like v0.27> [output-dir] [all|windows|linux]" >&2; exit 2 ;;
+  *) echo "usage: $0 <version like v0.40> [output-dir] [all|windows|linux]" >&2; exit 2 ;;
 esac
 case "$PLATFORM" in
   all|windows|linux) ;;
@@ -39,6 +39,40 @@ ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 [ -n "$OUTDIR" ] || OUTDIR="$ROOT/dist"
 mkdir -p "$OUTDIR"
 OUTDIR=$(CDPATH= cd -- "$OUTDIR" && pwd)
+
+# Anti-stale-binary guard (v0.40 lesson: a repackage shipped old
+# binaries because nobody recompiled). When a Go toolchain is
+# available, ALWAYS rebuild the requested platform binaries from
+# current source; otherwise refuse to package a binary older than
+# the newest Go source / embedded frontend / prompt file.
+# LEVER_SKIP_BUILD=1 opts out of rebuilding but not the stale check.
+GO_BIN=""
+for cand in "$(command -v go 2>/dev/null || true)" "$HOME/workspace/tools/go/bin/go"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then GO_BIN="$cand"; break; fi
+done
+build_one() {
+  # build_one <goos> <output>
+  echo "Rebuilding $2 from current source ($GO_BIN)..."
+  ( cd "$ROOT" && GOOS="$1" GOARCH=amd64 CGO_ENABLED=0 "$GO_BIN" build -trimpath -ldflags="-s -w" -o "$2" ./cmd/agent )
+}
+if [ "${LEVER_SKIP_BUILD:-}" != "1" ] && [ -n "$GO_BIN" ]; then
+  if [ "$PLATFORM" = "all" ] || [ "$PLATFORM" = "windows" ]; then build_one windows lever-windows.exe; fi
+  if [ "$PLATFORM" = "all" ] || [ "$PLATFORM" = "linux" ]; then build_one linux lever-linux; fi
+else
+  newest=$(find "$ROOT/internal" "$ROOT/cmd" "$ROOT/server" "$ROOT/prompt" "$ROOT/frontend/dist" "$ROOT/skills" -type f \( -name '*.go' -o -name '*.md' -o -name '*.js' -o -name '*.css' -o -name '*.html' \) -newer "$ROOT/lever-linux" -print 2>/dev/null | head -1)
+  for p in windows linux; do
+    if [ "$PLATFORM" = "all" ] || [ "$PLATFORM" = "$p" ]; then
+      if [ "$p" = "windows" ]; then bin="lever-windows.exe"; else bin="lever-linux"; fi
+      if [ -f "$ROOT/$bin" ]; then
+        stale=$(find "$ROOT/internal" "$ROOT/cmd" "$ROOT/server" "$ROOT/prompt" "$ROOT/frontend/dist" "$ROOT/skills" -type f \( -name '*.go' -o -name '*.md' -o -name '*.js' -o -name '*.css' -o -name '*.html' \) -newer "$ROOT/$bin" -print 2>/dev/null | head -1)
+        if [ -n "$stale" ]; then
+          echo "ERROR: $bin is older than source ($stale); rebuild first (stale-binary guard)" >&2
+          exit 1
+        fi
+      fi
+    fi
+  done
+fi
 
 # Fail before doing any work if a required binary is missing.
 for p in windows linux; do
@@ -103,8 +137,8 @@ package_one() {
       --exclude='./data' --exclude='./data/*' \
       --exclude='./frontend-src/node_modules' \
       --exclude='./frontend-src/node_modules/*' \
-      --exclude='./screenshots' --exclude='./screenshots/*' \
-      --exclude='./screenshots-v2' --exclude='./screenshots-v2/*' \
+      --exclude='./screenshots*' --exclude='./screenshots*/*' \
+      --exclude='./docs/screenshots*' --exclude='./docs/screenshots*/*' \
       --exclude='./.git' --exclude='./.git/*' \
       --exclude='./.gocache' --exclude='./.gocache/*' \
       --exclude='./.gopath' --exclude='./.gopath/*' \

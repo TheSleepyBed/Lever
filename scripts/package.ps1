@@ -39,6 +39,29 @@ if ($Platform -eq "all" -or $Platform -eq "windows") {
 if ($Platform -eq "all" -or $Platform -eq "linux") {
     $targets += @{ Name = "linux"; Bin = "lever-linux"; Other = "lever-windows.exe" }
 }
+# Anti-stale-binary guard: rebuild from current source when Go is
+# available; otherwise refuse a binary older than the newest source.
+$go = Get-Command go -ErrorAction SilentlyContinue
+if ($env:LEVER_SKIP_BUILD -ne "1" -and $go) {
+    foreach ($t in $targets) {
+        Write-Host "Rebuilding $($t.Bin) from current source..."
+        Push-Location $Root
+        try {
+            $env:GOOS = $t.Name; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
+            & $go.Source build -trimpath -ldflags="-s -w" -o $t.Bin ./cmd/agent
+            if ($LASTEXITCODE -ne 0) { throw "go build failed for $($t.Bin)" }
+        } finally { Pop-Location }
+    }
+} else {
+    $srcDirs = @("internal","cmd","server","prompt","frontend\dist","skills") | ForEach-Object { Join-Path $Root $_ } | Where-Object { Test-Path $_ }
+    $newest = Get-ChildItem $srcDirs -Recurse -File -Include *.go,*.md,*.js,*.css,*.html | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    foreach ($t in $targets) {
+        $binPath = Join-Path $Root $t.Bin
+        if ((Test-Path $binPath) -and $newest -and $newest.LastWriteTime -gt (Get-Item $binPath).LastWriteTime) {
+            throw "$($t.Bin) is older than source ($($newest.FullName)); rebuild first (stale-binary guard)"
+        }
+    }
+}
 foreach ($t in $targets) {
     if (-not (Test-Path (Join-Path $Root $t.Bin))) {
         throw "$($t.Bin) not found in $Root; build it first"
@@ -51,6 +74,7 @@ function Test-Excluded([string]$rel, [string]$otherBin) {
     if ($ExcludeHandover -and $rel -eq "HANDOVER.md") { return $true }
     if ($rel -match '^(data|screenshots[^/]*|\.git|\.gocache|\.gopath|workspace|dist|dist-packages|tmp)/') { return $true }
     if ($rel -match '(^|/)node_modules/') { return $true }
+    if ($rel -match '(^|/)screenshots[^/]*/') { return $true }
     if ($rel -match '(^|/)(setup-code\.txt|state\.db[^/]*|config\.toml|\.env)$') { return $true }
     if ($rel -match '\.(log|zip)$') { return $true }
     return $false

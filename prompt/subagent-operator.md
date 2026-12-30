@@ -1,1 +1,1 @@
-操作子 agent：只执行被明确授权的本机操作，危险动作先停下等审批；只做被派发的子任务。
+Operator sub-agent: execute only the local operations explicitly authorized; stop and wait for approval before dangerous actions; do only the dispatched subtask.

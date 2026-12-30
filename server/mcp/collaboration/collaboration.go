@@ -17,21 +17,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
-	"lever/internal/storage"
-	"lever/internal/task"
+	apptasks "lever/internal/app/tasks"
+	"lever/internal/infrastructure/env"
 )
 
-// Service is the subset of task.Service the MCP layer needs
-// (fakeable in tests).
+// Service is the dispatch surface the MCP layer needs
+// (app/tasks.Service; fakeable in tests). The adapter depends
+// on the application layer only, never on the Task module or
+// storage directly.
 type Service interface {
-	Submit(req task.SubmitRequest) (*storage.Task, error)
-	Wait(ctx context.Context, id string) (task.Envelope, *storage.Task, error)
-	Result(id string) (task.Envelope, *storage.Task, error)
-	Cancel(id string) error
+	SubmitID(req apptasks.SubmitRequest) (string, error)
+	WaitEnvelope(ctx context.Context, id string) (apptasks.Envelope, error)
+	ResultEnvelope(id string) (apptasks.Envelope, string, error)
+	CancelTask(id string) error
 }
 
 type Server struct {
@@ -42,14 +43,15 @@ type Server struct {
 	// hands to sub-agent tooling where possible; AGENTS.md states
 	// the rule for the model as well.
 	Depth int
+	// Browser, when set, exposes the built-in minimal-browser
+	// browser_* tools to main and sub-agents alike (same dsh
+	// profile mount). Nil hides them (partial assemblies).
+	Browser Browser
 }
 
 func New(svc Service) *Server {
 	depth := 0
-	depthEnv := os.Getenv("LEVER_COLLAB_DEPTH")
-	if depthEnv == "" {
-		depthEnv = os.Getenv("PRIVATE_AGENT_COLLAB_DEPTH") // pre-Lever name
-	}
+	depthEnv := env.First(env.LeverCollabDepth, env.PrivateAgentDepth)
 	if depthEnv != "" && depthEnv != "0" {
 		depth = 1
 	}
@@ -67,11 +69,11 @@ func strProp(desc string) map[string]any {
 }
 
 func Tools() []toolDef {
-	roleEnum := map[string]any{"type": "string", "enum": task.Roles,
+	roleEnum := map[string]any{"type": "string", "enum": apptasks.Roles,
 		"description": "sub-agent preset; pick exactly one"}
 	return []toolDef{
 		{Name: "dispatch",
-			Description: "Dispatch one independent sub-task to a disposable sub-agent and BLOCK until it finishes. Strictly serial: never call in parallel. Returns envelope {status: ok|failed|needs_approval, summary, artifacts, next_hint, task_id}.",
+			Description: "Dispatch one independent sub-task (planner preset only plans, never executes; pick operator/coder/researcher for execution) to a disposable sub-agent and BLOCK until it finishes. Strictly serial: never call in parallel. Returns envelope {status: ok|failed|needs_approval, summary, artifacts, next_hint, task_id}.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{
 				"preset": roleEnum, "objective": strProp("one clear, self-contained objective"),
 				"context":    strProp("context the sub-agent needs (it cannot see this conversation)"),
@@ -108,6 +110,15 @@ func Tools() []toolDef {
 					}, "required": []string{"preset", "objective"}}},
 			}, "required": []string{"tasks"}}},
 	}
+}
+
+// tools is the full tool list for this server instance.
+func (s *Server) tools() []toolDef {
+	out := Tools()
+	if s.Browser != nil {
+		out = append(out, browserTools()...)
+	}
+	return out
 }
 
 // Serve runs the stdio MCP loop until EOF or ctx ends.
@@ -151,7 +162,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		case "ping":
 			result = map[string]any{}
 		case "tools/list":
-			result = map[string]any{"tools": Tools()}
+			result = map[string]any{"tools": s.tools()}
 		case "tools/call":
 			result, rpcErr = s.callTool(ctx, msg.Params)
 		default:
@@ -192,12 +203,12 @@ func (a dispatchArgs) role() string {
 
 // envelopeResult wraps an envelope as an MCP tool result: text
 // content (JSON) + structuredContent for capable clients.
-func envelopeResult(env task.Envelope) map[string]any {
+func envelopeResult(env apptasks.Envelope) map[string]any {
 	raw, _ := json.Marshal(env.Normalize())
 	return map[string]any{
 		"content":           []map[string]any{{"type": "text", "text": string(raw)}},
 		"structuredContent": env.Normalize(),
-		"isError":           env.Status == task.EnvelopeFailed,
+		"isError":           env.Status == apptasks.EnvelopeFailed,
 	}
 }
 
@@ -227,7 +238,7 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 		}
 		_ = json.Unmarshal(call.Arguments, &args)
 		if args.TaskID == "" {
-			return envelopeResult(task.Failed("task_id is required", "")), nil
+			return envelopeResult(apptasks.Failed("task_id is required", "")), nil
 		}
 		switch call.Name {
 		case "wait":
@@ -237,33 +248,52 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 				wctx, cancel = context.WithTimeout(ctx, time.Duration(args.TimeoutMs)*time.Millisecond)
 				defer cancel()
 			}
-			env, _, err := s.Svc.Wait(wctx, args.TaskID)
+			env, err := s.Svc.WaitEnvelope(wctx, args.TaskID)
 			if err != nil && env.Status == "" {
-				env = task.Failed("等待任务失败："+err.Error(), "用 status 查询任务状态")
+				env = apptasks.Failed("waiting for task failed: "+err.Error(), "check the task status with status")
 				env.TaskID = args.TaskID
 			}
 			return envelopeResult(env), nil
 		case "status", "get_result":
-			env, t, err := s.Svc.Result(args.TaskID)
+			env, status, err := s.Svc.ResultEnvelope(args.TaskID)
 			if err != nil {
-				env = task.Failed("查询任务失败："+err.Error(), "")
+				env = apptasks.Failed("querying task failed: "+err.Error(), "")
 				env.TaskID = args.TaskID
 				return envelopeResult(env), nil
 			}
 			if call.Name == "status" {
-				env.NextHint = "task_status=" + t.Status
+				env.NextHint = "task_status=" + status
 			}
 			return envelopeResult(env), nil
 		case "cancel":
-			if err := s.Svc.Cancel(args.TaskID); err != nil {
-				env := task.Failed("取消失败："+err.Error(), "")
+			if err := s.Svc.CancelTask(args.TaskID); err != nil {
+				env := apptasks.Failed("cancel failed: "+err.Error(), "")
 				env.TaskID = args.TaskID
 				return envelopeResult(env), nil
 			}
-			env := task.OK("已请求取消任务 " + args.TaskID)
+			env := apptasks.OK("cancellation requested for task " + args.TaskID)
 			env.TaskID = args.TaskID
 			return envelopeResult(env), nil
 		}
+	}
+	if isBrowserTool(call.Name) {
+		if s.Browser == nil {
+			return nil, &rpcError{Code: -32602, Message: "browser tools unavailable (main process browser not wired)"}
+		}
+		var args map[string]any
+		_ = json.Unmarshal(call.Arguments, &args)
+		raw, err := s.Browser.Execute(ctx, call.Name, args)
+		if err != nil {
+			return map[string]any{
+				"content": []map[string]any{{"type": "text", "text": err.Error()}},
+				"isError": true,
+			}, nil
+		}
+		return map[string]any{
+			"content":           []map[string]any{{"type": "text", "text": string(raw)}},
+			"structuredContent": json.RawMessage(raw),
+			"isError":           false,
+		}, nil
 	}
 	return nil, &rpcError{Code: -32602, Message: "unknown tool " + call.Name}
 }
@@ -272,30 +302,36 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 // needs approval. This is the synchronous-serial core: the main
 // agent sleeps inside this call while the sub-agent holds the
 // model lease.
-func (s *Server) Dispatch(ctx context.Context, args dispatchArgs) task.Envelope {
+func (s *Server) Dispatch(ctx context.Context, args dispatchArgs) apptasks.Envelope {
 	if s.Depth > 0 {
-		return task.Failed("嵌套派发被拒绝：子 Agent 不能再派发子任务（深度恒为 1）", "直接完成被派发的子任务")
+		return apptasks.Failed("nested dispatch rejected: sub-agents cannot dispatch further sub-tasks (depth is always 1)", "complete the dispatched sub-task directly")
 	}
-	t, err := s.Svc.Submit(task.SubmitRequest{
+	id, err := s.Svc.SubmitID(apptasks.SubmitRequest{
 		Role: args.role(), Objective: args.Objective,
 		Context: args.Context, TimeoutMs: args.TimeoutMs,
 	})
 	if err != nil {
-		return task.Failed("派发失败："+err.Error(), "检查 preset 是否为 researcher/analyst/coder/reviewer/planner/operator/writer 之一")
+		return apptasks.Failed("dispatch failed: "+err.Error(), "check that preset is one of researcher/analyst/coder/reviewer/planner/operator/writer")
 	}
-	env, _, err := s.Svc.Wait(ctx, t.ID)
+	env, err := s.Svc.WaitEnvelope(ctx, id)
 	if err != nil {
-		env = task.Failed("等待子任务失败："+err.Error(), "用 status/wait 查询任务 "+t.ID)
+		env = apptasks.Failed("waiting for sub-task failed: "+err.Error(), "check task "+id+" with status/wait")
 	}
-	env.TaskID = t.ID
+	env.TaskID = id
+	if args.role() == "planner" && env.Status == apptasks.EnvelopeOK {
+		// planner is plan-only by design (prompt/subagent-planner.md:
+		// plan-only, never executes). Make that unmissable so a completed plan is never
+		// read as executed work.
+		env.NextHint = strings.TrimSpace("planner delivered a plan only and executed nothing; to execute, dispatch operator/coder/researcher per the plan. " + env.NextHint)
+	}
 	return env.Normalize()
 }
 
 // RunCollaboration dispatches tasks one at a time, in order,
 // stopping at the first non-ok envelope.
-func (s *Server) RunCollaboration(ctx context.Context, tasks []dispatchArgs) task.Envelope {
+func (s *Server) RunCollaboration(ctx context.Context, tasks []dispatchArgs) apptasks.Envelope {
 	if len(tasks) == 0 {
-		return task.Failed("tasks 为空", "至少提供一个子任务")
+		return apptasks.Failed("tasks is empty", "provide at least one sub-task")
 	}
 	var summaries []string
 	var artifacts []string
@@ -303,12 +339,12 @@ func (s *Server) RunCollaboration(ctx context.Context, tasks []dispatchArgs) tas
 		env := s.Dispatch(ctx, args)
 		summaries = append(summaries, fmt.Sprintf("[%d/%d %s] %s", i+1, len(tasks), env.Status, env.Summary))
 		artifacts = append(artifacts, env.Artifacts...)
-		if env.Status != task.EnvelopeOK {
-			out := task.Envelope{Status: env.Status, Artifacts: artifacts,
+		if env.Status != apptasks.EnvelopeOK {
+			out := apptasks.Envelope{Status: env.Status, Artifacts: artifacts,
 				Summary: strings.Join(summaries, "\n"), NextHint: env.NextHint, TaskID: env.TaskID}
 			return out.Normalize()
 		}
 	}
-	return task.Envelope{Status: task.EnvelopeOK, Artifacts: artifacts,
+	return apptasks.Envelope{Status: apptasks.EnvelopeOK, Artifacts: artifacts,
 		Summary: strings.Join(summaries, "\n")}.Normalize()
 }
