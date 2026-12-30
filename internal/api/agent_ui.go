@@ -23,6 +23,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -30,8 +31,10 @@ import (
 	"sync"
 	"time"
 
-	"lever/internal/obs"
-	"lever/internal/workflow"
+	"lever/internal/app/convert"
+	"lever/internal/app/recipes"
+	"lever/internal/infrastructure/errcode"
+	"lever/internal/observability/obs"
 )
 
 // agentUIViews mirrors App.vue NAV order (bridge clicks by index,
@@ -42,18 +45,18 @@ var agentUIViews = []string{
 }
 
 var agentUIActions = map[string]string{
-	"open_view":       "打开页面 {view}",
-	"load_recipe":     "把配方库配方载入画布（不运行）{recipe_id}",
-	"load_workflow":   "把已有工作流载入画布查看（不运行）{workflow_id}",
-	"load_template":   "把模板载入画布预览（不运行）{template_id}",
-	"run_workflow":    "运行：{recipe_id} 或 {workflow_id}(重跑其节点) 或 {title,nodes,edges}；经调度器策略/审批门",
-	"run_current":     "运行画布上当前工作流（等同点运行按钮，需有打开的页面）",
-	"cancel_workflow": "取消工作流 {workflow_id}",
-	"select_node":     "在画布选中节点 {node_id}",
-	"load_canvas":     "按服务端画布草稿重绘画布（GET /api/canvas）",
-	"toast":           "在页面弹一条提示 {message}",
-	"refresh":         "让页面重新拉取数据",
-	"snapshot":        "让页面回报结构化界面快照（截图状态），结果在 state.ui.snapshot",
+	"open_view":       "Open page {view}",
+	"load_recipe":     "Load a recipe-library recipe onto the canvas (does not run it) {recipe_id}",
+	"load_workflow":   "Load an existing workflow onto the canvas to view (does not run it) {workflow_id}",
+	"load_template":   "Load a template onto the canvas to preview (does not run it) {template_id}",
+	"run_workflow":    "Run: {recipe_id} or {workflow_id} (re-runs its nodes) or {title,nodes,edges}; goes through the scheduler policy/approval gate",
+	"run_current":     "Run the workflow currently on the canvas (same as clicking Run; needs an open page)",
+	"cancel_workflow": "Cancel workflow {workflow_id}",
+	"select_node":     "Select node {node_id} on the canvas",
+	"load_canvas":     "Redraw the canvas from the server-side canvas draft (GET /api/canvas)",
+	"toast":           "Show a toast on the page {message}",
+	"refresh":         "Make the page re-fetch its data",
+	"snapshot":        "Make the page report a structured UI snapshot (screenshot state); the result is in state.ui.snapshot",
 }
 
 type agentUICommand struct {
@@ -102,8 +105,6 @@ func agentUIConnectedClients() int {
 
 func (s *Server) registerAgentUIRoutes(mux *http.ServeMux) {
 	auth := s.requireAuth
-	mux.HandleFunc("POST /api/workflows/import-recipe-zip", auth(s.handleImportRecipeZipPreview))
-	mux.HandleFunc("POST /api/recipes/import-zip", auth(s.handleImportRecipeZipSave))
 	mux.HandleFunc("GET /api/agent-ui", auth(s.handleAgentUIManifest))
 	mux.HandleFunc("GET /api/agent-ui/state", auth(s.handleAgentUIState))
 	mux.HandleFunc("POST /api/agent-ui/commands", auth(s.handleAgentUICommand))
@@ -125,13 +126,13 @@ func (s *Server) handleAgentUIManifest(w http.ResponseWriter, r *http.Request) {
 			"state":       "GET /api/agent-ui/state",
 			"command":     "POST /api/agent-ui/commands {action, ...params, wait_ms}",
 			"zip_preview": "POST /api/workflows/import-recipe-zip (multipart file | application/zip | {zip_base64})",
-			"zip_save":    "POST /api/recipes/import-zip (同上 + select:[path], names:{path:name})",
+			"zip_save":    "POST /api/recipes/import-zip (as above + select:[path], names:{path:name})",
 		},
 		"safety": []string{
-			"全部接口需登录会话；无 eval/任意点击/任意选择器动作",
-			"load_* 只载入画布不运行；run_* 经与界面按钮相同的校验与审批门",
-			"snapshot 是结构化界面状态（非像素截图）",
-			"无打开的页面时 open/load/run_current 返回 no_client，意图记在 state.ui.desired，页面打开后由桥接执行最近一次 load/open",
+			"All endpoints need a login session; no eval / arbitrary-click / arbitrary-selector actions",
+			"load_* only loads onto the canvas and does not run; run_* goes through the same validation and approval gate as the UI buttons",
+			"snapshot is structured UI state (not a pixel screenshot)",
+			"With no open page, open/load/run_current return no_client and the intent is recorded in state.ui.desired; once a page opens, the bridge executes the most recent load/open",
 		},
 		"docs": "docs/agent-ui-api.md",
 	})
@@ -167,22 +168,11 @@ func (s *Server) handleAgentUIState(w http.ResponseWriter, r *http.Request) {
 		"queue_depth":       s.queueDepth(),
 		"pending_approvals": len(s.pendingApprovals()),
 	}
-	recipesMu.Lock()
-	if recipes, err := loadRecipes(s.dataDir); err == nil {
-		server["recipe_count"] = len(recipes)
+	if n, err := s.recipesSvc().Count(); err == nil {
+		server["recipe_count"] = n
 	}
-	recipesMu.Unlock()
-	if s.store != nil {
-		if wfs, err := s.store.ListWorkflows(10); err == nil {
-			recent := make([]map[string]any, 0, len(wfs))
-			for _, wf := range wfs {
-				recent = append(recent, map[string]any{
-					"id": wf.ID, "title": wf.Title, "status": string(wf.Status),
-					"node_count": len(wf.Nodes),
-				})
-			}
-			server["recent_workflows"] = recent
-		}
+	if recent := s.workflowsSvc().RecentWorkflows(); recent != nil {
+		server["recent_workflows"] = recent
 	}
 	if server["recent_workflows"] == nil {
 		server["recent_workflows"] = []any{}
@@ -212,13 +202,7 @@ type agentUICommandRequest struct {
 	Title      string `json:"title"`
 
 	Nodes []json.RawMessage `json:"nodes"`
-	Edges []struct {
-		From         string `json:"from"`
-		To           string `json:"to"`
-		Branch       string `json:"branch"`
-		SourcePort   string `json:"source_port"`
-		SourceHandle string `json:"sourceHandle"`
-	} `json:"edges"`
+	Edges []recipes.RunEdge `json:"edges"`
 
 	WaitMs int `json:"wait_ms"`
 }
@@ -227,7 +211,7 @@ type agentUICommandRequest struct {
 // optionally waits for the bridge ack.
 func (s *Server) dispatchAgentUICommand(action string, params map[string]any, result map[string]any, waitMs int) *agentUICommand {
 	cmd := &agentUICommand{
-		ID: newID("uic_"), Action: action, Params: params,
+		ID: convert.NewID("uic_"), Action: action, Params: params,
 		Status: "dispatched", Result: result, CreatedAt: time.Now().UTC(),
 	}
 	agentUIMu.Lock()
@@ -286,7 +270,7 @@ func (s *Server) handleAgentUICommand(w http.ResponseWriter, r *http.Request) {
 	}
 	action := strings.TrimSpace(req.Action)
 	if _, known := agentUIActions[action]; !known {
-		writeErr(w, http.StatusBadRequest, "agent_ui_unknown_action",
+		writeErr(w, http.StatusBadRequest, errcode.AgentUIUnknownAction,
 			"未知 action "+action+"；可用动作见 GET /api/agent-ui（无 eval/任意点击）")
 		return
 	}
@@ -302,166 +286,124 @@ func (s *Server) handleAgentUICommand(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !valid {
-			writeErr(w, http.StatusBadRequest, "agent_ui_bad_view",
+			writeErr(w, http.StatusBadRequest, errcode.AgentUIBadView,
 				"view 须为 "+strings.Join(agentUIViews, "|"))
 			return
 		}
 		params["view"] = req.View
 
 	case "load_recipe":
-		recipesMu.Lock()
-		recipes, err := loadRecipes(s.dataDir)
-		recipesMu.Unlock()
+		entry, err := s.recipesSvc().Lookup(req.RecipeID)
 		if err != nil {
-			writeRecipeStoreErr(w, err)
-			return
-		}
-		_, entry := findRecipe(recipes, req.RecipeID)
-		if entry == nil {
-			writeRecipeNotFound(w)
+			if errors.Is(err, recipes.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, errcode.NotFound, "配方不存在")
+			} else {
+				writeErr(w, http.StatusInternalServerError, errcode.RecipeStoreError, err.Error())
+			}
 			return
 		}
 		params["recipe_id"] = entry.ID
 		params["name"] = entry.Name
 		params["preview"] = entry.Preview
-		result["recipe"] = entry.meta()
+		result["recipe"] = entry.Meta()
 
 	case "load_workflow":
-		if s.store == nil {
-			unavailable(w, "存储")
+		wfID, title, dto, aerr := s.workflowsSvc().LoadWorkflow(req.WorkflowID)
+		if aerr != nil {
+			writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 			return
 		}
-		wf, err := s.store.GetWorkflow(req.WorkflowID)
-		if err != nil || wf == nil {
-			writeErr(w, http.StatusNotFound, "not_found", "工作流不存在")
-			return
-		}
-		dto := workflowDTO(wf)
-		params["workflow_id"] = wf.ID
-		params["name"] = wf.Title
+		params["workflow_id"] = wfID
+		params["name"] = title
 		params["nodes"] = dto["nodes"]
 		params["edges"] = dto["edges"]
-		result["workflow_id"] = wf.ID
+		result["workflow_id"] = wfID
 
 	case "load_template":
-		d := s.dep()
-		if d.Templates == nil {
-			unavailable(w, "模板库")
+		tplID, name, dto, preview, aerr := s.workflowsSvc().LoadTemplatePreview(req.TemplateID)
+		if aerr != nil {
+			writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 			return
 		}
-		tpl, ok := d.Templates.Get(req.TemplateID)
-		if !ok {
-			writeErr(w, http.StatusNotFound, "not_found", "模板不存在")
-			return
-		}
-		wfw, err := tpl.Instantiate("preview", nil)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "template_params",
-				"模板需参数才能载入，请改用 POST /api/templates/{id}/run 或先补参："+err.Error())
-			return
-		}
-		dto := workflowDTO(workflowToState(wfw))
-		params["template_id"] = tpl.ID
-		params["name"] = tpl.Name
+		params["template_id"] = tplID
+		params["name"] = name
 		params["nodes"] = dto["nodes"]
 		params["edges"] = dto["edges"]
-		result["template_id"] = tpl.ID
-		result["preview"] = workflow.HumanPreview(wfw)
+		result["template_id"] = tplID
+		result["preview"] = preview
 
 	case "run_workflow":
 		if req.RecipeID == "" && req.WorkflowID == "" && len(req.Nodes) == 0 {
-			writeErr(w, http.StatusBadRequest, "agent_ui_no_workflow",
+			writeErr(w, http.StatusBadRequest, errcode.AgentUINoWorkflow,
 				"run_workflow 需 recipe_id / workflow_id / nodes 之一（画布当前内容用 run_current）")
 			return
 		}
-		if s.sched == nil {
-			unavailable(w, "调度器")
+		if aerr := s.workflowsSvc().CheckRunNodes(); aerr != nil {
+			writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 			return
 		}
 		title := req.Title
 		nodes, edges := req.Nodes, req.Edges
 		if req.RecipeID != "" {
-			recipesMu.Lock()
-			recipes, err := loadRecipes(s.dataDir)
-			recipesMu.Unlock()
+			entry, err := s.recipesSvc().Lookup(req.RecipeID)
 			if err != nil {
-				writeRecipeStoreErr(w, err)
-				return
-			}
-			_, entry := findRecipe(recipes, req.RecipeID)
-			if entry == nil {
-				writeRecipeNotFound(w)
+				if errors.Is(err, recipes.ErrNotFound) {
+					writeErr(w, http.StatusNotFound, errcode.NotFound, "配方不存在")
+				} else {
+					writeErr(w, http.StatusInternalServerError, errcode.RecipeStoreError, err.Error())
+				}
 				return
 			}
 			if title == "" {
 				title = entry.Name
 			}
-			nodes, edges = previewToRunInput(entry.Preview)
+			nodes, edges = entry.Preview.RunInput()
 			params["recipe_id"] = entry.ID
 			params["name"] = entry.Name
 			params["preview"] = entry.Preview
 		} else if req.WorkflowID != "" {
-			if s.store == nil {
-				unavailable(w, "存储")
-				return
-			}
-			wf, err := s.store.GetWorkflow(req.WorkflowID)
-			if err != nil || wf == nil {
-				writeErr(w, http.StatusNotFound, "not_found", "工作流不存在")
+			wfID, wfTitle, dto, aerr := s.workflowsSvc().LoadWorkflow(req.WorkflowID)
+			if aerr != nil {
+				writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 				return
 			}
 			if title == "" {
-				title = wf.Title
+				title = wfTitle
 			}
-			dto := workflowDTO(wf)
 			rawNodes, _ := json.Marshal(dto["nodes"])
 			_ = json.Unmarshal(rawNodes, &nodes)
 			rawEdges, _ := json.Marshal(dto["edges"])
 			_ = json.Unmarshal(rawEdges, &edges)
-			params["workflow_id"] = wf.ID
-			params["name"] = wf.Title
+			params["workflow_id"] = wfID
+			params["name"] = wfTitle
 			params["nodes"] = dto["nodes"]
 			params["edges"] = dto["edges"]
 		}
 		if len(nodes) == 0 {
-			writeErr(w, http.StatusBadRequest, "agent_ui_no_workflow",
+			writeErr(w, http.StatusBadRequest, errcode.AgentUINoWorkflow,
 				"run_workflow 需 recipe_id / workflow_id / nodes 之一（画布当前内容用 run_current）")
 			return
 		}
 		if title == "" {
 			title = "未命名工作流"
 		}
-		if missing := unresolvedParamPlaceholders(nodes); len(missing) > 0 {
-			writeErr(w, http.StatusBadRequest, "missing_params",
-				"还不能运行，缺失参数："+strings.Join(missing, "、")+"（先 load_recipe 载入画布填参，或用模板 run 接口带 params）")
+		wfID, wfDTO, aerr := s.workflowsSvc().RunNodes(title, nodes, edges)
+		if aerr != nil {
+			writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 			return
 		}
-		wf, err := buildWorkflow(title, "", nodes, edges)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid_workflow", err.Error())
-			return
-		}
-		if err := s.sched.Submit(wf); err != nil {
-			writeErr(w, http.StatusBadRequest, "submit_failed", err.Error())
-			return
-		}
-		s.inc("workflows_submitted_total", nil)
-		result["workflow_id"] = wf.ID
-		result["workflow"] = workflowDTO(wf)
+		result["workflow_id"] = wfID
+		result["workflow"] = wfDTO
 		params["view"] = "canvas"
-		params["workflow_id"] = wf.ID
+		params["workflow_id"] = wfID
 		// The page shows the canvas; execution already submitted
 		// server-side, so this is display-only (bridge must not
 		// re-run it).
 		action = "open_view"
 
 	case "cancel_workflow":
-		if s.sched == nil {
-			unavailable(w, "调度器")
-			return
-		}
-		if err := s.sched.CancelWorkflow(req.WorkflowID); err != nil {
-			writeErr(w, http.StatusBadRequest, "cancel_failed", err.Error())
+		if aerr := s.workflowsSvc().CancelForAgentUI(req.WorkflowID); aerr != nil {
+			writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 			return
 		}
 		result["workflow_id"] = req.WorkflowID
@@ -470,7 +412,7 @@ func (s *Server) handleAgentUICommand(w http.ResponseWriter, r *http.Request) {
 
 	case "select_node":
 		if strings.TrimSpace(req.NodeID) == "" {
-			writeErr(w, http.StatusBadRequest, "agent_ui_bad_params", "node_id 不能为空")
+			writeErr(w, http.StatusBadRequest, errcode.AgentUIBadParams, "node_id 不能为空")
 			return
 		}
 		params["node_id"] = req.NodeID
@@ -478,7 +420,7 @@ func (s *Server) handleAgentUICommand(w http.ResponseWriter, r *http.Request) {
 	case "toast":
 		msg := strings.TrimSpace(req.Message)
 		if msg == "" {
-			writeErr(w, http.StatusBadRequest, "agent_ui_bad_params", "message 不能为空")
+			writeErr(w, http.StatusBadRequest, errcode.AgentUIBadParams, "message 不能为空")
 			return
 		}
 		if r := []rune(msg); len(r) > 200 {
@@ -493,32 +435,6 @@ func (s *Server) handleAgentUICommand(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "command": cmd,
 		"hint": "status=acknowledged 表示页面已执行；no_client/dispatched 时轮询 GET /api/agent-ui/state",
 	})
-}
-
-// previewToRunInput converts a stored recipe preview into the
-// nodes/edges shape buildWorkflow accepts (same as canvas run).
-func previewToRunInput(p *recipePreview) ([]json.RawMessage, []struct {
-	From         string `json:"from"`
-	To           string `json:"to"`
-	Branch       string `json:"branch"`
-	SourcePort   string `json:"source_port"`
-	SourceHandle string `json:"sourceHandle"`
-}) {
-	nodes := make([]json.RawMessage, 0, len(p.Nodes))
-	for _, n := range p.Nodes {
-		raw, _ := json.Marshal(n)
-		nodes = append(nodes, raw)
-	}
-	var edges []struct {
-		From         string `json:"from"`
-		To           string `json:"to"`
-		Branch       string `json:"branch"`
-		SourcePort   string `json:"source_port"`
-		SourceHandle string `json:"sourceHandle"`
-	}
-	raw, _ := json.Marshal(p.Edges)
-	_ = json.Unmarshal(raw, &edges)
-	return nodes, edges
 }
 
 type agentUIReport struct {
@@ -581,7 +497,7 @@ func (s *Server) handleAgentUIReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(req.ClientID) == "" || len(req.ClientID) > 80 {
-		writeErr(w, http.StatusBadRequest, "agent_ui_bad_client", "client_id 必填且不超过 80 字")
+		writeErr(w, http.StatusBadRequest, errcode.AgentUIBadClient, "client_id 必填且不超过 80 字")
 		return
 	}
 	agentUIMu.Lock()
@@ -621,6 +537,14 @@ func (s *Server) handleAgentUIReport(w http.ResponseWriter, r *http.Request) {
 					cmd.Status = "failed"
 				} else {
 					cmd.Status = "acknowledged"
+				}
+				// An acknowledged intent is done: clear the
+				// replayable desired slot, or every later page
+				// (new tab = new sessionStorage) re-executes it
+				// and yanks the user back to that view forever.
+				if cmd.Status == "acknowledged" &&
+					agentUIDesired["command_id"] == cmd.ID {
+					agentUIDesired = map[string]any{}
 				}
 				if d := strings.TrimSpace(req.Detail); d != "" {
 					if r := []rune(d); len(r) > 300 {

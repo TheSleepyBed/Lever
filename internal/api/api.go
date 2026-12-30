@@ -27,11 +27,11 @@ import (
 	"time"
 
 	"lever/frontend"
-	"lever/internal/config"
-	"lever/internal/obs"
-	"lever/internal/provider"
-	"lever/internal/scheduler"
-	"lever/internal/state"
+	appauth "lever/internal/app/auth"
+	"lever/internal/app/convert"
+	appsystem "lever/internal/app/system"
+	"lever/internal/infrastructure/errcode"
+	"lever/internal/observability/obs"
 )
 
 // distFS is the embedded Vue 3 + Vue Flow UI build (frontend/dist).
@@ -46,6 +46,7 @@ const (
 
 type session struct {
 	expires time.Time
+	remote  bool
 }
 
 type loginAttempt struct {
@@ -54,17 +55,37 @@ type loginAttempt struct {
 	last        time.Time
 }
 
+// Options is the server's own configuration: HTTP-adapter
+// facts only. Business subsystems arrive as application
+// services via WithServices (migration M8) — the api layer
+// holds no domain/infrastructure concrete types.
+type Options struct {
+	// CFOrigin is the configured Cloudflare origin (full origin
+	// or host), if any, for the Host/Origin allowlist.
+	CFOrigin string
+	// WorkspaceDir is the configured workspace (verbatim) for
+	// the approval whitelist rule; HasWorkspace reports whether
+	// a config was present at all.
+	WorkspaceDir string
+	HasWorkspace bool
+	// DiagnosticsConfig returns the redacted config summary for
+	// the diagnostics zip (without the model section, which the
+	// settings service owns); nil = no config-summary.json.
+	DiagnosticsConfig func() map[string]any
+	Log               obs.Logger
+	Metrics           *obs.Metrics
+	Bus               *obs.Bus
+	DataDir           string
+}
+
 // Server is the HTTP API server. Construct with New, serve Handler().
 type Server struct {
-	cfg     *config.Config
-	store   *state.Store
-	sched   *scheduler.Scheduler
-	llm     *provider.Client
-	log     obs.Logger
-	metrics *obs.Metrics
-	bus     *obs.Bus
-	dataDir string
-	deps    *Deps
+	opts     Options
+	log      obs.Logger
+	metrics  *obs.Metrics
+	bus      *obs.Bus
+	dataDir  string
+	services *Services
 
 	// authMu serializes argon2id hashing/verification (16MiB each).
 	authMu sync.Mutex
@@ -77,27 +98,22 @@ type Server struct {
 
 	agentTokenMu sync.Mutex
 	agentToken   string
-
-	// approvalDecideMu serializes approval decisions end-to-end
-	// (engine + scheduler + task) so concurrent approve/reject
-	// cannot both succeed (P2-10).
-	approvalDecideMu sync.Mutex
 }
 
 // New creates a Server. If no password is set yet it ensures the
-// one-time setup code file exists in dataDir.
-func New(cfg *config.Config, store *state.Store, sched *scheduler.Scheduler, llm *provider.Client, log obs.Logger, m *obs.Metrics, bus *obs.Bus, dataDir string) *Server {
+// one-time setup code file exists in the data dir.
+func New(opts Options) *Server {
 	s := &Server{
-		cfg: cfg, store: store, sched: sched, llm: llm, log: log, metrics: m, bus: bus,
-		dataDir:  dataDir,
+		opts: opts, log: opts.Log, metrics: opts.Metrics, bus: opts.Bus,
+		dataDir:  opts.DataDir,
 		sessions: make(map[string]*session),
 		attempts: make(map[string]*loginAttempt),
 	}
-	if err := ensureSetupCode(dataDir); err != nil && log != nil {
-		log.Error("setup_code_failed", "err", err.Error())
+	if err := appauth.EnsureSetupCode(opts.DataDir); err != nil && opts.Log != nil {
+		opts.Log.Error("setup_code_failed", "err", err.Error())
 	}
-	if _, err := s.ensureAgentToken(); err != nil && log != nil {
-		log.Error("agent_token_failed", "err", err.Error())
+	if _, err := s.ensureAgentToken(); err != nil && opts.Log != nil {
+		opts.Log.Error("agent_token_failed", "err", err.Error())
 	}
 	return s
 }
@@ -128,6 +144,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/capabilities", s.requireAuth(s.handleCapabilities))
 	mux.HandleFunc("GET /api/browser/status", s.requireAuth(s.handleBrowserStatus))
 	mux.HandleFunc("GET /api/metrics", s.requireAuth(s.handleMetrics))
+	mux.HandleFunc("GET /api/observability", s.requireAuth(s.handleObservability))
 	mux.HandleFunc("GET /api/diagnostics", s.requireAuth(s.handleDiagnostics))
 	s.registerIntegratedRoutes(mux)
 	return s.middleware(mux)
@@ -148,18 +165,18 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		}
 		if !s.hostAllowed(r.Host) {
 			s.logWarn("host_rejected", "host", r.Host, "path", r.URL.Path)
-			writeErr(w, http.StatusForbidden, "host_not_allowed", "Host 不在白名单内")
+			writeErr(w, http.StatusForbidden, errcode.HostNotAllowed, "Host 不在白名单内")
 			return
 		}
 		if origin := r.Header.Get("Origin"); origin != "" && !s.originAllowed(origin) {
 			s.logWarn("origin_rejected", "origin", origin, "path", r.URL.Path)
-			writeErr(w, http.StatusForbidden, "origin_not_allowed", "Origin 不在白名单内")
+			writeErr(w, http.StatusForbidden, errcode.OriginNotAllowed, "Origin 不在白名单内")
 			return
 		}
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.logWarn("panic_recovered", "path", r.URL.Path, "panic", fmt.Sprint(rec))
-				writeErr(w, http.StatusInternalServerError, "internal_error", "内部错误已恢复，请重试")
+				writeErr(w, http.StatusInternalServerError, errcode.InternalError, "内部错误已恢复，请重试")
 			}
 		}()
 		next.ServeHTTP(w, r)
@@ -168,10 +185,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 
 // cfOrigin returns the configured Cloudflare origin (full origin or host), if any.
 func (s *Server) cfOrigin() string {
-	if s.cfg == nil {
-		return ""
-	}
-	return strings.TrimSpace(s.cfg.UI.CFOrigin)
+	return strings.TrimSpace(s.opts.CFOrigin)
 }
 
 func hostOnly(hostport string) string {
@@ -214,8 +228,8 @@ func (s *Server) originAllowed(origin string) bool {
 // and the request must carry a valid session (else 401).
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !HasPassword(s.dataDir) {
-			writeErr(w, http.StatusForbidden, "setup_required", "尚未设置密码，请先完成初始化设置")
+		if !appauth.HasPassword(s.dataDir) {
+			writeErr(w, http.StatusForbidden, errcode.SetupRequired, "尚未设置密码，请先完成初始化设置")
 			return
 		}
 		// Scoped agent token (P0-1): allowlisted operation
@@ -223,11 +237,11 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 		// including when an owner cookie rides along.
 		if presentedAgentToken(r) != "" {
 			if !s.isAgentRequest(r) {
-				writeErr(w, http.StatusUnauthorized, "bad_agent_token", "agent token 不正确")
+				writeErr(w, http.StatusUnauthorized, errcode.BadAgentToken, "agent token 不正确")
 				return
 			}
 			if !agentAllowed(r.Method, r.URL.Path) {
-				writeErr(w, http.StatusForbidden, "agent_token_scope",
+				writeErr(w, http.StatusForbidden, errcode.AgentTokenScope,
 					"agent token 无权调用此接口（审批决定/权限设置/能力批准/设置类只能由主人会话操作）")
 				return
 			}
@@ -235,7 +249,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !s.sessionValid(r) {
-			writeErr(w, http.StatusUnauthorized, "unauthorized", "未登录或会话已过期")
+			writeErr(w, http.StatusUnauthorized, errcode.Unauthorized, "未登录或会话已过期")
 			return
 		}
 		next(w, r)
@@ -248,10 +262,10 @@ func (s *Server) sessionValid(r *http.Request) bool {
 		return false
 	}
 	// Persistent revocable sessions (integration): hashed at rest.
-	if d := s.dep(); d.Sessions != nil {
-		if _, err := d.Sessions.Validate(c.Value); err == nil {
-			return true
-		}
+	if remote, ok := s.authSvc().ValidatePersistentSession(c.Value); ok {
+		// A local session must not be replayed remotely:
+		// remote access requires the 2FA login path.
+		return remote || !s.isRemoteRequest(r)
 	}
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
@@ -263,12 +277,21 @@ func (s *Server) sessionValid(r *http.Request) bool {
 		delete(s.sessions, c.Value)
 		return false
 	}
-	return true
+	return sess.remote || !s.isRemoteRequest(r)
+}
+
+// revokeAllSessions invalidates every session (persistent + in-memory)
+// after password change / backup restore.
+func (s *Server) revokeAllSessions() {
+	s.authSvc().RevokeAllPersistentSessions()
+	s.sessMu.Lock()
+	s.sessions = map[string]*session{}
+	s.sessMu.Unlock()
 }
 
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) error {
-	if d := s.dep(); d.Sessions != nil {
-		token, _, err := d.Sessions.Create(s.isRemoteRequest(r), clientIP(r), r.UserAgent())
+	if token, wired, err := s.authSvc().CreatePersistentSession(
+		s.isRemoteRequest(r), clientIP(r), r.UserAgent()); wired {
 		if err != nil {
 			return err
 		}
@@ -279,7 +302,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) error {
 		})
 		return nil
 	}
-	token, err := newSessionToken()
+	token, err := appauth.NewSessionToken()
 	if err != nil {
 		return err
 	}
@@ -300,7 +323,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) error {
 		}
 		delete(s.sessions, oldest)
 	}
-	s.sessions[token] = &session{expires: now.Add(sessionTTL)}
+	s.sessions[token] = &session{expires: now.Add(sessionTTL), remote: s.isRemoteRequest(r)}
 	s.sessMu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: token, Path: "/",
@@ -326,7 +349,7 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(v); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_json", "请求体不是合法 JSON")
+		writeErr(w, http.StatusBadRequest, errcode.BadJSON, "请求体不是合法 JSON")
 		return false
 	}
 	return true
@@ -365,7 +388,7 @@ func isLoopback(r *http.Request) bool {
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	b, err := fs.ReadFile(distFS, "index.html")
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "ui_missing", "前端构建产物缺失")
+		writeErr(w, http.StatusInternalServerError, errcode.UIMissing, "前端构建产物缺失")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -382,12 +405,12 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // only before a password exists, and only with the one-time code from
 // dataDir/setup-code.txt.
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
-	if HasPassword(s.dataDir) {
-		writeErr(w, http.StatusConflict, "already_setup", "密码已设置，不能重复初始化")
+	if appauth.HasPassword(s.dataDir) {
+		writeErr(w, http.StatusConflict, errcode.AlreadySetup, "密码已设置，不能重复初始化")
 		return
 	}
 	if !isLoopback(r) {
-		writeErr(w, http.StatusForbidden, "loopback_only", "初始化只能在本机进行")
+		writeErr(w, http.StatusForbidden, errcode.LoopbackOnly, "初始化只能在本机进行")
 		return
 	}
 	var body struct {
@@ -400,37 +423,42 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if !s.checkLoginRate(w, r) {
 		return
 	}
-	want, err := readSetupCode(s.dataDir)
+	want, err := appauth.ReadSetupCode(s.dataDir)
 	if err != nil || want == "" {
-		writeErr(w, http.StatusForbidden, "setup_required", "一次性码不存在，请重启服务后查看数据目录")
+		writeErr(w, http.StatusForbidden, errcode.SetupRequired, "一次性码不存在，请重启服务后查看数据目录")
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(body.Code)), []byte(want)) != 1 {
 		s.recordLoginFail(r)
 		s.inc("auth_failures_total", map[string]string{"kind": "setup"})
-		writeErr(w, http.StatusForbidden, "bad_setup_code", "一次性码不正确")
+		writeErr(w, http.StatusForbidden, errcode.BadSetupCode, "一次性码不正确")
 		return
 	}
 	s.authMu.Lock()
-	err = SetPassword(s.dataDir, body.Password)
+	if appauth.HasPassword(s.dataDir) { // recheck inside lock: concurrent setup must not overwrite
+		s.authMu.Unlock()
+		writeErr(w, http.StatusConflict, errcode.AlreadySetup, "密码已设置，不能重复初始化")
+		return
+	}
+	err = appauth.SetPassword(s.dataDir, body.Password)
 	s.authMu.Unlock()
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_password", err.Error())
+		writeErr(w, http.StatusBadRequest, errcode.BadPassword, err.Error())
 		return
 	}
 	s.recordLoginSuccess(r)
 	s.logInfo("password_setup_done")
 	s.inc("auth_success_total", map[string]string{"kind": "setup"})
 	if err := s.createSession(w, r); err != nil {
-		writeErr(w, http.StatusInternalServerError, "session_failed", "创建会话失败")
+		writeErr(w, http.StatusInternalServerError, errcode.SessionFailed, "创建会话失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if !HasPassword(s.dataDir) {
-		writeErr(w, http.StatusForbidden, "setup_required", "尚未设置密码，请先完成初始化设置")
+	if !appauth.HasPassword(s.dataDir) {
+		writeErr(w, http.StatusForbidden, errcode.SetupRequired, "尚未设置密码，请先完成初始化设置")
 		return
 	}
 	var body struct {
@@ -449,52 +477,49 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// independent oracle and let them burn the owner's code with a
 	// wrong password. The second factor is only consumed after
 	// the password has passed.
-	af, err := readAuthFile(s.dataDir)
+	af, err := appauth.ReadAuthFile(s.dataDir)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "auth_unavailable", "无法读取密码文件")
+		writeErr(w, http.StatusInternalServerError, errcode.AuthUnavailable, "无法读取密码文件")
 		return
 	}
 	s.authMu.Lock()
-	ok := len(body.Password) <= maxPasswordLen && verifyPassword(body.Password, af.PasswordHash)
+	ok := len(body.Password) <= appauth.MaxPasswordLen && appauth.VerifyPassword(body.Password, af.PasswordHash)
 	s.authMu.Unlock()
 	if !ok {
 		s.recordLoginFail(r)
 		s.inc("auth_failures_total", map[string]string{"kind": "login"})
 		s.logWarn("login_failed", "ip", clientIP(r))
-		writeErr(w, http.StatusUnauthorized, "bad_credentials", "凭据不正确")
+		writeErr(w, http.StatusUnauthorized, errcode.BadCredentials, "凭据不正确")
 		return
 	}
 	// Remote access requires an enrolled second factor (fail-closed).
 	if s.isRemoteRequest(r) {
-		d := s.dep()
-		if d.TwoFA == nil || !d.TwoFA.Enrolled() {
-			writeErr(w, http.StatusForbidden, "twofa_required",
+		if enrolled, _ := s.authSvc().TwoFAEnrolled(); !enrolled {
+			writeErr(w, http.StatusForbidden, errcode.TwoFARequired,
 				"远程访问必须先在本机注册 TOTP 第二因素")
 			return
 		}
 		if body.TOTP == "" {
-			writeErr(w, http.StatusUnauthorized, "twofa_code_required", "请输入 TOTP 验证码")
+			writeErr(w, http.StatusUnauthorized, errcode.TwoFACodeRequired, "请输入 TOTP 验证码")
 			return
 		}
-		if err := d.TwoFA.Verify(body.TOTP); err != nil {
+		if err := s.authSvc().VerifyTwoFA(body.TOTP); err != nil {
 			s.recordLoginFail(r)
-			writeErr(w, http.StatusUnauthorized, "bad_credentials", "凭据不正确")
+			writeErr(w, http.StatusUnauthorized, errcode.BadCredentials, "凭据不正确")
 			return
 		}
 	} else if body.Recovery != "" {
 		// Recovery codes are local-only.
-		if d := s.dep(); d.TwoFA != nil {
-			if err := d.TwoFA.UseRecovery(body.Recovery, true); err != nil {
-				s.recordLoginFail(r)
-				writeErr(w, http.StatusUnauthorized, "bad_credentials", "凭据不正确")
-				return
-			}
+		if err := s.authSvc().UseRecoveryCode(body.Recovery); err != nil {
+			s.recordLoginFail(r)
+			writeErr(w, http.StatusUnauthorized, errcode.BadCredentials, "凭据不正确")
+			return
 		}
 	}
 	s.recordLoginSuccess(r)
 	s.inc("auth_success_total", map[string]string{"kind": "login"})
 	if err := s.createSession(w, r); err != nil {
-		writeErr(w, http.StatusInternalServerError, "session_failed", "创建会话失败")
+		writeErr(w, http.StatusInternalServerError, errcode.SessionFailed, "创建会话失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -509,7 +534,7 @@ func (s *Server) checkLoginRate(w http.ResponseWriter, r *http.Request) bool {
 		retry := int(time.Until(a.nextAllowed).Seconds()) + 1
 		w.Header().Set("Retry-After", fmt.Sprint(retry))
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"error": map[string]any{"code": "rate_limited", "message": "尝试过于频繁，请稍后再试", "retry_after_s": retry},
+			"error": map[string]any{"code": errcode.RateLimited, "message": "尝试过于频繁，请稍后再试", "retry_after_s": retry},
 		})
 		return false
 	}
@@ -562,11 +587,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.sessMu.Lock()
 		delete(s.sessions, c.Value)
 		s.sessMu.Unlock()
-		if d := s.dep(); d.Sessions != nil {
-			if sess, err := d.Sessions.Validate(c.Value); err == nil {
-				_ = d.Sessions.Revoke(sess.ID)
-			}
-		}
+		s.authSvc().RevokePersistentSessionByToken(c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: "", Path: "/", HttpOnly: true,
@@ -576,81 +597,38 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	d := s.dep()
 	out := map[string]any{"ok": true, "authenticated": true,
-		"remote": s.isRemoteRequest(r), "version": d.Version}
-	if d.TwoFA != nil {
-		out["twofa_enrolled"] = d.TwoFA.Enrolled()
+		"remote": s.isRemoteRequest(r), "version": s.systemSvc().Version}
+	if enrolled, wired := s.authSvc().TwoFAEnrolled(); wired {
+		out["twofa_enrolled"] = enrolled
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) queueDepth() int {
-	if s.sched == nil {
-		return 0
-	}
-	return s.sched.QueueDepth()
+	return s.workflowsSvc().QueueDepth()
 }
 
 func (s *Server) pendingApprovals() []map[string]any {
-	if s.sched == nil {
-		return []map[string]any{}
-	}
-	if p := s.sched.PendingApprovals(); p != nil {
-		return p
-	}
-	return []map[string]any{}
+	return s.approvalsSvc().PendingApprovals()
 }
 
 func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
-	if s.store == nil {
-		writeErr(w, http.StatusServiceUnavailable, "store_unavailable", "存储未就绪")
+	out, aerr := s.workflowsSvc().List()
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 		return
 	}
-	wfs, err := s.store.ListWorkflows(50)
-	if err != nil {
-		s.logWarn("list_workflows_failed", "err", err.Error())
-		writeErr(w, http.StatusInternalServerError, "store_error", "读取任务列表失败")
-		return
-	}
-	out := make([]any, 0, len(wfs))
-	for i, wf := range wfs {
-		if i < 10 { // node statuses for the recent ones (canvas)
-			runs, _ := s.store.NodeRuns(wf.ID)
-			out = append(out, workflowDTOWithRuns(wf, runs))
-		} else {
-			out = append(out, workflowDTO(wf))
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"workflows": out, "approvals": s.pendingApprovals(), "queue_depth": s.queueDepth(),
-	})
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleGetWorkflow(w http.ResponseWriter, r *http.Request) {
-	if s.store == nil {
-		writeErr(w, http.StatusServiceUnavailable, "store_unavailable", "存储未就绪")
+	out, aerr := s.workflowsSvc().Get(r.PathValue("id"))
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 		return
 	}
-	id := r.PathValue("id")
-	wf, err := s.store.GetWorkflow(id)
-	if err != nil || wf == nil {
-		writeErr(w, http.StatusNotFound, "not_found", "任务不存在")
-		return
-	}
-	runs, _ := s.store.NodeRuns(id)
-	events, _ := s.store.Events(id, 200)
-	runDTOs := make([]any, 0, len(runs))
-	for _, run := range runs {
-		runDTOs = append(runDTOs, nodeRunDTO(run))
-	}
-	if events == nil {
-		events = []map[string]any{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"workflow": workflowDTOWithRuns(wf, runs), "runs": runDTOs, "events": events,
-		"approvals": s.pendingApprovals(),
-	})
+	writeJSON(w, http.StatusOK, out)
 }
 
 // createWorkflowRequest is decoded key-normalized so both snake_case
@@ -668,38 +646,23 @@ type nodeRequest struct {
 	DependsOn       []string
 }
 
-func normalizeKeys(raw map[string]json.RawMessage) map[string]json.RawMessage {
-	out := make(map[string]json.RawMessage, len(raw))
-	for k, v := range raw {
-		nk := strings.ToLower(strings.ReplaceAll(k, "_", ""))
-		out[nk] = v
-	}
-	return out
-}
-
-func getField[T any](m map[string]json.RawMessage, key string, dst *T) {
-	if raw, ok := m[key]; ok {
-		_ = json.Unmarshal(raw, dst)
-	}
-}
-
 func parseNodeRequest(raw json.RawMessage) (nodeRequest, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nodeRequest{}, err
 	}
-	nm := normalizeKeys(m)
+	nm := convert.NormalizeKeys(m)
 	var n nodeRequest
-	getField(nm, "id", &n.ID)
-	getField(nm, "type", &n.Type)
-	getField(nm, "preset", &n.Preset)
-	getField(nm, "inputs", &n.Inputs)
-	getField(nm, "config", &n.Config)
-	getField(nm, "permissions", &n.Permissions)
-	getField(nm, "successcriteria", &n.SuccessCriteria)
-	getField(nm, "timeoutms", &n.TimeoutMs)
-	getField(nm, "sideeffect", &n.SideEffect)
-	getField(nm, "dependson", &n.DependsOn)
+	convert.GetField(nm, "id", &n.ID)
+	convert.GetField(nm, "type", &n.Type)
+	convert.GetField(nm, "preset", &n.Preset)
+	convert.GetField(nm, "inputs", &n.Inputs)
+	convert.GetField(nm, "config", &n.Config)
+	convert.GetField(nm, "permissions", &n.Permissions)
+	convert.GetField(nm, "successcriteria", &n.SuccessCriteria)
+	convert.GetField(nm, "timeoutms", &n.TimeoutMs)
+	convert.GetField(nm, "sideeffect", &n.SideEffect)
+	convert.GetField(nm, "dependson", &n.DependsOn)
 	return n, nil
 }
 
@@ -709,14 +672,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		snap = s.metrics.Snapshot()
 	}
 	snap["queue_depth"] = s.queueDepth()
-	snap["pending_approvals"] = len(s.mergedApprovals())
-	snap["rss_mb"] = rssMB(snap)
+	snap["pending_approvals"] = len(s.approvalsSvc().Merged())
+	snap["rss_mb"] = appsystem.RSSMB(snap)
 	if up, ok := snap["uptime_s"].(float64); ok {
 		snap["uptime"] = (time.Duration(up) * time.Second).Round(time.Second).String()
 	}
-	if d := s.dep(); d.Tasks != nil {
-		snap["lease"] = d.Tasks.Lease()
-		snap["task_queue"] = d.Tasks.QueueSnapshot()
+	if lease, ok := s.tasksSvc().LeaseSnapshot(); ok {
+		snap["lease"] = lease
+		queue, _ := s.tasksSvc().QueueSnapshot()
+		snap["task_queue"] = queue
 	}
 	writeJSON(w, http.StatusOK, snap)
 }
@@ -747,6 +711,10 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	snap["queue_depth"] = s.queueDepth()
 	snap["pending_approvals"] = s.pendingApprovals()
 	addJSON("metrics.json", snap)
+	// Aggregate observability (ADR-0010): model token/duration/
+	// error totals, approval audit counts+recent, retained
+	// correlated records. Records carry no prompts/payloads.
+	addJSON("observability.json", s.observabilitySvc().Report(obs.Query{Limit: 500}))
 
 	addJSON("runtime.json", map[string]any{
 		"go_version": runtime.Version(), "os": runtime.GOOS, "arch": runtime.GOARCH,
@@ -754,76 +722,21 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
 	})
 
-	if s.cfg != nil {
-		addJSON("config-summary.json", map[string]any{
-			"model":  s.diagnosticsModel(),
-			"ui":     map[string]any{"mode": s.cfg.UI.Mode, "listen": s.cfg.UI.Listen},
-			"search": map[string]any{"mode": s.cfg.Search.Mode},
-			"limits": map[string]any{
-				"daemon_rss_hard_mb": s.cfg.Limits.DaemonRSSHardMB,
-				"max_llm_jobs":       s.cfg.Limits.MaxLLMJobs,
-			},
-			"security": map[string]any{
-				"default_deny": s.cfg.Security.DefaultDeny,
-				"allow_lan":    s.cfg.Security.AllowLAN,
-				"allow_remote": s.cfg.Security.AllowRemote,
-			},
-		})
+	if s.opts.DiagnosticsConfig != nil {
+		summary := s.opts.DiagnosticsConfig()
+		summary["model"] = s.settingsSvc().DiagnosticsModel()
+		addJSON("config-summary.json", summary)
 	}
 
-	if s.store != nil {
-		if wfs, err := s.store.ListWorkflows(50); err == nil {
-			summaries := make([]any, 0, len(wfs))
-			for _, wf := range wfs {
-				summaries = append(summaries, map[string]any{
-					"id": wf.ID, "title": wf.Title, "status": string(wf.Status),
-					"nodes":      len(wf.Nodes),
-					"created_at": wf.CreatedAt.Format(time.RFC3339),
-					"updated_at": wf.UpdatedAt.Format(time.RFC3339),
-				})
-			}
-			addJSON("workflows-summary.json", summaries)
-		}
+	if summaries := s.workflowsSvc().Summaries(); summaries != nil {
+		addJSON("workflows-summary.json", summaries)
 	}
-	if d := s.dep(); d.Backup != nil || d.Watchdog != nil || d.Resource != nil || d.Cron != nil {
-		extra := map[string]any{"pending_approvals": len(s.mergedApprovals())}
-		if d.Watchdog != nil {
-			extra["watchdog"] = d.Watchdog.Last()
+	{
+		extra := map[string]any{"pending_approvals": len(s.approvalsSvc().Merged())}
+		if s.systemSvc().DiagnosticsExtra(extra) {
+			s.capabilitiesSvc().DiagnosticsExtra(extra)
+			addJSON("system-summary.json", extra)
 		}
-		if d.Resource != nil {
-			dec := d.Resource.Last()
-			extra["resource"] = map[string]any{"level": dec.Level.String(),
-				"allow_dispatch": dec.AllowDispatch, "reasons": dec.Reasons}
-		}
-		if d.Backup != nil {
-			if list, err := d.Backup.List(); err == nil {
-				extra["backups"] = list
-			}
-		}
-		if d.Cron != nil {
-			extra["cron"] = d.Cron.List()
-		}
-		if d.Skills != nil {
-			if list, err := d.Skills.List(); err == nil {
-				names := make([]any, 0, len(list))
-				for _, sk := range list {
-					names = append(names, map[string]any{"id": sk.Manifest.ID,
-						"status": string(sk.Status), "hash": sk.Hash})
-				}
-				extra["skills"] = names
-			}
-		}
-		if d.MCP != nil {
-			if list, err := d.MCP.List(); err == nil {
-				names := make([]any, 0, len(list))
-				for _, srv := range list {
-					names = append(names, map[string]any{"name": srv.Config.Name,
-						"status": string(srv.Status), "hash": srv.Hash})
-				}
-				extra["mcp"] = names
-			}
-		}
-		addJSON("system-summary.json", extra)
 	}
 
 	// Tail of the daemon log, if present (bounded to 64KiB).
@@ -837,19 +750,6 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(fw, "Lever 诊断包\n不含密码哈希、一次性码、节点输入/输出与记忆内容。\nagent.log.tail 可能含任务标题等运行信息，分享前请检查。\n")
 	}
 	s.logInfo("diagnostics_downloaded")
-}
-
-// diagnosticsModel reports current (hot-swapped) model settings with
-// the API key reduced to a boolean — never the key itself.
-func (s *Server) diagnosticsModel() map[string]any {
-	if s.llm != nil {
-		cur := s.llm.Settings()
-		return map[string]any{
-			"base_url": cur.BaseURL, "name": cur.Model,
-			"api_key_set": cur.APIKey != "",
-		}
-	}
-	return map[string]any{"provider": s.cfg.Model.Provider, "base_url": s.cfg.Model.BaseURL, "name": s.cfg.Model.Name}
 }
 
 func readTail(path string, max int64) ([]byte, error) {
@@ -868,171 +768,4 @@ func readTail(path string, max int64) ([]byte, error) {
 		}
 	}
 	return io.ReadAll(io.LimitReader(f, max))
-}
-
-// ---------- DTOs (stable snake_case wire format for the UI) ----------
-
-func workflowDTO(wf *state.Workflow) map[string]any {
-	return workflowDTOWithRuns(wf, nil)
-}
-
-func workflowDTOWithRuns(wf *state.Workflow, runs []*state.NodeRun) map[string]any {
-	if wf == nil {
-		return nil
-	}
-	runStatus := map[string]string{}
-	latestRun := map[string]*state.NodeRun{}
-	for _, run := range runs { // NodeRuns is chronological: last wins
-		runStatus[run.NodeID] = string(run.Status)
-		latestRun[run.NodeID] = run
-	}
-	nodes := make([]any, 0, len(wf.Nodes))
-	edges := make([]any, 0)
-	for _, n := range wf.Nodes {
-		name, _ := n.Config["name"].(string)
-		if name == "" {
-			name = n.Goal
-		}
-		if name == "" {
-			name = n.ID
-		}
-		objective := n.Goal
-		if objective == "" {
-			objective, _ = n.Inputs["objective"].(string)
-		}
-		if objective == "" {
-			objective, _ = n.Inputs["prompt"].(string)
-		}
-		x, _ := n.Config["x"].(float64)
-		y, _ := n.Config["y"].(float64)
-		nodeDTO := map[string]any{
-			"id": n.ID, "type": string(n.Type), "preset": n.Preset,
-			"role": n.Role, "goal": n.Goal, "name": name, "objective": objective,
-			"x": x, "y": y, "status": firstNonEmptyStr(runStatus[n.ID], "queued"),
-			"inputs": n.Inputs, "outputs": n.Outputs, "config": n.Config,
-			"permissions": n.Permissions, "success_criteria": n.SuccessCriteria,
-			"timeout_ms": n.TimeoutMs, "side_effect": string(n.SideEffect),
-			"depends_on": n.DependsOn, "idempotency_key": n.IdempotencyKey,
-		}
-		// exposed: missing in config means true; explicit false hides.
-		exposed := true
-		if v, ok := n.Config["exposed"].(bool); ok {
-			exposed = v
-		}
-		nodeDTO["exposed"] = exposed
-		// Failure identity on every node DTO (empty when healthy)
-		// so the canvas/detail never has to dig into runs.
-		nodeDTO["error_code"] = ""
-		nodeDTO["error_message"] = ""
-		nodeDTO["next_hint"] = ""
-		if run := latestRun[n.ID]; run != nil && run.Output != nil {
-			nodeDTO["next_hint"] = run.Output.NextHint
-			if run.Output.Error != nil {
-				nodeDTO["error_code"] = run.Output.Error.Code
-				nodeDTO["error_message"] = run.Output.Error.Message
-			}
-			if nodeDTO["error_code"] == "" {
-				nodeDTO["error_code"] = dataString(run.Output.Data, "error_code")
-			}
-			if nodeDTO["error_message"] == "" {
-				nodeDTO["error_message"] = dataString(run.Output.Data, "error")
-			}
-			if nodeDTO["error_message"] == "" &&
-				(run.Status == state.NodeStatusFailed || run.Status == state.NodeStatusUnknown) {
-				nodeDTO["error_message"] = run.Output.Summary
-			}
-			nodeDTO["reasoning"] = dataString(run.Output.Data, "reasoning", "thinking")
-			nodeDTO["content"] = dataString(run.Output.Data, "content", "output", "raw")
-			nodeDTO["output"] = dataString(run.Output.Data, "output", "content", "raw")
-		}
-		if run := latestRun[n.ID]; run != nil && nodeDTO["error_code"] == "" && run.ErrorCode != "" {
-			nodeDTO["error_code"] = run.ErrorCode
-		}
-		// Run timing for the canvas params panel (elapsed is shown
-		// there only, never inside the node card).
-		if run := latestRun[n.ID]; run != nil {
-			if run.StartedAt != nil {
-				nodeDTO["started_at"] = run.StartedAt.Format(time.RFC3339)
-			}
-			if run.FinishedAt != nil {
-				nodeDTO["finished_at"] = run.FinishedAt.Format(time.RFC3339)
-			}
-			if run.StartedAt != nil && run.FinishedAt != nil {
-				nodeDTO["duration_ms"] = run.FinishedAt.Sub(*run.StartedAt).Milliseconds()
-			}
-		}
-		nodes = append(nodes, nodeDTO)
-		for _, dep := range n.DependsOn {
-			edges = append(edges, map[string]any{"from": dep, "to": n.ID, "kind": "envelope"})
-		}
-	}
-	// Task-center fields ride along so canvas and task list agree.
-	agg := workflowTaskDTO(wf, runs)
-	return map[string]any{
-		"id": wf.ID, "title": wf.Title, "name": wf.Title, "template": wf.Template,
-		"status": string(wf.Status), "kind": "workflow", "workflow_id": wf.ID,
-		"progress": agg["progress"], "progress_label": agg["progress_label"],
-		"error": agg["error"], "error_code": agg["error_code"],
-		"error_message": agg["error_message"], "next_hint": agg["next_hint"],
-		"output": agg["output"], "content": agg["content"],
-		"reasoning": agg["reasoning"], "summary": agg["summary"],
-		"started_at": agg["started_at"], "finished_at": agg["finished_at"],
-		"duration_ms": agg["duration_ms"], "tokens_used": agg["tokens_used"],
-		"node_count": agg["node_count"], "nodes_done": agg["nodes_done"],
-		"nodes_failed": agg["nodes_failed"], "current_node": agg["current_node"],
-		"nodes": nodes, "edges": edges,
-		"created_at": wf.CreatedAt.Format(time.RFC3339),
-		"updated_at": wf.UpdatedAt.Format(time.RFC3339),
-	}
-}
-
-func nodeRunDTO(run *state.NodeRun) map[string]any {
-	if run == nil {
-		return nil
-	}
-	dto := map[string]any{
-		"run_id": run.RunID, "workflow_id": run.WorkflowID, "node_id": run.NodeID,
-		"attempt": run.Attempt, "status": string(run.Status),
-		"error_code": run.ErrorCode, "error_message": "", "next_hint": "",
-		"reasoning": "", "content": "", "output_text": "",
-		"side_effect_state": run.SideEffectState,
-	}
-	if run.StartedAt != nil && run.FinishedAt != nil {
-		dto["duration_ms"] = run.FinishedAt.Sub(*run.StartedAt).Milliseconds()
-	} else {
-		dto["duration_ms"] = durationMs(run.StartedAt, run.FinishedAt)
-	}
-	if run.StartedAt != nil {
-		dto["started_at"] = run.StartedAt.Format(time.RFC3339)
-	}
-	if run.FinishedAt != nil {
-		dto["finished_at"] = run.FinishedAt.Format(time.RFC3339)
-	}
-	if run.Output != nil {
-		out := map[string]any{
-			"status": state.NormalizeEnvelopeStatus(run.Output.Status), "summary": run.Output.Summary,
-			"artifacts": run.Output.Artifacts, "data": run.Output.Data,
-			"next_hint": run.Output.NextHint,
-		}
-		if run.Output.Error != nil {
-			out["error"] = map[string]any{"code": run.Output.Error.Code, "message": run.Output.Error.Message}
-			if dto["error_code"] == "" {
-				dto["error_code"] = run.Output.Error.Code
-			}
-			dto["error_message"] = run.Output.Error.Message
-		}
-		if dto["error_code"] == "" {
-			dto["error_code"] = dataString(run.Output.Data, "error_code")
-		}
-		if dto["error_message"] == "" {
-			dto["error_message"] = dataString(run.Output.Data, "error")
-		}
-		dto["next_hint"] = run.Output.NextHint
-		dto["reasoning"] = dataString(run.Output.Data, "reasoning", "thinking")
-		dto["content"] = dataString(run.Output.Data, "content", "output", "raw")
-		dto["output_text"] = dataString(run.Output.Data, "output", "content", "raw")
-		dto["tokens_used"] = tokensFromData(run.Output.Data)
-		dto["output"] = out
-	}
-	return dto
 }

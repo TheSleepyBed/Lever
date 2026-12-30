@@ -98,6 +98,25 @@ func TestAgentUICommandAckAndSnapshot(t *testing.T) {
 	if strings.Contains(body, "evil") || strings.Contains(body, "<script>") {
 		t.Errorf("snapshot must drop unknown fields: %s", body)
 	}
+	// Acking the desired open_view clears the replay slot: a
+	// later tab's hello must not re-execute the old intent.
+	var desiredID string
+	agentUIMu.Lock()
+	desiredID, _ = agentUIDesired["command_id"].(string)
+	agentUIMu.Unlock()
+	if desiredID == "" {
+		t.Fatal("desired intent not recorded for no-client open_view")
+	}
+	rec = doReq(t, h, "POST", "/api/agent-ui/report",
+		`{"client_id":"tab-1","command_id":"`+desiredID+`","ok":true,"view":"canvas"}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("desired ack status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(t, h, "POST", "/api/agent-ui/report",
+		`{"hello":true,"client_id":"tab-2","view":"chat","snapshot":{"view":"chat"}}`, cookie)
+	if strings.Contains(rec.Body.String(), "open_view") {
+		t.Fatalf("acknowledged desired intent replayed to a new tab: %s", rec.Body.String())
+	}
 }
 
 func TestAgentUILoadRecipeAndRunGuards(t *testing.T) {

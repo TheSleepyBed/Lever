@@ -9,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"lever/internal/config"
-	"lever/internal/obs"
+	appauth "lever/internal/app/auth"
+	"lever/internal/infrastructure/config"
+	"lever/internal/observability/obs"
 )
 
 type stubLogger struct{}
@@ -27,7 +28,7 @@ func newTestServer(t *testing.T) (http.Handler, string) {
 	cfg := &config.Config{}
 	cfg.UI.Mode = "local"
 	cfg.UI.Listen = "127.0.0.1:8787"
-	srv := New(cfg, nil, nil, nil, stubLogger{}, obs.NewMetrics(), obs.NewBus(), dataDir)
+	srv := New(Options{CFOrigin: cfg.UI.CFOrigin, WorkspaceDir: cfg.WorkspaceDir, HasWorkspace: true, Log: stubLogger{}, Metrics: obs.NewMetrics(), Bus: obs.NewBus(), DataDir: dataDir})
 	return srv.Handler(), dataDir
 }
 
@@ -84,7 +85,7 @@ func sessionCookieFrom(t *testing.T, rec *httptest.ResponseRecorder) *http.Cooki
 // logged-in session cookie.
 func setupAndLogin(t *testing.T, h http.Handler, dataDir string) *http.Cookie {
 	t.Helper()
-	codeRaw, err := os.ReadFile(filepath.Join(dataDir, setupCodeName))
+	codeRaw, err := os.ReadFile(filepath.Join(dataDir, appauth.SetupCodeName))
 	if err != nil {
 		t.Fatalf("setup code file missing: %v", err)
 	}
@@ -94,10 +95,10 @@ func setupAndLogin(t *testing.T, h http.Handler, dataDir string) *http.Cookie {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("setup status = %d, body=%s", rec.Code, rec.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, setupCodeName)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dataDir, appauth.SetupCodeName)); !os.IsNotExist(err) {
 		t.Errorf("setup code file should be deleted after setup")
 	}
-	if fi, err := os.Stat(filepath.Join(dataDir, authFileName)); err != nil {
+	if fi, err := os.Stat(filepath.Join(dataDir, appauth.AuthFileName)); err != nil {
 		t.Fatalf("auth.json missing after setup: %v", err)
 	} else if fi.Mode().Perm() != 0o600 {
 		t.Errorf("auth.json perm = %o, want 600", fi.Mode().Perm())

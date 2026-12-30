@@ -10,10 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"lever/internal/approval"
-	"lever/internal/config"
-	"lever/internal/obs"
-	"lever/internal/policy"
+	appapprovals "lever/internal/app/approvals"
+	"lever/internal/infrastructure/config"
+	"lever/internal/observability/obs"
+	"lever/internal/policy/approval"
+	"lever/internal/policy/policy"
 )
 
 func doAgentReq(t *testing.T, h http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
@@ -214,9 +215,9 @@ func TestDecideApprovalExpiredAndAlwaysAllowBinding(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.UI.Mode = "local"
 	cfg.UI.Listen = "127.0.0.1:8787"
-	srv := New(cfg, nil, nil, nil, stubLogger{}, obs.NewMetrics(), obs.NewBus(), dataDir)
+	srv := New(Options{CFOrigin: cfg.UI.CFOrigin, WorkspaceDir: cfg.WorkspaceDir, HasWorkspace: true, Log: stubLogger{}, Metrics: obs.NewMetrics(), Bus: obs.NewBus(), DataDir: dataDir})
 	engine := approval.NewEngine(nil)
-	srv.WithDeps(&Deps{Approvals: engine})
+	srv.WithServices(&Services{Approvals: &appapprovals.Service{Engine: engine}})
 	h := srv.Handler()
 	cookie := setupAndLogin(t, h, dataDir)
 

@@ -17,6 +17,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"lever/internal/infrastructure/atomicfile"
+	"lever/internal/infrastructure/errcode"
 )
 
 const agentTokenFileName = "agent-token"
@@ -62,12 +65,7 @@ func (s *Server) writeAgentTokenLocked(tok string) error {
 		return err
 	}
 	path := filepath.Join(s.dataDir, agentTokenFileName)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(tok+"\n"), 0o600); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmp, 0o600)
-	return os.Rename(tmp, path)
+	return atomicfile.WriteFile(path, []byte(tok+"\n"), 0o600)
 }
 
 func (s *Server) rotateAgentToken() (string, error) {
@@ -115,7 +113,7 @@ func (s *Server) isAgentRequest(r *http.Request) bool {
 func (s *Server) handleGetAgentToken(w http.ResponseWriter, r *http.Request) {
 	tok, err := s.ensureAgentToken()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "agent_token_failed", err.Error())
+		writeErr(w, http.StatusInternalServerError, errcode.AgentTokenFailed, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok})
@@ -124,7 +122,7 @@ func (s *Server) handleGetAgentToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRotateAgentToken(w http.ResponseWriter, r *http.Request) {
 	tok, err := s.rotateAgentToken()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "agent_token_failed", err.Error())
+		writeErr(w, http.StatusInternalServerError, errcode.AgentTokenFailed, err.Error())
 		return
 	}
 	s.logInfo("agent_token_rotated")
@@ -217,6 +215,14 @@ func agentAllowed(method, path string) bool {
 			return method == http.MethodGet || method == http.MethodPost
 		}
 		if len(seg) == 3 {
+			// export (read) and import (register, still pending
+			// owner approval) are agent-usable; approve is not.
+			if seg[2] == "export" {
+				return method == http.MethodGet
+			}
+			if seg[2] == "import" {
+				return method == http.MethodPost
+			}
 			return method == http.MethodGet || method == http.MethodPut
 		}
 		return len(seg) == 4 && seg[3] == "instantiate" && method == http.MethodPost
