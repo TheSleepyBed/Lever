@@ -71,6 +71,7 @@ function setDockScale(v){dockScale.value=v;storageSet(STORAGE_KEYS.dockScale,Str
 function setSidePanelOpen(v){sidePanelOpen.value=v}
  const toastMsg=ref('');let toastT
 function toast(m){toastMsg.value=m;clearTimeout(toastT);toastT=setTimeout(()=>toastMsg.value='',3400)}
+function dismissToast(){clearTimeout(toastT);toastMsg.value=''}
 const modal=ref(null)
  const backendDown=ref(false)
  const canvasEpoch=ref(0) /* bumped on every external canvas load */
@@ -102,7 +103,7 @@ function syncModels(available){
  if(Array.isArray(d.candidates))S.kbCandidates=d.candidates}
  const store={params,theme,setTheme,font,setFont,fontSize,setFontSize,S,
   sidePanelOpen,dockScale,setDockScale,setSidePanelOpen,
-  toastMsg,toast,modal,backendDown,canvasEpoch,canvasConflict,
+  toastMsg,toast,dismissToast,modal,backendDown,canvasEpoch,canvasConflict,
   lease,queueN,dshAutoStartOn,curNode,
   syncModels,applyModelDTO,applyKnowledge,
   pushLog:raw=>pushLogTo(S,raw),

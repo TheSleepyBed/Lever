@@ -6,7 +6,7 @@
      status polling + SSE, canvas draft sync / run / templates,
      and the agent-ui bridge hook. -->
 <script setup>
-import {reactive,ref,onMounted,onUnmounted,provide,watch} from 'vue'
+import {reactive,ref,computed,onMounted,onUnmounted,provide,watch} from 'vue'
 import Canvas from './components/Canvas.vue'
 import ApprovalCard from './components/ApprovalCard.vue'
 import Chat from './components/Chat.vue'
@@ -50,10 +50,21 @@ store.backupActions=createBackupActions(store)
 store.loadLive=loadLive;store.refreshView=refreshView
 store.refreshStatus=refreshStatus
 const {params,S,theme,setTheme,sidePanelOpen,setSidePanelOpen,toastMsg,
- toast,modal,backendDown,canvasEpoch,canvasConflict,lease,queueN,
+ toast,dismissToast,modal,backendDown,canvasEpoch,canvasConflict,lease,queueN,
  curNode,syncModels,applyKnowledge,pushLog}=store
 const {decide,decideBusy,rejectReasons}=store.approvals
 const {dshDownload,dshDecline}=store.envActions
+/* Dismissed canvas problems, keyed by message content: closing a
+   chip hides that exact problem; editing a param produces a new
+   message, which shows again. */
+const dismissedProblems=ref(new Set())
+const problemKey=p=>[p.severity||'',p.node_id||'',p.message||'',p.fix||''].join('\u0000')
+const visibleProblems=computed(()=>S.canvasProblems.filter(p=>!dismissedProblems.value.has(problemKey(p))))
+function dismissProblem(p){dismissedProblems.value=new Set(dismissedProblems.value).add(problemKey(p))}
+/* Backend-down banner can be closed; it re-arms once the backend is
+   back, so the next outage shows again. */
+const backendDownDismissed=ref(false)
+watch(backendDown,down=>{if(!down)backendDownDismissed.value=false})
 /* Backend health: any network-level fetch failure (daemon died /
    restarting) flips the banner on; /healthz is probed every 3s and
    the UI reloads live state by itself once the daemon is back, so
@@ -574,10 +585,10 @@ onMounted(async()=>{
   <div v-if="S.setup" class="field"><label>{{t('一次性码')}}</label><input class="inp" v-model="authForm.code"></div>
   <div class="field"><label>{{t('密码')}}</label><input class="inp" type="password" v-model="authForm.password" @keyup.enter="doAuth"></div>
   <div v-if="!S.setup" class="field"><label>TOTP（已启用 2FA 时填）</label><input class="inp num" v-model="authForm.totp"></div>
-  <div v-if="backendDown" class="backend-down u-m-8-0" role="alert">
+  <div v-if="backendDown&&!backendDownDismissed" class="backend-down u-m-8-0" role="alert">
    后端连接已断开（服务可能未启动或已退出）。正在自动重连…
    若长时间不恢复，请用 start-lever.bat 重新启动（崩溃原因见 lever-crash.log）。
-   <button class="btn sm" @click="checkMe">立即重试</button></div>
+   <button class="btn sm" @click="checkMe">立即重试</button><button class="dismiss-x" :aria-label="t('关闭')" @click="backendDownDismissed=true"><span aria-hidden="true">×</span></button></div>
   <p class="u-text-err" v-if="authForm.err">{{authForm.err}}</p>
   <button class="btn primary u-w-full" @click="doAuth">{{S.setup?'设置密码并进入':'登录'}}</button>
  </div>
@@ -598,23 +609,26 @@ onMounted(async()=>{
    <span v-if="S.demo" class="chip warn">{{t('演示数据模式')}}</span><div class="sp"></div>
    <button class="btn sm" @click="setTheme(theme==='dark'?'light':'dark')">{{t(theme==='dark'?'浅色模式':'深色模式')}}</button>
    <button class="btn sm" @click="logout">{{t('退出登录')}}</button></header>
-  <div v-if="backendDown" class="backend-down" role="alert">
+  <div v-if="backendDown&&!backendDownDismissed" class="backend-down" role="alert">
    后端连接已断开（服务可能已退出或正在重启）。正在自动重连…
    若长时间不恢复，请用 start-lever.bat 重新启动（崩溃原因见 lever-crash.log）。
-   <button class="btn sm" @click="probeHealth">立即重试</button></div>
+   <button class="btn sm" @click="probeHealth">立即重试</button><button class="dismiss-x" :aria-label="t('关闭')" @click="backendDownDismissed=true"><span aria-hidden="true">×</span></button></div>
 
   <div v-if="canvasConflict" class="backend-down canvas-conflict" role="alert">
    画布草稿冲突：服务端草稿已被 agent 或其他标签页更新，本地同步已暂停（不会静默覆盖）。
    <button class="btn sm" @click="resolveCanvasConflict('server')">载入服务端版</button>
    <button class="btn sm" @click="resolveCanvasConflict('local')">保留本地版覆盖服务端</button></div>
-  <div v-if="S.view==='canvas'&&S.canvasProblems.length" class="canvas-problems">
-   <button v-for="(p,i) in S.canvasProblems.slice(0,6)" :key="i" class="problem-chip"
-    :class="p.severity==='warning'?'warn':'err'"
-    :title="(p.fix||'')+(p.node_id?'（点击定位节点）':'')"
-    @click="p.node_id&&(S.selected=p.node_id)">
-    {{p.severity==='warning'?'⚠':'⛔'}} {{p.message}}<span v-if="p.fix" class="muted"> · {{p.fix}}</span>
-   </button>
-   <span v-if="S.canvasProblems.length>6" class="muted small">…共 {{S.canvasProblems.length}} 条</span>
+  <div v-if="S.view==='canvas'&&visibleProblems.length" class="canvas-problems">
+   <div v-for="p in visibleProblems.slice(0,6)" :key="problemKey(p)" class="problem-chip"
+    :class="p.severity==='warning'?'warn':'err'">
+    <button class="problem-main"
+     :title="(p.fix||'')+(p.node_id?'（点击定位节点）':'')"
+     @click="p.node_id&&(S.selected=p.node_id)">
+     {{p.severity==='warning'?'⚠':'⛔'}} {{p.message}}<span v-if="p.fix" class="muted"> · {{p.fix}}</span>
+    </button>
+    <button class="dismiss-x" :aria-label="t('关闭')" @click="dismissProblem(p)"><span aria-hidden="true">×</span></button>
+   </div>
+   <span v-if="visibleProblems.length>6" class="muted small">…共 {{visibleProblems.length}} 条</span>
   </div>
   <Canvas v-if="S.view==='canvas'" :nodes="S.nodes" :edges="S.edges" :selected="S.selected"
    :canvas-epoch="canvasEpoch" :subgraph-stack="S.subgraphStack"
@@ -678,7 +692,7 @@ onMounted(async()=>{
   <p v-if="!S.templates.length" class="muted">{{t('暂无模板（演示模式不拉取）。')}}</p>
   <button class="btn u-mt-12" @click="modal=null">{{t('关闭')}}</button></div>
 </div>
-<div class="toast" :class="{show:toastMsg}">{{toastMsg}}</div>
+<div class="toast" :class="{show:toastMsg}" role="status"><span>{{toastMsg}}</span><button v-if="toastMsg" class="dismiss-x" :aria-label="t('关闭')" @click="dismissToast"><span aria-hidden="true">×</span></button></div>
 </template>
 <style scoped>
 .chatpage{height:100%;min-height:0}
