@@ -1,25 +1,27 @@
 package api
 
+// Permission settings handlers: decoding + writing only; use
+// cases live in internal/app/policy.
+
 import (
 	"net/http"
 
-	"lever/internal/policy"
+	apppolicy "lever/internal/app/policy"
 )
 
 func (s *Server) handleGetPermissions(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true,
-		"permissions": policy.LoadPermissions(s.dataDir)})
+	writeJSON(w, http.StatusOK, s.policySvc().Get())
 }
 
 func (s *Server) handlePutPermissions(w http.ResponseWriter, r *http.Request) {
-	var p policy.Permissions
+	var p apppolicy.Permissions
 	if !decodeBody(w, r, &p) {
 		return
 	}
-	if err := policy.SavePermissions(s.dataDir, p); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_permissions", err.Error())
+	out, perr := s.policySvc().Put(p)
+	if perr != nil {
+		writeErr(w, perr.Status, perr.Code, perr.Msg)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true,
-		"permissions": policy.LoadPermissions(s.dataDir)})
+	writeJSON(w, http.StatusOK, out)
 }

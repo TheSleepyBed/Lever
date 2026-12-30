@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	appchat "lever/internal/app/chat"
+	appsystem "lever/internal/app/system"
+	apptasks "lever/internal/app/tasks"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +15,10 @@ import (
 	"strings"
 	"testing"
 
-	"lever/internal/config"
-	"lever/internal/obs"
-	"lever/internal/provider"
+	"lever/internal/infrastructure/config"
+	"lever/internal/model/gateway"
+	"lever/internal/model/provider"
+	"lever/internal/observability/obs"
 )
 
 // chatMockModel records the last request body and replies with
@@ -44,8 +48,18 @@ func newChatServer(t *testing.T, modelURL string) (http.Handler, string, *Server
 		BaseURL: modelURL + "/v1", Model: "mock-model-1", Temperature: -1,
 		RequestTimeoutMs: 5000,
 	}, stubLogger{}, obs.NewMetrics())
-	srv := New(cfg, nil, nil, llm, stubLogger{}, obs.NewMetrics(), obs.NewBus(), dataDir)
-	srv.WithDeps(&Deps{Workspace: dataDir})
+	metrics := obs.NewMetrics()
+	srv := New(Options{CFOrigin: cfg.UI.CFOrigin, WorkspaceDir: cfg.WorkspaceDir,
+		HasWorkspace: true, Log: stubLogger{}, Metrics: metrics,
+		Bus: obs.NewBus(), DataDir: dataDir})
+	srv.WithServices(&Services{
+		System: &appsystem.Service{Workspace: dataDir},
+		Chat: &appchat.Service{
+			DataDir: dataDir, Gateway: gateway.New(llm, nil),
+			Tasks: &apptasks.Service{}, Metrics: metrics,
+			SystemWorkspace: dataDir,
+		},
+	})
 	return srv.Handler(), dataDir, srv
 }
 
@@ -85,7 +99,7 @@ func TestChatDiscussRepliesInChatWithThinking(t *testing.T) {
 		t.Fatalf("history not forwarded: %d messages", len(msgs))
 	}
 	sys, _ := msgs[0].(map[string]any)["content"].(string)
-	if !strings.Contains(sys, "讨论模式") || !strings.Contains(sys, "/tmp/ws") {
+	if !strings.Contains(sys, "Discussion mode") || !strings.Contains(sys, "/tmp/ws") {
 		t.Fatalf("system prompt missing mode/workspace: %s", sys)
 	}
 }
@@ -127,7 +141,7 @@ func TestChatDiscussSmartSearchNotes(t *testing.T) {
 		t.Fatalf("search_note=%v", resp["search_note"])
 	}
 	// Search wired: results injected as untrusted reference.
-	srv.deps.ChatSearch = func(ctx context.Context, q string) (string, error) {
+	srv.services.Chat.Search = func(ctx context.Context, q string) (string, error) {
 		return "1. 标题\n   https://example.com\n   摘要", nil
 	}
 	rec = doReq(t, h, "POST", "/api/chat",
@@ -138,7 +152,7 @@ func TestChatDiscussSmartSearchNotes(t *testing.T) {
 	}
 	msgs, _ := last["messages"].([]any)
 	sys, _ := msgs[0].(map[string]any)["content"].(string)
-	if !strings.Contains(sys, "https://example.com") || !strings.Contains(sys, "不可信") {
+	if !strings.Contains(sys, "https://example.com") || !strings.Contains(sys, "untrusted") {
 		t.Fatalf("search results not injected safely: %s", sys)
 	}
 }
@@ -314,7 +328,7 @@ func messagesText(msgs []any) string {
 // Historical images must not be re-sent as base64 every round (only
 // the attachment text digest stays), past error notices stored as
 // assistant turns are filtered out, and the last user turn inlines
-// at most chatInlineImageCap images.
+// at most appchat.InlineImageCap images.
 func TestChatDiscussHistoryImagesNotResentAndErrorTurnsFiltered(t *testing.T) {
 	var last map[string]any
 	mock := chatMockModel(t, &last)
@@ -350,7 +364,7 @@ func TestChatDiscussHistoryImagesNotResentAndErrorTurnsFiltered(t *testing.T) {
 		t.Fatalf("error notices leaked into prompt: %s", text)
 	}
 	if !strings.Contains(text, "shot.png") ||
-		!strings.Contains(text, "历史轮次的图片未随消息重发") {
+		!strings.Contains(text, "Images from earlier turns were not resent") {
 		t.Fatalf("history attachment digest/note missing: %s", text)
 	}
 
@@ -368,7 +382,7 @@ func TestChatDiscussHistoryImagesNotResentAndErrorTurnsFiltered(t *testing.T) {
 	}
 	msgs, _ = last["messages"].([]any)
 	total, per := countImageParts(msgs)
-	if total != chatInlineImageCap || per[len(per)-1] != chatInlineImageCap {
+	if total != appchat.InlineImageCap || per[len(per)-1] != appchat.InlineImageCap {
 		t.Fatalf("image inline cap wrong: total=%d per=%v", total, per)
 	}
 }

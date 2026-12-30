@@ -9,9 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"lever/internal/browser"
-	"lever/internal/config"
-	"lever/internal/obs"
+	appbrowser "lever/internal/app/browser"
+	"lever/internal/infrastructure/config"
+	"lever/internal/observability/obs"
+	"lever/internal/tools/browser"
 )
 
 func TestBrowserSettingsAndRecipeImportEndpoints(t *testing.T) {
@@ -25,8 +26,8 @@ func TestBrowserSettingsAndRecipeImportEndpoints(t *testing.T) {
 			return []net.IP{net.ParseIP("198.18.0.114")}, nil
 		}},
 	})
-	srv := New(cfg, nil, nil, nil, stubLogger{}, obs.NewMetrics(), obs.NewBus(), dataDir)
-	srv.WithDeps(&Deps{Browser: mgr})
+	srv := New(Options{CFOrigin: cfg.UI.CFOrigin, WorkspaceDir: cfg.WorkspaceDir, HasWorkspace: true, Log: stubLogger{}, Metrics: obs.NewMetrics(), Bus: obs.NewBus(), DataDir: dataDir})
+	srv.WithServices(&Services{Browser: &appbrowser.Service{DataDir: dataDir, Manager: mgr}})
 	h := srv.Handler()
 
 	// Unauthenticated: refused.

@@ -1,27 +1,28 @@
 package api
 
-// Environment detection / first-run wizard + dsh supervision API.
-// dsh download requires explicit confirm=true in the request
-// body — the frontend shows a prompt first; declining records
-// direct mode. Nothing downloads silently.
+// Environment detection / first-run wizard + dsh supervision
+// routes: decoding + writing only. Use cases (including the
+// dsh-download confirm gate) live in internal/app/env.
 
 import (
 	"encoding/json"
 	"net/http"
+
+	"lever/internal/infrastructure/errcode"
 )
 
 func (s *Server) handleEnv(w http.ResponseWriter, r *http.Request) {
-	d := s.dep()
-	if d.EnvReport == nil {
+	svc := s.envSvc()
+	if svc.Report == nil {
 		unavailable(w, "环境检测")
 		return
 	}
-	writeJSON(w, http.StatusOK, d.EnvReport(r.Context()))
+	writeJSON(w, http.StatusOK, svc.Report(r.Context()))
 }
 
 func (s *Server) handleEnvFix(w http.ResponseWriter, r *http.Request) {
-	d := s.dep()
-	if d.EnvFix == nil {
+	svc := s.envSvc()
+	if svc.Fix == nil {
 		unavailable(w, "环境补全")
 		return
 	}
@@ -29,33 +30,29 @@ func (s *Server) handleEnvFix(w http.ResponseWriter, r *http.Request) {
 		ID string `json:"id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "需要 {id}")
+		writeErr(w, http.StatusBadRequest, errcode.BadRequest, "需要 {id}")
 		return
 	}
-	msg, err := d.EnvFix(r.Context(), body.ID)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "env_fix_failed", err.Error())
+	out, eerr := svc.FixEnv(r.Context(), body.ID)
+	if eerr != nil {
+		writeErr(w, eerr.Status, eerr.Code, eerr.Msg)
 		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
-}
-
-func (s *Server) handleDSHStatus(w http.ResponseWriter, r *http.Request) {
-	d := s.dep()
-	if d.DSHStatus == nil {
-		unavailable(w, "dsh 状态")
-		return
-	}
-	out := d.DSHStatus()
-	if d.DSHInstallStatus != nil {
-		out["install"] = d.DSHInstallStatus()
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (s *Server) handleDSHStatus(w http.ResponseWriter, r *http.Request) {
+	svc := s.envSvc()
+	if svc.DSHStatus == nil {
+		unavailable(w, "dsh 状态")
+		return
+	}
+	writeJSON(w, http.StatusOK, svc.Status())
+}
+
 func (s *Server) handleDSHAutoStart(w http.ResponseWriter, r *http.Request) {
-	d := s.dep()
-	if d.DSHSetAutoStart == nil {
+	svc := s.envSvc()
+	if svc.SetAutoStart == nil {
 		unavailable(w, "dsh 自动拉起设置")
 		return
 	}
@@ -63,22 +60,23 @@ func (s *Server) handleDSHAutoStart(w http.ResponseWriter, r *http.Request) {
 		Enabled *bool `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enabled == nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", "需要 {enabled: bool}")
+		writeErr(w, http.StatusBadRequest, errcode.BadRequest, "需要 {enabled: bool}")
 		return
 	}
-	if err := d.DSHSetAutoStart(r.Context(), *body.Enabled); err != nil {
-		writeErr(w, http.StatusInternalServerError, "dsh_autostart_failed", err.Error())
+	out, eerr := svc.SetAutoStartEnabled(r.Context(), *body.Enabled)
+	if eerr != nil {
+		writeErr(w, eerr.Status, eerr.Code, eerr.Msg)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auto_start": *body.Enabled})
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleDSHInstall starts the confirmed download. Without
 // confirm=true it returns the prompt payload and downloads
 // nothing.
 func (s *Server) handleDSHInstall(w http.ResponseWriter, r *http.Request) {
-	d := s.dep()
-	if d.DSHInstall == nil {
+	svc := s.envSvc()
+	if svc.Install == nil {
 		unavailable(w, "dsh 下载")
 		return
 	}
@@ -86,37 +84,34 @@ func (s *Server) handleDSHInstall(w http.ResponseWriter, r *http.Request) {
 		Confirm bool `json:"confirm"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	if !body.Confirm {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"needs_confirm": true,
-			"prompt":        "未找到 DeepSeek Harness。是否下载固定版并安装到 data/tools/dsh？（校验 sha512 哈希；拒绝则进入降级直连模式）",
-		})
+	out, started := svc.InstallDSH(body.Confirm)
+	if !started {
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	d.DSHInstall()
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "started": true})
+	writeJSON(w, http.StatusAccepted, out)
 }
 
 func (s *Server) handleDSHDecline(w http.ResponseWriter, r *http.Request) {
-	d := s.dep()
-	if d.DSHDecline == nil {
+	svc := s.envSvc()
+	if svc.Decline == nil {
 		unavailable(w, "dsh 拒绝下载")
 		return
 	}
-	if err := d.DSHDecline(); err != nil {
-		writeErr(w, http.StatusInternalServerError, "dsh_decline_failed", err.Error())
+	out, eerr := svc.DeclineDSH()
+	if eerr != nil {
+		writeErr(w, eerr.Status, eerr.Code, eerr.Msg)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "direct",
-		"mode_label": "降级直连模式：llm 节点直连模型，子 agent / dispatch 不可用"})
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleDSHPath saves a manually entered dsh path (empty
 // clears). The backend validates existence + --version before
 // persisting; manual path wins over auto-detection.
 func (s *Server) handleDSHPath(w http.ResponseWriter, r *http.Request) {
-	d := s.dep()
-	if d.DSHSetPath == nil {
+	svc := s.envSvc()
+	if svc.SetPath == nil {
 		unavailable(w, "dsh 路径设置")
 		return
 	}
@@ -124,16 +119,13 @@ func (s *Server) handleDSHPath(w http.ResponseWriter, r *http.Request) {
 		Path string `json:"path"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", "需要 {path}")
+		writeErr(w, http.StatusBadRequest, errcode.BadRequest, "需要 {path}")
 		return
 	}
-	resolved, ver, err := d.DSHSetPath(r.Context(), body.Path)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "dsh_path_invalid", err.Error())
+	out, eerr := svc.SetDSHPath(r.Context(), body.Path)
+	if eerr != nil {
+		writeErr(w, eerr.Status, eerr.Code, eerr.Msg)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "path": resolved, "version": ver,
-		"manual_path": body.Path,
-	})
+	writeJSON(w, http.StatusOK, out)
 }

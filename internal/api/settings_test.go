@@ -11,9 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"lever/internal/config"
-	"lever/internal/obs"
-	"lever/internal/provider"
+	appsettings "lever/internal/app/settings"
+	"lever/internal/infrastructure/config"
+	"lever/internal/model/gateway"
+	"lever/internal/model/provider"
+	"lever/internal/observability/obs"
 )
 
 // mockModel is a fake OpenAI-compatible server.
@@ -47,7 +49,14 @@ func newSettingsServer(t *testing.T) (http.Handler, string, *provider.Client) {
 		BaseURL: "http://127.0.0.1:1/v1", Model: "", Temperature: -1,
 		RequestTimeoutMs: 5000,
 	}, stubLogger{}, obs.NewMetrics())
-	srv := New(cfg, nil, nil, llm, stubLogger{}, obs.NewMetrics(), obs.NewBus(), dataDir)
+	metrics := obs.NewMetrics()
+	srv := New(Options{CFOrigin: cfg.UI.CFOrigin, WorkspaceDir: cfg.WorkspaceDir,
+		HasWorkspace: true, Log: stubLogger{}, Metrics: metrics,
+		Bus: obs.NewBus(), DataDir: dataDir})
+	srv.WithServices(&Services{Settings: &appsettings.Service{
+		DataDir: dataDir, LLM: llm, Gateway: gateway.New(llm, nil),
+		Log: stubLogger{}, Metrics: metrics,
+	}})
 	return srv.Handler(), dataDir, llm
 }
 

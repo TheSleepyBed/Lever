@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"lever/internal/app/convert"
 )
 
 const customCodeDef = `{
@@ -109,9 +111,9 @@ func TestCustomNodeCRUDAndInstantiate(t *testing.T) {
 		},
 	})
 	rawNodes := []json.RawMessage{nodeJSON}
-	wf, err := buildWorkflow("custom-wf", "", rawNodes, nil)
+	wf, err := convert.BuildWorkflow("custom-wf", "", rawNodes, nil)
 	if err != nil {
-		t.Fatalf("buildWorkflow with custom node: %v", err)
+		t.Fatalf("BuildWorkflow with custom node: %v", err)
 	}
 	if wf.Nodes[0].SideEffect != "external" || wf.Nodes[0].Inputs["amount"] != 1234.5 {
 		t.Fatalf("workflow node = %+v", wf.Nodes[0])
@@ -119,7 +121,7 @@ func TestCustomNodeCRUDAndInstantiate(t *testing.T) {
 	// Tampered snapshot hash is rejected at workflow build.
 	tampered := strings.ReplaceAll(string(nodeJSON), created.CustomNode.Hash,
 		"sha256:0000000000000000000000000000000000000000000000000000000000000000")
-	if _, err := buildWorkflow("custom-wf", "",
+	if _, err := convert.BuildWorkflow("custom-wf", "",
 		[]json.RawMessage{json.RawMessage(tampered)}, nil); err == nil {
 		t.Fatal("tampered snapshot hash accepted")
 	}

@@ -1,12 +1,8 @@
 package api
 
-// Custom node library API (自定义节点库): user/agent-defined node
-// definitions persisted in dataDir/custom-nodes.json. Registering a
-// definition makes it appear in the canvas node library (自定义
-// category); instantiating it yields a canvas node of type "custom"
-// with a hash-pinned definition snapshot. See
-// internal/customnode for the schema and docs/custom-nodes.md for
-// the agent-facing contract.
+// Custom node HTTP handlers: request decoding + response writing
+// only. Register/approve/instantiate/export/import use cases live
+// in internal/app/customnodes (application layer).
 //
 //	GET    /api/custom-nodes                 list (full definitions)
 //	POST   /api/custom-nodes                 register (201)
@@ -20,76 +16,72 @@ package api
 // stable custom_node_* strings.
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
-	"time"
 
-	"lever/internal/customnode"
+	"lever/internal/app/customnodes"
+	"lever/internal/infrastructure/errcode"
+	"lever/internal/infrastructure/zipguard"
 )
 
 // Body cap: definitions are bounded by field validation (code
-// 64KB, prompt 32KB, ...); 256KB leaves JSON-escaping headroom.
-const maxCustomNodeBodyBytes = 256 << 10
+// 64KB, prompt 32KB, package workflow 256KB, ...); 512KB leaves
+// JSON-escaping headroom.
+const maxCustomNodeBodyBytes = 512 << 10
 
-func decodeCustomNode(w http.ResponseWriter, r *http.Request) (*customnode.Definition, bool) {
+func (s *Server) customNodesSvc() *customnodes.Service {
+	if s.services != nil && s.services.CustomNodes != nil {
+		return s.services.CustomNodes
+	}
+	return &customnodes.Service{DataDir: s.dataDir}
+}
+
+// customNodeActor is the provenance the application layer
+// records, decided from the authenticated request.
+func (s *Server) customNodeActor(r *http.Request) string {
+	return customnodes.Actor(s.isAgentRequest(r))
+}
+
+func decodeCustomNode(w http.ResponseWriter, r *http.Request) (*customnodes.Definition, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCustomNodeBodyBytes))
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "custom_node_too_large", "请求超过上限，已拒绝")
+		writeErr(w, http.StatusBadRequest, errcode.CustomNodeTooLarge, "请求超过上限，已拒绝")
 		return nil, false
 	}
-	// Accept the bare definition or a {"custom_node": {...}} /
-	// {"node": {...}} wrapper, mirroring recipe import tolerance.
-	var wrapper struct {
-		CustomNode json.RawMessage `json:"custom_node"`
-		Node       json.RawMessage `json:"node"`
-	}
-	raw := body
-	if json.Unmarshal(body, &wrapper) == nil {
-		if len(wrapper.CustomNode) > 0 {
-			raw = wrapper.CustomNode
-		} else if len(wrapper.Node) > 0 {
-			raw = wrapper.Node
-		}
-	}
-	var def customnode.Definition
-	if err := json.Unmarshal(raw, &def); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_json", "请求体不是合法的自定义节点定义 JSON："+err.Error())
+	def, err := customnodes.DecodeDefinition(body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, errcode.BadJSON, "请求体不是合法的自定义节点定义 JSON："+err.Error())
 		return nil, false
 	}
-	// Server-owned fields are never taken from the caller.
-	def.Version = 0
-	def.Hash = ""
-	def.CreatedAt = time.Time{}
-	def.UpdatedAt = time.Time{}
-	return &def, true
+	return def, true
 }
 
 func writeCustomNodeErr(w http.ResponseWriter, err error) {
-	var ve *customnode.ValidationError
+	var ve *customnodes.ValidationError
 	switch {
 	case errors.As(err, &ve):
 		writeErr(w, http.StatusBadRequest, ve.Code, ve.Msg)
-	case errors.Is(err, customnode.ErrNotFound):
-		writeErr(w, http.StatusNotFound, "not_found", "自定义节点不存在")
-	case errors.Is(err, customnode.ErrConflict):
-		writeErr(w, http.StatusConflict, "custom_node_conflict", err.Error())
+	case errors.Is(err, customnodes.ErrNotFound):
+		writeErr(w, http.StatusNotFound, errcode.NotFound, "自定义节点不存在")
+	case errors.Is(err, customnodes.ErrConflict):
+		writeErr(w, http.StatusConflict, errcode.CustomNodeConflict, err.Error())
 	default:
-		writeErr(w, http.StatusInternalServerError, "custom_node_store_error", err.Error())
+		writeErr(w, http.StatusInternalServerError, errcode.CustomNodeStoreError, err.Error())
 	}
 }
 
 // GET /api/custom-nodes — full definitions (the palette needs the
 // whole definition to instantiate), updated_at descending.
 func (s *Server) handleListCustomNodes(w http.ResponseWriter, r *http.Request) {
-	nodes, err := customnode.List(s.dataDir)
+	nodes, err := s.customNodesSvc().List()
 	if err != nil {
 		writeCustomNodeErr(w, err)
 		return
 	}
 	if nodes == nil {
-		nodes = []*customnode.Definition{}
+		nodes = []*customnodes.Definition{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "custom_nodes": nodes})
 }
@@ -101,7 +93,7 @@ func (s *Server) handleCreateCustomNode(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	created, err := customnode.Create(s.dataDir, def)
+	created, err := s.customNodesSvc().Create(def, s.customNodeActor(r))
 	if err != nil {
 		writeCustomNodeErr(w, err)
 		return
@@ -112,7 +104,7 @@ func (s *Server) handleCreateCustomNode(w http.ResponseWriter, r *http.Request) 
 
 // GET /api/custom-nodes/{id}
 func (s *Server) handleGetCustomNode(w http.ResponseWriter, r *http.Request) {
-	def, err := customnode.Get(s.dataDir, r.PathValue("id"))
+	def, err := s.customNodesSvc().Get(r.PathValue("id"))
 	if err != nil {
 		writeCustomNodeErr(w, err)
 		return
@@ -127,7 +119,7 @@ func (s *Server) handleUpdateCustomNode(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	updated, err := customnode.Update(s.dataDir, r.PathValue("id"), def)
+	updated, err := s.customNodesSvc().Update(r.PathValue("id"), def, s.customNodeActor(r))
 	if err != nil {
 		writeCustomNodeErr(w, err)
 		return
@@ -138,7 +130,7 @@ func (s *Server) handleUpdateCustomNode(w http.ResponseWriter, r *http.Request) 
 // DELETE /api/custom-nodes/{id} — removes the library entry only;
 // instantiated canvas nodes keep their snapshot.
 func (s *Server) handleDeleteCustomNode(w http.ResponseWriter, r *http.Request) {
-	if err := customnode.Delete(s.dataDir, r.PathValue("id")); err != nil {
+	if err := s.customNodesSvc().Delete(r.PathValue("id")); err != nil {
 		writeCustomNodeErr(w, err)
 		return
 	}
@@ -150,12 +142,90 @@ func (s *Server) handleDeleteCustomNode(w http.ResponseWriter, r *http.Request) 
 // input defaults, output port names, hash-pinned snapshot). The
 // caller assigns id/x/y and may fill config.inputs values.
 func (s *Server) handleInstantiateCustomNode(w http.ResponseWriter, r *http.Request) {
-	def, err := customnode.Get(s.dataDir, r.PathValue("id"))
+	def, node, err := s.customNodesSvc().Instantiate(r.PathValue("id"))
 	if err != nil {
+		if errors.Is(err, customnodes.ErrPendingApproval) {
+			writeErr(w, http.StatusForbidden, errcode.CustomNodePendingApproval, err.Error())
+			return
+		}
 		writeCustomNodeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "custom_node": def, "node": def.Instantiate(),
+		"ok": true, "custom_node": def, "node": node,
+	})
+}
+
+// POST /api/custom-nodes/{id}/approve — owner review of an external
+// definition (agent/imported), owner-only: locks the reviewed hash.
+// The owner's own definitions never need this.
+func (s *Server) handleApproveCustomNode(w http.ResponseWriter, r *http.Request) {
+	def, err := s.customNodesSvc().Approve(r.PathValue("id"))
+	if err != nil {
+		writeCustomNodeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "custom_node": def})
+}
+
+// GET /api/custom-nodes/export[?id=] — portable JSON bundle:
+// {"custom_nodes":[definition,...]}. Server-owned fields
+// (approved_hash, timestamps) are stripped so the file can be
+// imported elsewhere; approval never travels with the file.
+func (s *Server) handleExportCustomNodes(w http.ResponseWriter, r *http.Request) {
+	out, err := s.customNodesSvc().Export(r.URL.Query().Get("id"))
+	if err != nil {
+		writeCustomNodeErr(w, err)
+		return
+	}
+	if r.URL.Query().Get("format") == "zip" {
+		raw, err := customnodes.ZipBundle(out)
+		if err != nil {
+			writeCustomNodeErr(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", `attachment; filename="lever-custom-nodes.zip"`)
+		_, _ = w.Write(raw)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "custom_nodes": out})
+}
+
+// POST /api/custom-nodes/import — external definitions, always
+// pending one owner review (whoever uploads them). Accepts the
+// same shapes as workflow zip import: multipart file=<zip|json>,
+// raw application/zip, JSON {zip_base64}, or plain definition
+// JSON (bundle / array / single). Per-item results. Shape
+// dispatch lives in app/customnodes (ImportPayload); this
+// handler only reads the body bytes.
+func (s *Server) handleImportCustomNodes(w http.ResponseWriter, r *http.Request) {
+	source := customnodes.ImportSource(s.isAgentRequest(r))
+	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	zipShape := ct == "multipart/form-data" || ct == "application/zip" ||
+		ct == "application/octet-stream" || ct == "application/x-zip-compressed"
+	var raw []byte
+	if zipShape {
+		var ok bool
+		raw, _, ok = readZipUpload(w, r)
+		if !ok {
+			return
+		}
+	} else {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, zipguard.MaxBodyBytes))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, errcode.CustomNodeTooLarge, "请求超过上限，已拒绝")
+			return
+		}
+		raw = body
+	}
+	out, ierr := s.customNodesSvc().ImportPayload(raw, source, zipShape)
+	if ierr != nil {
+		writeErr(w, http.StatusBadRequest, ierr.Code, ierr.Msg)
+		return
+	}
+	s.inc("custom_nodes_imported_total", map[string]string{"source": source})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "imported": out.Imported, "pending_review": out.Pending, "results": out.Results,
 	})
 }

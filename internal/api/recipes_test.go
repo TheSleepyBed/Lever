@@ -12,9 +12,25 @@ import (
 	"testing"
 	"time"
 
-	"lever/internal/config"
-	"lever/internal/obs"
+	"lever/internal/app/recipes"
+	"lever/internal/infrastructure/config"
+	"lever/internal/observability/obs"
 )
+
+// goodRecipe is the shared import fixture (same literal as the
+// application-layer test in internal/app/recipes).
+const goodRecipe = `{
+  "name": "workflow", "version": 1,
+  "nodes": [
+    {"id":"n1","type":"llm","name":"规划","x":40,"y":160,"objective":"拆任务","preset":"planner",
+     "config":{"api_key":"sk-should-not-survive","approved":true,"nested":{"token":"x","keep":1}},"exposed":true},
+    {"id":"n2","type":"http","name":"请求","x":340,"y":160,"objective":"https://example.com",
+     "config":{"url":"https://example.com","method":"GET","headers":"Authorization: Bearer abc"},
+     "permissions":["write"],"side_effect":"read_only","status":"succeeded"}
+  ],
+  "edges": [{"from":"n1","to":"n2","kind":"text"}],
+  "models": ["qwen"], "dependencies": [{"name":"demo-skill","version":"v1"}]
+}`
 
 // libRecipe carries secrets in a node config, a header line and a
 // dependency entry; none of the values may ever reach disk.
@@ -33,13 +49,13 @@ const libRecipe = `{
 }`
 
 type recipeMetaJSON struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	NodeCount int            `json:"node_count"`
-	EdgeCount int            `json:"edge_count"`
-	CreatedAt string         `json:"created_at"`
-	UpdatedAt string         `json:"updated_at"`
-	Preview   *recipePreview `json:"preview"`
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	NodeCount int              `json:"node_count"`
+	EdgeCount int              `json:"edge_count"`
+	CreatedAt string           `json:"created_at"`
+	UpdatedAt string           `json:"updated_at"`
+	Preview   *recipes.Preview `json:"preview"`
 }
 
 func recipesServer(t *testing.T) (http.Handler, string, *http.Cookie) {
@@ -235,11 +251,11 @@ func TestRecipesSecretsNeverStored(t *testing.T) {
 	h, dataDir, cookie := recipesServer(t)
 	created := createRecipe(t, h, cookie, `{"name":"带密钥","recipe":`+libRecipe+`}`)
 
-	raw, err := os.ReadFile(filepath.Join(dataDir, recipesFileName))
+	raw, err := os.ReadFile(filepath.Join(dataDir, recipes.FileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(filepath.Join(dataDir, recipesFileName)); err != nil {
+	if fi, err := os.Stat(filepath.Join(dataDir, recipes.FileName)); err != nil {
 		t.Fatal(err)
 	} else if fi.Mode().Perm() != 0o600 {
 		t.Errorf("recipes.json perm = %o, want 600", fi.Mode().Perm())
@@ -274,7 +290,7 @@ func TestRecipesPersistenceReread(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.UI.Mode = "local"
 	cfg.UI.Listen = "127.0.0.1:8787"
-	srv2 := New(cfg, nil, nil, nil, stubLogger{}, obs.NewMetrics(), obs.NewBus(), dataDir)
+	srv2 := New(Options{CFOrigin: cfg.UI.CFOrigin, WorkspaceDir: cfg.WorkspaceDir, HasWorkspace: true, Log: stubLogger{}, Metrics: obs.NewMetrics(), Bus: obs.NewBus(), DataDir: dataDir})
 	h2 := srv2.Handler()
 	rec := doReq(t, h2, "POST", "/api/login", `{"password":"correct-horse-1"}`)
 	cookie2 := sessionCookieFrom(t, rec)
@@ -292,7 +308,7 @@ func TestRecipesPersistenceReread(t *testing.T) {
 
 func TestRecipesCorruptFileNotCleared(t *testing.T) {
 	h, dataDir, cookie := recipesServer(t)
-	path := filepath.Join(dataDir, recipesFileName)
+	path := filepath.Join(dataDir, recipes.FileName)
 	if err := os.WriteFile(path, []byte("{not json!!"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -336,20 +352,20 @@ func TestRecipesValidationAndLimits(t *testing.T) {
 		t.Errorf("blank recipe name fallback = %q, want 导入的配方", got.Name)
 	}
 	// resolveRecipeName itself still rejects a truly empty name.
-	if _, err := resolveRecipeName("", &recipePreview{}); err == nil {
+	if _, err := recipes.ResolveName("", &recipes.Preview{}); err == nil {
 		t.Error("resolveRecipeName with no name anywhere must reject")
-	} else if re, ok := err.(*recipeError); !ok || re.code != "recipe_name_required" {
+	} else if re, ok := err.(*recipes.Error); !ok || re.Code != "recipe_name_required" {
 		t.Errorf("resolveRecipeName err = %v", err)
 	}
 	// Name length cap (runes): 121 rejected, 120 accepted.
-	long := strings.Repeat("名", maxRecipeNameRunes+1)
+	long := strings.Repeat("名", recipes.MaxNameRunes+1)
 	body, _ := json.Marshal(map[string]any{"name": long, "recipe": json.RawMessage(libRecipe)})
 	rec = doReq(t, h, "POST", "/api/recipes", string(body), cookie)
 	if rec.Code != http.StatusBadRequest || errCode(t, rec) != "recipe_name_too_long" {
 		t.Errorf("long name = %d %s", rec.Code, rec.Body.String())
 	}
 	body, _ = json.Marshal(map[string]any{
-		"name": strings.Repeat("名", maxRecipeNameRunes), "recipe": json.RawMessage(libRecipe)})
+		"name": strings.Repeat("名", recipes.MaxNameRunes), "recipe": json.RawMessage(libRecipe)})
 	okRecipe := createRecipe(t, h, cookie, string(body))
 	// Rename to empty / too long rejected the same way.
 	rec = doReq(t, h, "PATCH", "/api/recipes/"+okRecipe.ID, `{"name":"  "}`, cookie)
@@ -359,17 +375,17 @@ func TestRecipesValidationAndLimits(t *testing.T) {
 
 	// Library cap: seed a full library directly, then create and
 	// duplicate must both refuse with 409.
-	seed := make([]*savedRecipe, 0, maxSavedRecipes)
+	seed := make([]*recipes.Saved, 0, recipes.MaxSaved)
 	now := time.Now().UTC()
-	for i := 0; i < maxSavedRecipes; i++ {
-		seed = append(seed, &savedRecipe{
+	for i := 0; i < recipes.MaxSaved; i++ {
+		seed = append(seed, &recipes.Saved{
 			ID: fmt.Sprintf("rcp_seed%03d", i), Name: fmt.Sprintf("种子%d", i),
 			CreatedAt: now, UpdatedAt: now,
-			Preview: &recipePreview{Name: "种子", Version: 1,
+			Preview: &recipes.Preview{Name: "种子", Version: 1,
 				Nodes: []map[string]any{}, Edges: []map[string]any{}},
 		})
 	}
-	if err := saveRecipes(dataDir, seed); err != nil {
+	if err := recipes.Save(dataDir, seed); err != nil {
 		t.Fatal(err)
 	}
 	rec = doReq(t, h, "POST", "/api/recipes", `{"name":"x","recipe":`+libRecipe+`}`, cookie)
