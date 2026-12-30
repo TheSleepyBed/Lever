@@ -6,7 +6,11 @@
 // Usage:
 //
 //	lever-linux [-config config.toml] [-data dir] [-workspace dir]
+//	lever-linux -version                     # print version, exit
 //	lever-linux -set-password [-data dir]   # set password from console, exit
+//	lever-linux export-approvals [-data dir] [-out approvals.json]
+//	                                        # read-only downgrade export of
+//	                                        # approval_cards to legacy JSON
 //	lever-linux collab-mcp [-config ...]    # collaboration MCP server (stdio),
 //	                                  # spawned by dsh via cordis.patch.yml
 package main
@@ -27,13 +31,20 @@ import (
 	"syscall"
 	"time"
 
-	"lever/internal/api"
+	"lever/internal/agent/daemon"
+	appauth "lever/internal/app/auth"
+	apptasks "lever/internal/app/tasks"
 	"lever/internal/compose"
-	"lever/internal/config"
-	"lever/internal/daemon"
-	"lever/internal/obs"
-	"lever/internal/provider"
-	"lever/internal/state"
+	"lever/internal/infrastructure/approvalstore"
+	"lever/internal/infrastructure/config"
+	"lever/internal/infrastructure/database"
+	"lever/internal/infrastructure/env"
+	"lever/internal/infrastructure/instancelock"
+	"lever/internal/infrastructure/state"
+	"lever/internal/infrastructure/storage"
+	"lever/internal/infrastructure/version"
+	"lever/internal/model/provider"
+	"lever/internal/observability/obs"
 	"lever/server/mcp/collaboration"
 )
 
@@ -77,14 +88,22 @@ func run() error {
 	if len(os.Args) > 1 && os.Args[1] == "collab-mcp" {
 		return runCollabMCP(os.Args[2:])
 	}
+	if len(os.Args) > 1 && os.Args[1] == "export-approvals" {
+		return runExportApprovals(os.Args[2:])
+	}
 	configPath := flag.String("config", "config.toml", "配置文件路径（不存在则用默认值）")
 	dataFlag := flag.String("data", "", "数据目录（覆盖配置）")
 	workspaceFlag := flag.String("workspace", "", "工作区目录（覆盖配置）")
 	setPassword := flag.Bool("set-password", false, "在控制台设置密码后退出")
+	showVersion := flag.Bool("version", false, "打印版本号后退出")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("Lever " + version.Version)
+		return nil
+	}
 
 	// Soft memory limit (v3 §16.2). Respect an explicit GOMEMLIMIT env.
-	if os.Getenv("GOMEMLIMIT") == "" {
+	if !env.IsSet(env.GoMemLimit) {
 		debug.SetMemoryLimit(384 << 20) // 384MiB: zip import (20MB/50MB) + ACP lines must not GC-thrash/OOM beside the local model
 	}
 
@@ -121,7 +140,7 @@ func run() error {
 	// a genuinely running instance still fails after the window.
 	var release func()
 	for deadline := time.Now().Add(15 * time.Second); ; {
-		release, err = state.AcquireInstanceLock(dataDir)
+		release, err = instancelock.Acquire(dataDir)
 		if err == nil {
 			break
 		}
@@ -144,10 +163,18 @@ func run() error {
 	metrics := obs.NewMetrics()
 	bus := obs.NewBus()
 
-	store, err := state.Open(filepath.Join(dataDir, "state.db"), log)
+	// M12 step 2: one database handle for the whole daemon
+	// process, shared by the state repository and the core's
+	// storage repository. database.Open owns schema/migration;
+	// deferred LIFO order closes core, then store (borrowing,
+	// no-op), then this handle.
+	handle, err := database.Open(filepath.Join(dataDir, "state.db"))
 	if err != nil {
 		return fmt.Errorf("open state: %w", err)
 	}
+	defer handle.Close()
+	log.Info("state_opened", "path", filepath.Join(dataDir, "state.db"))
+	store := state.New(handle, log)
 	defer store.Close()
 
 	// Crash recovery: nodes left "running" become "unknown" and need
@@ -165,7 +192,7 @@ func run() error {
 	seed := provider.Settings{
 		BaseURL:          cfg.Model.BaseURL,
 		Model:            cfg.Model.Name,
-		APIKey:           os.Getenv("OPENAI_API_KEY"),
+		APIKey:           env.Get(env.OpenAIAPIKey),
 		Temperature:      -1,
 		MaxInputTokens:   cfg.Model.MaxInputTokens,
 		MaxOutputTokens:  cfg.Model.MaxOutputTokens,
@@ -197,8 +224,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	core, err := daemon.OpenCoreWithMount(cfg, dataDir, workspaceDir, log, bus,
-		[]string{"collab-mcp", "-config", absConfig, "-data", dataDir, "-workspace", workspaceDir})
+	core, err := daemon.OpenCoreWithStore(cfg, dataDir, workspaceDir, log, bus,
+		[]string{"collab-mcp", "-config", absConfig, "-data", dataDir, "-workspace", workspaceDir},
+		storage.New(handle))
 	if err != nil {
 		return fmt.Errorf("open core: %w", err)
 	}
@@ -261,7 +289,7 @@ func run() error {
 	}()
 
 	fmt.Fprintf(os.Stderr, "Lever 已启动：http://%s\n", listen)
-	if !api.HasPassword(dataDir) {
+	if !appauth.HasPassword(dataDir) {
 		fmt.Fprintf(os.Stderr, "尚未设置密码：打开上面的地址，用 %s 中的一次性码完成首次设置；或运行 lever-linux / lever-windows.exe -set-password。\n",
 			filepath.Join(dataDir, "setup-code.txt"))
 	}
@@ -330,10 +358,11 @@ func consoleSetPassword(dataDir string) error {
 	if pw1 != pw2 {
 		return errors.New("两次输入的密码不一致")
 	}
-	if err := api.SetPassword(dataDir, pw1); err != nil {
+	if err := appauth.SetPassword(dataDir, pw1); err != nil {
 		return err
 	}
-	fmt.Fprintln(os.Stderr, "密码已设置。")
+	_ = appauth.RevokeAllSessionsFile(dataDir) // old sessions die with the old password
+	fmt.Fprintln(os.Stderr, "密码已设置，旧会话已全部撤销。")
 	return nil
 }
 
@@ -388,5 +417,32 @@ func runCollabMCP(args []string) error {
 	ctx, stop := daemon.SignalContext()
 	defer stop()
 	go core.Run(ctx)
-	return collaboration.New(core.Tasks).Serve(ctx, os.Stdin, os.Stdout)
+	srv := collaboration.New(&apptasks.Service{Tasks: core.Tasks})
+	srv.Browser = collaboration.NewBrowserClient(cfg.UI.Listen, dataDir)
+	return srv.Serve(ctx, os.Stdin, os.Stdout)
+}
+
+// runExportApprovals is the read-only downgrade tool: export
+// approval_cards from <data>/state.db to the legacy
+// approvals.json shape an old build reads. It never opens the
+// database for writing and refuses to overwrite the output.
+// One-way transport only — later DB decisions do not flow back
+// (M12 migration doc §5.2).
+func runExportApprovals(args []string) error {
+	fs := flag.NewFlagSet("export-approvals", flag.ContinueOnError)
+	dataFlag := fs.String("data", "data", "数据目录（state.db 所在目录）")
+	outFlag := fs.String("out", "", "输出 approvals.json 路径（默认 <data>/approvals.json）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	out := *outFlag
+	if out == "" {
+		out = filepath.Join(*dataFlag, "approvals.json")
+	}
+	n, err := approvalstore.ExportLegacyJSON(filepath.Join(*dataFlag, "state.db"), out)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "已导出 %d 张审批卡到 %s（只读导出；导出后 DB 中的新决定不会回流到该文件）\n", n, out)
+	return nil
 }

@@ -7,7 +7,7 @@
 roles:
   - name: researcher
     description: "资料搜集与核实"
-    tools: [search, fetch, file_read]
+    tools: [search, fetch, file_read, browser]
     permission_level: 1
   - name: analyst
     description: "数据分析"
@@ -27,7 +27,7 @@ roles:
     permission_level: 0
   - name: operator
     description: "受控本机操作"
-    tools: [file_read, file_write, shell]
+    tools: [file_read, file_write, shell, browser]
     permission_level: 3
   - name: writer
     description: "写作与整理成文"

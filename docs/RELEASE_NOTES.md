@@ -1,4 +1,4 @@
-# Lever v0.30
+# Lever v0.40
 
 **Small agents. Big tasks. One coordinated system.**
 
@@ -13,6 +13,14 @@ Lever helps a small local model get complex work done. A main agent breaks a tas
 - **Knowledge base and browser** — Search your own documents, and let agents open web pages when a task needs it.
 - **Skills and MCP** — Import skill and MCP packages from zip files, turn them on or off, and keep them in sync.
 - **Editable prompts** — All agent prompts live in the `prompt/` folder. Edit them in any text editor; no rebuild needed.
+
+## v0.40 cleanup (architecture, no behaviour change)
+
+- **State cleanup migration (schema v5)** — eight dead tables and three dead columns are dropped on upgrade, and the task-approval status column gains a CHECK constraint. A pre-migration snapshot is kept for rollback; if an old database holds an unknown approval status, the upgrade stops and leaves the database untouched instead of guessing.
+- **approvals.json retired** — approval cards live only in the database now. Old files are still imported once on upgrade; `lever export-approvals` writes a read-only legacy copy for downgrade.
+- **Backup scope fixed** — backups cover the database and user content only (no secrets, no approvals.json), carry format/schema/app versions, and refuse to restore a newer-schema snapshot. Restoring asks for a restart.
+- **Node handlers split by category** — the former single handlers package is now ten category packages over one shared nodekit seam; node behaviour is unchanged.
+- **One version number** — the binary, API, backup manifest, README and packages all report v0.40 from a single source; `lever -version` prints it.
 
 ## Getting started
 
