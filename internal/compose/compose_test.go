@@ -20,12 +20,12 @@ import (
 
 	"context"
 
+	"lever/internal/agent/daemon"
 	"lever/internal/api"
-	"lever/internal/config"
-	"lever/internal/daemon"
-	"lever/internal/obs"
-	"lever/internal/provider"
-	"lever/internal/state"
+	"lever/internal/infrastructure/config"
+	"lever/internal/infrastructure/state"
+	"lever/internal/model/provider"
+	"lever/internal/observability/obs"
 )
 
 type testEnv struct {
