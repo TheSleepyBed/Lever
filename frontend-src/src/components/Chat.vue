@@ -5,6 +5,7 @@ import {ref,reactive,computed,onMounted,onUnmounted,nextTick,watch,defineCompone
 import {api,apiRaw,apiUpload,normalizeApiError} from '../api.js'
 import {STORAGE_KEYS,storageGetJSON,storageRemove,storageSetJSON} from '../storage.js'
 import {renderMd} from '../markdown.js'
+import {EN,t} from '../i18n.js'
 /* StreamMd: smooth word-reveal for streaming text. The backend
    delivers deltas in bursts; a rAF catch-up reveals them at a
    steady rate (proportional to backlog) so words flow instead of
@@ -36,15 +37,16 @@ const StreamMd=defineComponent({props:{text:{type:String,default:''},
 const props=defineProps({demo:{type:Boolean,default:false},modelName:{type:String,default:''}})
 const emit=defineEmits(['toast','refresh'])
 const LEVELS=[['low','low · 快速'],['medium','medium · 均衡'],['high','high · 深入'],['max','max · 极致']]
-const GREETING={who:'agent',text:'我是主 agent。关着「任务模式」时咱们先在这里讨论、拍板；打开任务模式再发，就会建工作流任务串行派发子 agent，结论回这里。可以拖放图片/视频/文件进来，我会拿到本机绝对路径。'}
-const msgs=ref([{...GREETING}])
+const GREETING_ZH='我是主 agent。咱们先在这里讨论、拍板；你明确要执行时我先给自然语言方案和结构化提案，你点绿色确认按钮后才派发子 agent，结论回这里。普通问答不会强行生成提案。可以拖放图片/视频/文件进来，我会拿到本机绝对路径。'
+const greeting=()=>({who:'agent',text:t(GREETING_ZH)})
+const msgs=ref([greeting()])
 const input=ref(''),busy=ref(false),dragging=ref(false)
 const pending=ref([]),quoted=ref(null) // {key,name,size,kind,url,path,id,mime,progress,error,localUrl}
 const fileInput=ref(null),ta=ref(null),scrollBox=ref(null)
 const opt=reactive({deepThink:true,thinking:'medium',smartSearch:false,taskMode:false,
  workspace:'',workspaceLabel:'工作区'})
 const meta=reactive({model:'',workspaces:[],searchEnabled:false,searchMode:'off'})
-const modelLabel=computed(()=>meta.model||props.modelName||'未配置模型')
+const modelLabel=computed(()=>meta.model||props.modelName||t('未配置模型'))
 /* ---- token/s + 上下文长度（输入框右下） ---- */
 const stats=reactive({tps:0,ctxUsed:0,ctxWindow:131072,estimated:true})
 const fmtTok=n=>n>=1000?(n/1000).toFixed(n>=10000?0:1)+'k':String(Math.round(n))
@@ -61,7 +63,7 @@ function applyUsage(u,fallbackChars,elapsedMs){
    后端 SSE 事件（模型流的真实 delta），不是按时间猜。lastAt 是最近
    一次事件时刻，静默秒数能看出模型是真在想还是卡住了。 */
 const thinkStart=ref(0),thinkNow=ref(0);let thinkTimer=null
-const fmtSecs=s=>s>=60?Math.floor(s/60)+'分'+(s%60)+'秒':s+'秒'
+const fmtSecs=s=>s>=60?t('{0}分{1}秒',Math.floor(s/60),s%60):t('{0}秒',s)
 const thinkSecs=computed(()=>thinkStart.value?Math.max(0,Math.round((thinkNow.value-thinkStart.value)/1000)):0)
 const live=reactive({phase:'',reasoning:'',text:'',tool:'',attempt:0,message:'',
  reasoningChars:0,textChars:0,phaseAt:0,lastAt:0,open:true,taskMode:false,restored:false})
@@ -76,19 +78,19 @@ const PHASE_LABEL={queued:'等待模型空闲（串行租约）',searching:'智�
 const phaseSecs=computed(()=>live.phaseAt?Math.max(0,Math.round((thinkNow.value-live.phaseAt)/1000)):0)
 const silentSecs=computed(()=>live.lastAt?Math.max(0,Math.round((thinkNow.value-live.lastAt)/1000)):0)
 const liveLabel=computed(()=>{
- if(live.restored)return'等待模型生成（刷新恢复）'
- if(live.taskMode)return'派发子 agent'
- let base=PHASE_LABEL[live.phase]||'模型生成'
- if(live.phase==='thinking'&&!opt.deepThink)base='模型生成中（思考已关，服务端仍在推理）'
- if(live.phase==='tool_call'&&live.tool)base+='：'+live.tool
- if(live.phase==='retrying'&&live.attempt)base+='（第 '+live.attempt+' 次尝试）'
+ if(live.restored)return t('等待模型生成（刷新恢复）')
+ if(live.taskMode)return t('派发子 agent')
+ let base=t(PHASE_LABEL[live.phase]||'模型生成')
+ if(live.phase==='thinking'&&!opt.deepThink)base=t('模型生成中（思考已关，服务端仍在推理）')
+ if(live.phase==='tool_call'&&live.tool)base=t('{0}：{1}',base,live.tool)
+ if(live.phase==='retrying'&&live.attempt)base=t('{0}（第 {1} 次尝试）',base,live.attempt)
  return base})
 const liveDetail=computed(()=>{
  const bits=[]
- if(live.reasoningChars)bits.push('思考 '+live.reasoningChars+' 字')
- if(live.textChars)bits.push('回答 '+live.textChars+' 字')
- if(live.phase)bits.push('本阶段 '+fmtSecs(phaseSecs.value))
- if(silentSecs.value>=3)bits.push('已静默 '+fmtSecs(silentSecs.value)+'（无新 token）')
+ if(live.reasoningChars)bits.push(t('思考 {0} 字',live.reasoningChars))
+ if(live.textChars)bits.push(t('回答 {0} 字',live.textChars))
+ if(live.phase)bits.push(t('本阶段 {0}',fmtSecs(phaseSecs.value)))
+ if(silentSecs.value>=3)bits.push(t('已静默 {0}（无新 token）',fmtSecs(silentSecs.value)))
  if(live.message)bits.push(live.message)
  return bits.join(' · ')})
 function resetLive(taskMode){Object.assign(live,{phase:taskMode?'':'queued',
@@ -109,7 +111,7 @@ function startLeaseWatch(){stopLeaseWatch();if(props.demo)return
   const idle=holder!==undefined?!holder:(r.data?.lease==='空闲'||!r.data?.lease)
   if(idle||holder==='chat'){if(++leaseIdleHits>=2){
    live.phase='connecting';live.phaseAt=Date.now()
-   live.message='租约已空闲，等待模型响应';leaseIdleHits=0}}
+   live.message=t('租约已空闲，等待模型响应');leaseIdleHits=0}}
   else leaseIdleHits=0},4000)}
 function onLiveEvent(ev){
  /* Heartbeats prove the connection is alive, not that the model is
@@ -117,9 +119,14 @@ function onLiveEvent(ev){
  if(ev.type==='heartbeat')return
  live.lastAt=Date.now()
  if(ev.phase&&ev.phase!==live.phase){live.phase=ev.phase;live.phaseAt=Date.now()}
- if(ev.type==='reasoning_delta'&&ev.delta)live.reasoning+=ev.delta
- if(ev.type==='text_delta'&&ev.delta)live.text+=ev.delta
- if(ev.type==='tool_call'){live.tool=ev.tool_name||live.tool}
+ /* Phase 4: route by kind — only content_delta touches the
+    chat body; reasoning/tool/status/proposal render in their
+    own channels, unknown kinds never enter the body. */
+ const kind=ev.kind||({text_delta:'content_delta',reasoning_delta:'reasoning_delta',
+  tool_call:'tool_call',done:'final_result',error:'error'}[ev.type]||'status')
+ if(kind==='reasoning_delta'&&ev.delta)live.reasoning+=ev.delta
+ if(kind==='content_delta'&&ev.delta)live.text+=ev.delta
+ if(kind==='tool_call'){live.tool=ev.tool_name||live.tool}
  if(ev.reasoning_chars!=null)live.reasoningChars=ev.reasoning_chars
  if(ev.text_chars!=null)live.textChars=ev.text_chars
  if(ev.attempt)live.attempt=ev.attempt
@@ -133,13 +140,16 @@ function stopThink(){clearInterval(thinkTimer);stopLeaseWatch()
  const s=thinkSecs.value;thinkStart.value=0
  Object.assign(live,{phase:'',message:'',tool:'',attempt:0,restored:false})
  return s}
-const callLabel=computed(()=>opt.taskMode?'派发子 agent':opt.smartSearch?'智能搜索 · SearXNG':'模型生成')
-const modeLabel=computed(()=>opt.taskMode?'工作流任务':'讨论项目')
+const callLabel=computed(()=>t(opt.taskMode?'派发子 agent':opt.smartSearch?'智能搜索 · SearXNG':'模型生成'))
+const modeLabel=computed(()=>t(opt.taskMode?'工作模式':'讨论项目'))
 const canSend=computed(()=>!busy.value&&(input.value.trim()||pending.value.some(p=>p.id||p.localUrl))
  &&!pending.value.some(p=>p.progress<100&&!p.error))
-/* ---- 历史对话会话（本地存储，后端无历史接口） ----
-   pa-chat-sessions-v1: {activeId, sessions:[{id,title,createdAt,updatedAt,msgs,opt}]}
-   旧单会话 pa-chat-v1 首次打开自动迁移为一条历史。 */
+/* ---- 历史对话会话（Phase 1：后端 canonical history 为准） ----
+   pa-chat-sessions-v1: {activeId, sessions:[{id,conversationId,title,createdAt,updatedAt,msgs,opt}]}
+   本地存储只作缓存与旧数据迁移源：首次打开把全部旧会话幂等导入后端
+   （legacy_id + 内容派生 client_id 去重，不丢不重复），之后以后端
+   Conversation 为准；讨论/工作模式是同一 conversationId 的能力切换，
+   不新建会话、不复制历史。后端不可达时退回本地缓存 + 旧协议发送。 */
 const sessions=ref([]),activeId=ref('')
 const railOpen=ref(false);let railTimer
 function railEnter(){clearTimeout(railTimer);railOpen.value=true}
@@ -149,16 +159,16 @@ function titleOf(list){const u=(list||[]).find(m=>m.who==='user'&&m.text?.trim()
  if(!u)return'新对话'
  const s=u.text.trim().replace(/\s+/g,' ')
  return s.length>26?s.slice(0,26)+'…':s}
-const blankSession=()=>({id:uid(),title:'新对话',createdAt:Date.now(),updatedAt:Date.now(),
- msgs:[{...GREETING}],opt:null})
+const blankSession=()=>({id:uid(),conversationId:'',phase:'idle',activeProposal:null,title:'新对话',createdAt:Date.now(),updatedAt:Date.now(),
+ msgs:[greeting()],opt:null})
 const sortedSessions=computed(()=>[...sessions.value].sort((a,b)=>b.updatedAt-a.updatedAt))
 const userCount=s=>(s.msgs||[]).filter(m=>m.who==='user').length
 function relTime(ts){if(!ts)return''
  const d=new Date(ts),now=new Date(),hm=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})
- if(d.toDateString()===now.toDateString())return'今天 '+hm
+ if(d.toDateString()===now.toDateString())return t('今天 {0}',hm)
  const y=new Date(now);y.setDate(now.getDate()-1)
- if(d.toDateString()===y.toDateString())return'昨天 '+hm
- return(d.getMonth()+1)+'月'+d.getDate()+'日'}
+ if(d.toDateString()===y.toDateString())return t('昨天 {0}',hm)
+ return t('{0}月{1}日',d.getMonth()+1,d.getDate())}
 /* ---- 等待生成状态持久化（刷新恢复） ----
    发送即落盘 {sessionId,startedAt,mode,idemKey,taskId}；讨论模式刷新后
    无法重接 SSE，恢复为等待态，超 2 分钟报错并给重试；任务模式凭
@@ -184,44 +194,57 @@ function save(){syncActive();if(props.demo)return
   storageSetJSON(STORAGE_KEYS.chatSessions,
    {activeId:activeId.value,sessions:sorted.slice(0,20)
     .map(s=>({...s,msgs:(s.msgs||[]).slice(-30)}))})}
-function applySession(s){msgs.value=s.msgs?.length?s.msgs:[{...GREETING}]
+function applySession(s){msgs.value=s.msgs?.length?s.msgs:[greeting()]
  if(s.opt)Object.assign(opt,s.opt)
  pending.value=[];quoted.value=null;input.value='';scrollBottom()
  nextTick(()=>ta.value?.focus())}
 function demoSeed(){const now=Date.now(),mk=(title,mins,ms)=>({id:uid(),title,
   createdAt:now-mins*60000,updatedAt:now-mins*60000,msgs:ms,opt:null})
  sessions.value=[
-  mk('Lever 画布节点编排讨论',12,[{...GREETING},
+  mk('Lever 画布节点编排讨论',12,[greeting(),
    {who:'user',text:'画布节点编排先聊聊：主 agent 派子 agent 时怎么拆？'},
    {who:'agent',reasoning:'先看目标能否拆成串行链：每步输入输出明确、子 agent 上下文隔离、结论回主对话拍板。风险在并行依赖，串行租约下先排关键路径。',
     thinkMs:12000,callLabel:'模型生成',
     text:'先按目标拆成可串行的节点链，每个子 agent 只拿自己的上下文，结论回主对话拍板。'}]),
-  mk('本地模型串行租约怎么排',180,[{...GREETING},
+  mk('本地模型串行租约怎么排',180,[greeting(),
    {who:'user',text:'本地模型只有一个，串行租约怎么排队才不堵？'},
    {who:'agent',text:'单租约串行：审批挂起不占租约，队列按优先级进，超时释放。'}]),
-  mk('审批中心 fail-closed 规则',1500,[{...GREETING},
+  mk('审批中心 fail-closed 规则',1500,[greeting(),
    {who:'user',text:'审批过期了还能批吗？'},
    {who:'agent',text:'不能。过期即 fail-closed，拒绝必须写原因并记入历史。'}]),
-  mk('新对话',2880,[{...GREETING}])]
+  mk('新对话',2880,[greeting()])]
  activeId.value=sessions.value[0].id;applySession(sessions.value[0])}
+/* Bug5: 子 agent 思考全文只在任务中心；对话中心只留状态/字数/
+   折叠摘要。旧本地缓存里派发消息可能存了全文，恢复时先折叠。 */
+function foldThought(text){const flat=(text||'').replace(/\s+/g,' ').trim()
+ return flat.length>240?flat.slice(0,240)+'…':flat}
+function scrubLegacyThought(list){for(const sess of list||[])
+  for(const m of sess.msgs||[])if(m.taskId&&m.taskDispatch&&m.reasoning){
+   if(!m.thoughtChars)m.thoughtChars=m.reasoning.length
+   m.reasoning=foldThought(m.reasoning);m.thinkOpen=false}}
 function restore(){
  if(props.demo)return demoSeed()
  const d=storageGetJSON(STORAGE_KEYS.chatSessions,null)
- if(d?.sessions?.length){sessions.value=d.sessions
+ if(d?.sessions?.length){scrubLegacyThought(d.sessions);sessions.value=d.sessions
   const cur=d.sessions.find(s=>s.id===d.activeId)||
    [...d.sessions].sort((a,b)=>b.updatedAt-a.updatedAt)[0]
   activeId.value=cur.id;applySession(cur);return}
  const old=storageGetJSON(STORAGE_KEYS.chatLegacy,null)
- if(old?.msgs?.length){const s={...blankSession(),msgs:old.msgs,opt:old.opt||null}
+ if(old?.msgs?.length){scrubLegacyThought([{msgs:old.msgs}])
+  const s={...blankSession(),msgs:old.msgs,opt:old.opt||null}
   s.title=titleOf(old.msgs);sessions.value=[s];activeId.value=s.id
   applySession(s);save();return}
  const s=blankSession();sessions.value=[s];activeId.value=s.id;applySession(s)}
 function switchSession(id){if(id===activeId.value)return
- if(busy.value)return emit('toast','正在生成回复，等这条完成再切换对话')
+ if(busy.value)return emit('toast',t('正在生成回复，等这条完成再切换对话'))
  save();const s=sessions.value.find(x=>x.id===id);if(!s)return
- activeId.value=id;applySession(s);save();resumePendingTask()}
-function delSession(s){if(busy.value)return emit('toast','正在生成回复，等这条完成再删除')
- if(!confirm('删除对话「'+s.title+'」？本地历史里也会移除。'))return
+ activeId.value=id;applySession(s);save()
+ loadBackendHistory(s).then(()=>resumePendingTask())}
+function delSession(s){if(busy.value)return emit('toast',t('正在生成回复，等这条完成再删除'))
+ if(!confirm(t('删除对话「{0}」？后端与本地历史里都会移除。',s.title==='新对话'?t('新对话'):s.title)))return
+ if(!props.demo&&s.conversationId)
+  api('/api/chat/conversations/'+encodeURIComponent(s.conversationId),
+   {method:'DELETE'}).catch(()=>{})
  sessions.value=sessions.value.filter(x=>x.id!==s.id)
  if(!sessions.value.length){const b=blankSession();sessions.value=[b]
   activeId.value=b.id;applySession(b)}
@@ -239,7 +262,105 @@ async function loadMeta(){if(props.demo){meta.model=props.modelName||'qwen4-35B-
   if(!opt.workspace&&meta.workspaces[0])opt.workspace=meta.workspaces[0].path
   const w=meta.workspaces.find(w=>w.path===opt.workspace)
   if(w)opt.workspaceLabel=w.label}}
-onMounted(async()=>{restore();resumePendingTask();await loadMeta();scrollBottom();ta.value?.focus()})
+const activeSession=()=>sessions.value.find(x=>x.id===activeId.value)
+function legacyPayload(sess){return{legacy_id:sess.id,title:sess.title,
+ mode:sess.opt?.taskMode?'task':'discuss',workspace:sess.opt?.workspace||'',
+ messages:(sess.msgs||[]).filter(m=>!m.system&&!m.proposal&&!(m.who==='agent'&&(m.text===GREETING_ZH||m.text===EN[GREETING_ZH]))
+  &&(!isTaskNotice(m)||(m.taskId&&m.taskDone&&m.text))).map(m=>({
+  who:m.who,text:(m.quote?('> '+m.quote.text.replace(/\n/g,'\n> ')+'\n\n'):'')+(m.text||''),
+  reasoning:m.reasoning||'',taskId:m.taskId||'',taskDone:!!m.taskDone,
+  taskStatus:m.taskStatus||'',error:!!m.error,
+  client_id:m.idemKey?('chat:'+m.idemKey):'',
+  attachments:(m.attachments||[]).filter(a=>a.id).map(a=>({id:a.id}))}))}}
+async function importSessions(bindActive=false){if(props.demo)return false
+ /* 只导入有真实内容的本地会话：新浏览器/清缓存后 restore()
+    造的空白问候会话若也导入，后端会多一条空对话。发送前
+    bindActive=true 例外：当前空白会话必须先绑定后端
+    conversationId，任务模式才走提案路径而非旧直派协议。 */
+ const payloads=sessions.value
+  .filter(s=>legacyPayload(s).messages.length||(bindActive&&s.id===activeId.value))
+  .map(legacyPayload)
+ if(!payloads.length)return true
+ try{const r=await api('/api/chat/conversations/import',{method:'POST',
+   body:JSON.stringify({sessions:payloads})})
+  if(!r.ok||!r.data?.sessions)return false
+  for(const res of r.data.sessions){const sess=sessions.value.find(x=>x.id===res.legacy_id)
+   if(sess){sess.conversationId=res.conversation_id
+    if(res.title&&res.title!=='新对话')sess.title=res.title}}
+  save();return true}catch(e){return false}}
+/* 后端会话合并进历史列表：此前只导入本地缓存、从不拉后端列表，
+   换浏览器/清缓存/API 建的对话在 UI 里完全看不见（后端明明有
+   canonical history 和 GET 列表接口）。本地已有的按
+   conversationId 对齐更新标题/时间；后端独有的补进列表；
+   当前是空白会话时切到最近一条后端对话并加载其历史。 */
+async function mergeBackendConversations(){if(props.demo)return
+ try{const r=await api('/api/chat/conversations')
+  if(!r.ok||!Array.isArray(r.data?.conversations))return
+  let latest=null
+  for(const conv of r.data.conversations){
+   if(!conv.id||!(conv.entry_count>0))continue
+   const updatedAt=Date.parse(conv.updated_at)||0
+   let sess=sessions.value.find(x=>x.conversationId===conv.id)
+   if(sess){if(conv.title&&conv.title!=='新对话')sess.title=conv.title
+    if(updatedAt>(sess.updatedAt||0))sess.updatedAt=updatedAt}
+   else{sess={id:conv.legacy_id||('srv-'+conv.id),conversationId:conv.id,
+     phase:conv.phase||'idle',activeProposal:null,
+     title:conv.title||'新对话',createdAt:Date.parse(conv.created_at)||updatedAt,
+     updatedAt,msgs:[greeting()],opt:{taskMode:conv.mode==='task'}}
+    sessions.value.push(sess)}
+   if(!latest||updatedAt>(latest.updatedAt||0))latest=sess}
+  const cur=activeSession()
+  const curBlank=!cur||!(cur.msgs||[]).some(m=>m.who==='user')
+  if(latest&&curBlank&&latest.id!==activeId.value){
+   activeId.value=latest.id;applySession(latest)}
+  save()}catch(e){}}
+function entriesToMsgs(entries,proposals){const out=[greeting()]
+ const byKey={};for(const pr of proposals||[])byKey[pr.id+':'+pr.version]=pr
+ for(const e of entries||[]){
+  if(e.kind==='user_message')out.push({who:'user',text:e.content,
+   attachments:(e.attachments||[]).map(a=>({...a,url:a.url||('/api/chat/files/'+a.id)}))})
+  else if(e.kind==='assistant_message')out.push({who:'agent',text:e.content,
+   reasoning:e.reasoning||'',thinkOpen:false})
+  else if(e.kind==='proposal')out.push({who:'agent',text:e.content,
+   callLabel:'方案提案',reasoning:e.reasoning||'',thinkOpen:false,
+   proposal:byKey[(e.meta?.proposal_id||'')+':'+(e.meta?.version||'')]||null})
+  else if(e.kind==='final_report')out.push({who:'agent',text:e.content,
+   reasoning:e.reasoning||'',thinkOpen:false,taskId:e.task_id||'',
+   taskDone:true,taskStatus:e.meta?.status||'completed',outcome:e.meta?.outcome||'',
+   resultStatus:e.meta?.result_status||'',callLabel:'派发子 agent'})
+  /* tool_call/tool_result/internal_event 只进后端历史，不在气泡里重复展示 */}
+ return out}
+/* 后端为准加载：本地有未完成派发/报错重试时不覆盖 UI（结论轮询与重试
+   还靠本地状态），但模型上下文始终走后端 canonical history。 */
+async function loadBackendHistory(sess,force){if(props.demo||!sess?.conversationId)return
+ const local=sess.msgs||[]
+ if(!force&&(local.some(m=>isDispatchMsg(m)&&!m.taskDone)||local.some(m=>isErrorMsg(m))))return
+ try{const r=await api('/api/chat/conversations/'+encodeURIComponent(sess.conversationId))
+  if(!r.ok||!r.data?.entries?.length)return
+  sess.msgs=entriesToMsgs(r.data.entries,r.data.proposals)
+  if(r.data.conversation?.title)sess.title=r.data.conversation.title
+  if(r.data.conversation?.phase)sess.phase=r.data.conversation.phase
+  sess.activeProposal=r.data.active_proposal||null
+  /* 重启/刷新后任务还在跑：补派发消息并恢复轮询，结论照常回这里 */
+  const conv=r.data.conversation||{}
+  if(conv.active_task_id&&['running','dispatching'].includes(conv.phase)
+   &&!sess.msgs.some(m=>m.taskId===conv.active_task_id&&isDispatchMsg(m)))
+   sess.msgs.push({who:'agent',callLabel:'派发子 agent',text:'',reasoning:'',
+    thinkOpen:false,taskId:conv.active_task_id,taskDispatch:true,
+    taskStatus:conv.active_task_status||'running'})
+  if(sess.id===activeId.value){msgs.value=sess.msgs
+   if(r.data.conversation?.mode)opt.taskMode=r.data.conversation.mode==='task'
+   scrollBottom();resumePendingTask()}
+  save()}catch(e){}}
+function setTaskMode(v){opt.taskMode=v;save()
+ const sess=activeSession()
+ if(!props.demo&&sess?.conversationId)
+  api('/api/chat/conversations/'+encodeURIComponent(sess.conversationId),
+   {method:'PATCH',body:JSON.stringify({mode:v?'task':'discuss'})}).catch(()=>{})}
+onMounted(async()=>{restore()
+ await importSessions();await mergeBackendConversations()
+ await loadBackendHistory(activeSession())
+ resumePendingTask();await loadMeta();scrollBottom();ta.value?.focus()})
 function scrollBottom(){nextTick(()=>{const el=scrollBox.value;if(el)el.scrollTop=el.scrollHeight})}
 function fmtSize(n){if(n==null)return'';if(n<1024)return n+' B'
  if(n<1048576)return (n/1024).toFixed(1)+' KB'
@@ -255,15 +376,15 @@ function addFiles(list){[...list].forEach(f=>{
   id:'',path:'',url:'',localUrl:''})
  pending.value.push(item)
  if(props.demo){item.localUrl=URL.createObjectURL(f);item.url=item.localUrl
-  item.path='(演示) '+f.name;item.progress=100;return}
+  item.path=t('(演示) {0}',f.name);item.progress=100;return}
  const fd=new FormData();fd.append('file',f)
  apiUpload('/api/chat/upload',fd,
   {onProgress:(loaded,total)=>{item.progress=Math.round(loaded/total*100)}})
   .then(r=>{
    if(r.ok&&r.data?.attachment){
     Object.assign(item,r.data.attachment);item.progress=100}
-   else{item.error=r.error?.message||('上传失败 '+r.status);emit('toast',item.error)}})
-  .catch(()=>{item.error='上传失败（网络）';emit('toast',item.error)})})}
+   else{item.error=r.error?.message||t('上传失败 {0}',r.status);emit('toast',item.error)}})
+  .catch(()=>{item.error=t('上传失败（网络）');emit('toast',item.error)})})}
 function onDrop(e){dragging.value=false;if(e.dataTransfer?.files?.length)addFiles(e.dataTransfer.files)}
 function onPaste(e){const files=[...(e.clipboardData?.files||[])]
  if(files.length){e.preventDefault();addFiles(files)}}
@@ -271,28 +392,33 @@ function removePending(p){pending.value=pending.value.filter(x=>x!==p)
  if(p.localUrl)URL.revokeObjectURL(p.localUrl)}
 /* ---- composer controls ---- */
 function pickWorkspace(e){const v=e.target.value
- if(v==='__custom'){const p=prompt('输入工作区绝对路径',opt.workspace||'')
+ if(v==='__custom'){const p=prompt(t('输入工作区绝对路径'),opt.workspace||'')
   if(p&&p.trim()){opt.workspace=p.trim();opt.workspaceLabel='自定义'}
   e.target.value=opt.workspace;save();return}
  opt.workspace=v
  opt.workspaceLabel=meta.workspaces.find(w=>w.path===v)?.label||'自定义';save()}
 function toggleSearch(){if(!meta.searchEnabled&&!props.demo)
-  return emit('toast','智能搜索未启用：config [search] mode=local|vps 并部署 SearXNG 后可用')
+  return emit('toast',t('智能搜索未启用：config [search] mode=local|vps 并部署 SearXNG 后可用'))
  opt.smartSearch=!opt.smartSearch;save()}
-function newChat(){if(busy.value)return emit('toast','正在生成回复，等这条完成再开新对话')
+async function newChat(){if(busy.value)return emit('toast',t('正在生成回复，等这条完成再开新对话'))
  if(!msgs.value.some(m=>m.who==='user')){nextTick(()=>ta.value?.focus());return}
  save();const s=blankSession();sessions.value.unshift(s)
- activeId.value=s.id;applySession(s);save()}
+ activeId.value=s.id;applySession(s);save()
+ if(!props.demo){try{const r=await api('/api/chat/conversations',{method:'POST',
+   body:JSON.stringify({title:'新对话',mode:opt.taskMode?'task':'discuss',
+    workspace:opt.workspace||'',legacy_id:s.id})})
+  if(r.ok&&r.data?.conversation?.id){s.conversationId=r.data.conversation.id;save()}}
+  catch(e){}}}
 /* ---- send ---- */
 /* 错误消息 / 任务通知类消息只给人看，不进模型历史（旧数据靠文案前缀识别）。 */
-const isErrorMsg=m=>!!m&&(m.error||(m.who!=='user'&&/^(出错了：|请求失败：)/.test(m.text||'')))
-const isDispatchMsg=m=>!!m?.taskId&&(m.taskDispatch||/^已建任务 /.test(m.text||''))
+const isErrorMsg=m=>!!m&&(m.error||(m.who!=='user'&&/^(出错了：|请求失败：|Error: |Request failed: )/.test(m.text||'')))
+const isDispatchMsg=m=>!!m?.taskId&&(m.taskDispatch||/^(已建任务 |Task created )/.test(m.text||''))
 const isTaskNotice=m=>!!m&&(m.taskDispatch||m.taskNotice||isDispatchMsg(m)||
- /^任务等你审批/.test(m.text||''))
+ /^(任务等你审批|A task is waiting for your approval)/.test(m.text||''))
 function history(list){return (list||msgs.value)
  .filter(m=>!m.system&&!isErrorMsg(m)&&(!isTaskNotice(m)||
   (m.taskDone&&['completed','succeeded'].includes(m.taskStatus)&&
-   m.text&&!/^已建任务 /.test(m.text)))).slice(-40).map(m=>({
+   m.text&&!/^(已建任务 |Task created )/.test(m.text)))).slice(-40).map(m=>({
  role:m.who==='user'?'user':'assistant',
  content:(m.quote?('> '+m.quote.text.replace(/\n/g,'\n> ')+'\n\n'):'')+m.text,
  attachments:(m.attachments||[]).filter(a=>a.id).map(a=>({id:a.id}))}))}
@@ -310,9 +436,9 @@ function appendMsg(sessionId,msg){
  const s=sessions.value.find(x=>x.id===sessionId);if(!s)return false
  s.msgs=[...(s.msgs||[]),msg].slice(-60);s.updatedAt=Date.now();return true}
 function notifyApprovalOnce(id,sessionId){const list=sessionMsgs(sessionId);if(!list)return
- if(list.some(m=>m.taskId===id&&(m.taskNotice||/^任务等你审批/.test(m.text||''))))return
+ if(list.some(m=>m.taskId===id&&(m.taskNotice||/^(任务等你审批|A task is waiting for your approval)/.test(m.text||''))))return
  if(appendMsg(sessionId,{who:'agent',taskId:id,taskNotice:true,
-  text:'任务等你审批，去审批中心看一眼，批完结论回这里。'})){
+  text:t('任务等你审批，去审批中心看一眼，批完结论回这里。')})){
   save();if(sessionId===activeId.value)scrollBottom()}}
 /* ---- 任务快照归一化：任务模式与普通模式同等显示 ----
    后端字段（缺失优雅降级）：reasoning/content/output/error/error_code/
@@ -323,11 +449,15 @@ function errTextOf(...vals){for(const v of vals){
   if(typeof v==='string'&&v.trim())return v
   if(v&&typeof v==='object'&&(v.message||v.code))
    return [v.code,v.message].filter(Boolean).join('：')}return ''}
+function envelopeTextOf(text){
+ /* Legacy rows may carry the raw envelope JSON as content:
+    render its body/summary, never the JSON itself. */
+ const t=(text||'').trim();if(!t.startsWith('{')||!t.includes('"status"'))return text||''
+ try{const o=JSON.parse(t);return asText(o.body)||asText(o.summary)||''}catch(e){return ''}}
 function outputTextOf(out){if(!out)return''
- if(typeof out==='string')return out
- if(typeof out==='object')return asText(out.content)||asText(out.text)||
-  asText(out.summary)||asText(out.result)||
-  (Object.keys(out).length?JSON.stringify(out,null,2):'')
+ if(typeof out==='string')return envelopeTextOf(out)
+ if(typeof out==='object')return asText(out.body)||asText(out.content)||asText(out.text)||
+  asText(out.summary)||asText(out.result)||''
  return ''}
 function taskSnapshot(data){
  const task=data?.task||data||{},result=data?.result||task.result||{}
@@ -337,12 +467,25 @@ function taskSnapshot(data){
    const v=events[i]?.[k]??events[i]?.data?.[k]
    if(typeof v==='string'&&v)return v}return ''}
  const stream=data?.stream||{}
- const reasoning=asText(stream.thought)||asText(task.reasoning)||asText(result.reasoning)||
-  asText(output?.reasoning)||evPick('reasoning')
+ /* Bug5 受众分层：对话轮询走 ?audience=chat，后端只给
+    thought_summary/thought_chars；旧后端若仍回全文，前端也只
+    截折叠摘要，绝不把子 agent 思考全文写进对话气泡。 */
+ const thoughtSummary=asText(stream.thought_summary)||
+  asText(task.thought_summary)||asText(data?.thought_summary)
+ const legacyThought=asText(stream.thought)||asText(task.reasoning)||
+  asText(result.reasoning)||asText(output?.reasoning)
+ const reasoning=thoughtSummary||foldThought(legacyThought)
+ const rawChars=stream.thought_chars??task.thought_chars??data?.thought_chars
+ const thoughtChars=typeof rawChars==='number'?rawChars:legacyThought.length
  const streamMsg=asText(stream.message)
- const content=asText(task.content)||outputTextOf(output)||
-  asText(result.content)||asText(result.summary)||evPick('content')||
-  (streamMsg.trim().startsWith('{')?'':streamMsg)
+ /* Phase 4: audited report / structured body first; raw
+    envelope JSON never becomes chat text. */
+ const content=asText(task.report)||asText(data?.report)||
+  asText(task.body)||asText(result.body)||
+  envelopeTextOf(asText(task.content))||outputTextOf(output)||
+  envelopeTextOf(asText(result.content))||asText(result.summary)||
+  envelopeTextOf(evPick('content'))||
+  (streamMsg.trim().startsWith('{')||streamMsg.trim().startsWith('```')?'':streamMsg)
  const error=errTextOf(task.error,data?.error,output?.error,result.error)
  const errorCode=asText(task.error_code)||asText(data?.error_code)||
   asText(output?.error?.code)||asText(result.error?.code)||evPick('error_code')
@@ -352,19 +495,23 @@ function taskSnapshot(data){
  const durationMs=task.duration_ms??data?.duration_ms??result.duration_ms
  const tokensUsed=task.tokens_used??data?.tokens_used??result.tokens_used??
   (task.tokens&&task.tokens!=='—'?task.tokens:null)
- return{status:task.status||data?.status||'',reasoning,content,tool:asText(stream.tool),error,errorCode,
+ return{status:task.status||data?.status||'',outcome:asText(task.outcome)||asText(data?.outcome),
+  resultStatus:asText(task.result_status)||asText(data?.result_status),reasoning,thoughtChars,content,tool:asText(stream.tool),error,errorCode,
   progress,durationMs:typeof durationMs==='number'?durationMs:null,
   tokensUsed:tokensUsed==null||tokensUsed===''?'':String(tokensUsed),
   kind:asText(task.kind)||asText(data?.kind),
   action:asText(task.action),elapsed:asText(task.elapsed),
   nextHint:asText(result.next_hint)||asText(task.next_hint),
-  event:events[0]?(events[0].kind+(events[0].detail?'：'+events[0].detail:'')):''}}
+  event:events[0]?(events[0].kind+(/thought/.test(events[0].kind||'')||!events[0].detail
+   ?'':'：'+events[0].detail)):''}}
 const TASK_STATUS_LABEL={queued:'排队中（串行租约）',planning:'规划中',
  running:'子 agent 执行中',waiting_approval:'等你审批（不占租约）',
  completed:'已完成',succeeded:'已完成',failed:'失败',cancelled:'已取消',
  unknown:'结果待确认，需人工核对'}
 function applyTaskSnapshot(m,snap,terminal){
  if(snap.status)m.taskStatus=snap.status
+ if(snap.outcome)m.outcome=snap.outcome
+ if(snap.resultStatus)m.resultStatus=snap.resultStatus
  if(snap.kind)m.taskKind=snap.kind
  if(snap.action)m.taskAction=snap.action
  if(snap.event)m.taskEvent=snap.event
@@ -373,8 +520,11 @@ function applyTaskSnapshot(m,snap,terminal){
  if(snap.durationMs!=null){m.taskDurationMs=snap.durationMs;m.thinkMs=snap.durationMs}
  if(snap.tokensUsed)m.taskTokens=snap.tokensUsed
  if(snap.errorCode)m.taskErrorCode=snap.errorCode
- if(snap.reasoning){const first=!m.reasoning;m.reasoning=snap.reasoning
-  if(first&&!terminal)m.thinkOpen=true}
+ /* 折叠摘要默认不展开（用户点开才看摘要，全文去任务中心）；
+    思考开关关时连摘要/字数都不显示。 */
+ if(!opt.deepThink){m.reasoning='';m.thoughtChars=0;m.thinkOpen=false}
+ else if(snap.reasoning||snap.thoughtChars){
+  m.reasoning=snap.reasoning;m.thoughtChars=snap.thoughtChars||snap.reasoning.length}
  if(snap.tool)m.taskTool=snap.tool
  if(snap.content)m.text=snap.content
  if(snap.error)m.taskError=snap.error
@@ -392,22 +542,37 @@ function finishTask(id,sessionId,r,st){
   m.taskDone=true;m.thinkOpen=false
   if(st==='failed'||st==='unknown'){
    m.error=true
-   m.text='任务'+(st==='failed'?'失败':'结果待确认')+'：'+
+   m.text=t(st==='failed'?'任务失败：{0}':'任务结果待确认：{0}',
     (snap.error||snap.content||snap.action||st)+
     (snap.errorCode&&!(snap.error||'').includes(snap.errorCode)
      ?'（'+snap.errorCode+'）':'')+
-    (snap.nextHint?'\n'+snap.nextHint:'')}
+    (snap.nextHint?'\n'+snap.nextHint:''))}
   else if(st==='cancelled'){m.error=true
-   m.text=snap.content||'任务已取消。'+(snap.error?'\n'+snap.error:'')}
-  else if(!m.text)m.text=snap.action||TASK_STATUS_LABEL[st]||st
+   m.text=snap.content||t('任务已取消。')+(snap.error?'\n'+snap.error:'')}
+  else if(snap.outcome==='partial'||snap.resultStatus==='partial'){
+   /* 部分成功：正文是审核报告，不按失败渲染 */
+   if(!m.text)m.text=t('部分完成（详情见任务中心）')}
+  else if(!m.text)m.text=snap.action||t(TASK_STATUS_LABEL[st]||st)
   if(m.taskProgress==null&&(st==='completed'||st==='succeeded'))m.taskProgress=100
  }else if(!concluded){
-  appendMsg(sessionId,{who:'agent',taskId:id,taskDone:true,
-   reasoning:snap.reasoning,thinkOpen:false,
+  appendMsg(sessionId,{who:'agent',taskId:id,taskDone:true,taskDispatch:true,
+   reasoning:opt.deepThink?snap.reasoning:'',
+   thoughtChars:opt.deepThink?snap.thoughtChars:0,thinkOpen:false,
    error:st==='failed'||st==='unknown'||st==='cancelled',
    text:snap.content||snap.error||snap.action||st})}
  {const pend=getPending();if(pend?.taskId===id)setPending(null)}
- save();if(sessionId===activeId.value)scrollBottom();emit('refresh')}
+ save();if(sessionId===activeId.value)scrollBottom();emit('refresh')
+ /* 结论同步进后端 canonical history（final_report），切回讨论时主 agent 看得到 */
+ const sess=sessions.value.find(x=>x.id===sessionId)
+ if(sess?.conversationId)
+  api('/api/chat/conversations/'+encodeURIComponent(sess.conversationId)).then(r=>{
+   /* 用后端审核 final_report 覆盖气泡正文（自然语言报告） */
+   const e=(r.data?.entries||[]).filter(x=>x.kind==='final_report'&&x.task_id===id).pop()
+   const list2=sessionMsgs(sessionId),m2=list2?.find(x=>x.taskId===id&&isDispatchMsg(x))
+   if(e&&m2){m2.text=e.content;m2.outcome=e.meta?.outcome||m2.outcome
+    m2.resultStatus=e.meta?.result_status||m2.resultStatus
+    if(m2.outcome==='partial')m2.error=false
+    save();if(sessionId===activeId.value)scrollBottom()}}).catch(()=>{})}
 async function pollTask(id,sessionId=activeId.value,immediate=false){
  if(!id||props.demo)return
  const key=sessionId+':'+id;if(polling.has(key))return;polling.add(key)
@@ -415,7 +580,8 @@ async function pollTask(id,sessionId=activeId.value,immediate=false){
  try{while(alive){
   if(wait)await sleep(wait)
   if(!alive||!sessionMsgs(sessionId))return
-  let r=null;try{r=await api('/api/tasks/'+encodeURIComponent(id))}catch(e){}
+  let r=null;try{r=await api('/api/tasks/'+encodeURIComponent(id)+
+   '?audience=chat'+(opt.deepThink?'':'&thinking=off'))}catch(e){}
   if(!alive)return
   const st=r?.ok?(r.data?.task?.status||r.data?.status):null
   if(!st){fails++;wait=Math.min(3000*2**(fails-1),30000);continue}
@@ -423,7 +589,7 @@ async function pollTask(id,sessionId=activeId.value,immediate=false){
   const list=sessionMsgs(sessionId),m=list?.find(x=>x.taskId===id&&isDispatchMsg(x))
   if(m){applyTaskSnapshot(m,taskSnapshot(r.data),
     ['completed','succeeded','failed','cancelled','unknown'].includes(st))
-   save();if(sessionId===activeId.value&&(m.reasoning||m.text)){
+   save();if(sessionId===activeId.value&&(m.reasoning||m.thoughtChars||m.text)){
     const el=scrollBox.value
     if(el&&el.scrollHeight-el.scrollTop-el.clientHeight<160)scrollBottom()}}
   if(st==='waiting_approval'){notifyApprovalOnce(id,sessionId);continue}
@@ -464,22 +630,22 @@ function restorePendingGeneration(){
   if(ui2>=0&&msgs.value.slice(ui2+1).some(m=>m.who==='agent')){setPending(null);return}
   busy.value=false;stopThink();setPending(null)
   msgs.value.push({who:'agent',error:true,
-   text:'出错了：等待模型生成超过 2 分钟仍无结果（刷新后无法恢复原连接）。点重试重新发送上一条提问。'})
+   text:t('出错了：等待模型生成超过 2 分钟仍无结果（刷新后无法恢复原连接）。点重试重新发送上一条提问。')})
   save();scrollBottom()}
  busy.value=true;startThink(false,pend.startedAt)
  live.restored=true;live.phase='waiting_first_token'
- live.message='已恢复刷新前的等待生成状态'
+ live.message=t('已恢复刷新前的等待生成状态')
  scrollBottom()
  clearTimeout(restoreTimer)
  if(age>=WAIT_LIMIT_MS)fail()
  else restoreTimer=setTimeout(fail,WAIT_LIMIT_MS-age)}
-async function copyText(txt,ok='已复制'){try{await navigator.clipboard.writeText(txt)}
+async function copyText(txt,ok){ok=ok||t('已复制');try{await navigator.clipboard.writeText(txt)}
  catch(e){const ta2=document.createElement('textarea');ta2.value=txt;document.body.appendChild(ta2)
   ta2.select();document.execCommand('copy');ta2.remove()}
  emit('toast',ok)}
 function onMsgsClick(e){const b=e.target.closest('.codecopy');if(!b)return
  const code=b.closest('.codeblock')?.querySelector('code')?.innerText||''
- copyText(code,'代码已复制');b.textContent='已复制';setTimeout(()=>b.textContent='复制',1500)}
+ copyText(code,t('代码已复制'));b.textContent=t('已复制');setTimeout(()=>b.textContent=t('复制'),1500)}
 function quoteMsg(m){quoted.value={who:m.who,text:m.text};nextTick(()=>ta.value?.focus())}
 /* 真正发一条（send 与报错重试共用）：histList 默认当前全部消息，
    重试时传到被重试那条用户消息为止，避免把后面的对话也塞进历史。 */
@@ -505,7 +671,7 @@ async function streamChat(payload,signal){
     else onLiveEvent(ev)}}}
  if(err)return{ok:false,status:502,data:err,error:normalizeApiError(err)||err}
  if(done)return{ok:true,status:200,data:done,error:null}
- const data={error:{message:'流式响应中断，未收到完成事件'}}
+ const data={error:{message:t('流式响应中断，未收到完成事件')}}
  return{ok:false,status:502,data,error:normalizeApiError(data)}}
 async function dispatchSend(rawText,q,atts,taskMode,histList,idemKey){
  const text=q?('> '+q.text.replace(/\n/g,'\n> ')+'\n\n'+rawText):rawText
@@ -514,11 +680,11 @@ async function dispatchSend(rawText,q,atts,taskMode,histList,idemKey){
   setTimeout(()=>{busy.value=false;const secs=stopThink()
    applyUsage(null,120,700)
    msgs.value.push({who:'agent',thinkMs:secs*1000,
-    callLabel:taskMode?'派发子 agent':opt.smartSearch?'智能搜索 · SearXNG':'模型生成',
-    reasoning:opt.deepThink?'演示思考：先确认目标、约束与风险，再给结论。':'',
-    text:taskMode?'演示：已建工作流任务串行派发，结论会回这里（任务中心可看进度）。'
-     :'演示讨论：这条只进对话框、不建任务。咱们可以先把方案聊透、拍板，再打开任务模式执行。'
-      +(atts.length?' 附件路径已收到：'+atts.map(a=>a.path).join('、'):'')})
+    callLabel:opt.smartSearch?'智能搜索 · SearXNG':'模型生成',
+    reasoning:opt.deepThink?t('演示思考：先确认目标、约束与风险，再给结论。'):'',
+    text:(taskMode?t('演示：先给方案和结构化提案，你点绿色确认按钮后才派发子 agent，结论回这里。')
+     :t('演示讨论：这条只进对话框、不建任务。咱们可以先把方案聊透、拍板，明确要执行时我再生成提案等你确认。'))
+      +(atts.length?t(' 附件路径已收到：{0}',atts.map(a=>a.path).join('、')):'')})
    save();scrollBottom()},700);return}
  busy.value=true;startThink(taskMode);const sendStart=Date.now()
  setPending({sessionId,startedAt:sendStart,mode:taskMode?'task':'discuss',
@@ -532,18 +698,27 @@ async function dispatchSend(rawText,q,atts,taskMode,histList,idemKey){
    Date.now()-sendStart>=WAIT_LIMIT_MS){
    timedOut=true;ctrl.abort()}},1000)
  try{
+  const conversationId=activeSession()?.conversationId||''
   const payload={mode:taskMode?'task':'discuss',task_mode:taskMode,text,
-   messages:history(histList),attachments:atts.filter(a=>a.id).map(a=>({id:a.id})),
+   conversation_id:conversationId,client_message_id:idemKey?('chat:'+idemKey):'',
+   /* 有后端会话时历史以 canonical history 为准，不再回放本地 messages；
+      无后端会话（迁移失败/旧后端）才走旧协议回放。 */
+   messages:conversationId?[]:history(histList),
+   attachments:atts.filter(a=>a.id).map(a=>({id:a.id})),
    thinking:opt.thinking,deep_think:opt.deepThink,
    smart_search:opt.smartSearch,workspace:opt.workspace,idempotency_key:idemKey||''}
-  const r=taskMode
+  /* Phase 3：有后端会话时讨论/工作都是主 Agent 一轮（自然语言方案
+     + 结构化提案，未确认不建任务），统一走 SSE；无会话的旧协议
+     任务模式才直接派发。 */
+  const r=(taskMode&&!conversationId)
    ?await api('/api/chat',{method:'POST',body:JSON.stringify(payload),signal:ctrl.signal})
    :await streamChat(payload,ctrl.signal)
   if(timedOut)throw Object.assign(new Error('wait_timeout'),{waitTimeout:true})
   if(!r.ok){msgs.value.push({who:'agent',error:true,
-   text:'出错了：'+(errTextOf(r.error)||('HTTP '+r.status))})
+   text:t('出错了：{0}',errTextOf(r.error)||('HTTP '+r.status))})
    clearPending(idemKey)}
-  else if(taskMode){
+  else if(r.data?.id&&(r.data?.task||taskMode&&!conversationId)){
+   /* 旧协议直接派发 / 幂等重放已执行的提案 */
    const taskId=r.data?.id||r.data?.task?.id||''
    const m={who:'agent',callLabel:'派发子 agent',text:'',reasoning:'',
     thinkOpen:false,taskId,taskDispatch:true,taskStatus:'queued',
@@ -554,29 +729,111 @@ async function dispatchSend(rawText,q,atts,taskMode,histList,idemKey){
    setPending({sessionId,startedAt:sendStart,mode:'task',
     idemKey:idemKey||'',taskId})
    emit('refresh');if(taskId)pollTask(taskId,sessionId,true)}
-  else{applyUsage(r.data?.usage,(r.data?.reply||'').length+(r.data?.reasoning||'').length,Date.now()-sendStart)
-   msgs.value.push({who:'agent',text:r.data?.reply||'（模型无回复）',
+  else{/* reasoning 只走流式 reasoning_delta 进思考区，final payload 不再带 reasoning 字段 */
+   const streamedReasoning=opt.deepThink?(live.reasoning||''):''
+   applyUsage(r.data?.usage,(r.data?.reply||'').length+streamedReasoning.length,Date.now()-sendStart)
+   const sess=activeSession()
+   if(sess){sess.phase=r.data?.phase||sess.phase
+    sess.activeProposal=r.data?.proposal||sess.activeProposal||null
+    if(r.data?.proposal)sess.activeProposal=r.data.proposal}
+   msgs.value.push({who:'agent',text:r.data?.reply||t('（模型无回复）'),
     thinkMs:r.data?.usage?.duration_ms||(Date.now()-sendStart),
-    callLabel:opt.smartSearch?'智能搜索 · SearXNG':'模型生成',
-    reasoning:r.data?.reasoning||'',searchNote:r.data?.search_note||'',
+    callLabel:r.data?.proposal?'方案提案':opt.smartSearch?'智能搜索 · SearXNG':'模型生成',
+    reasoning:streamedReasoning,searchNote:r.data?.search_note||'',
+    proposal:r.data?.proposal||null,proposalNote:r.data?.proposal_note||'',
     thinkOpen:false,
-    reasoningNote:(!r.data?.reasoning&&opt.deepThink)
-     ?'服务端未返回 reasoning_content（模型可能把思考并入正文，或该端点不暴露思考流）':''})
+    reasoningNote:(!streamedReasoning&&opt.deepThink)
+     ?t('未收到思考流（模型可能把思考并入正文，或该端点不暴露思考流）'):''})
    clearPending(idemKey)}
  }catch(e){
   msgs.value.push({who:'agent',error:true,outcomeUnknown:true,
    text:(timedOut||e?.waitTimeout||e?.name==='AbortError')
-    ?'出错了：等待模型生成超过 2 分钟仍无进展，已中断。点重试重新发送上一条提问。'
-    :'请求失败：'+e.message})
+    ?t('出错了：等待模型生成超过 2 分钟仍无进展，已中断。点重试重新发送上一条提问。')
+    :t('请求失败：{0}',e.message)})
   clearPending(idemKey)}
  finally{clearInterval(watchdog);busy.value=false;stopThink()
   estimateCtx();save();scrollBottom()}}
+/* ---- Execution Proposal 确认/拒绝（Phase 3） ----
+   绿色椭圆按钮只在有效待确认提案上出现：提案 id+版本与后端
+   active_proposal 一致、状态 pending、未过期。旧版本/已拒绝/
+   已过期/已执行的卡片只显示状态，按钮消失；后端再校验一遍，
+   重复点击不重复建任务。 */
+const proposalBusy=ref('')
+const PROPOSAL_STATUS={pending:'待确认',superseded:'已被新版本替代',rejected:'已拒绝',
+ cancelled:'已取消',expired:'已过期',confirmed:'确认中',executed:'已确认执行',created:'已创建'}
+function proposalStatus(m){
+ const active=activeSession()?.activeProposal
+ if(m.proposal&&active&&active.id===m.proposal.id&&active.version===m.proposal.version)
+  return active.status
+ return m.proposal?.status||''}
+function proposalConfirmable(m){
+ const active=activeSession()?.activeProposal
+ return !!(m.proposal&&active&&active.id===m.proposal.id
+  &&active.version===m.proposal.version&&active.status==='pending'
+  &&active.confirmable&&(!active.expires_at||new Date(active.expires_at)>new Date()))}
+function syncProposalState(proposal){
+ const sess=activeSession();if(!sess)return
+ if(proposal&&proposal.status==='pending')sess.activeProposal=proposal
+ else if(sess.activeProposal&&proposal&&sess.activeProposal.id===proposal.id
+  &&sess.activeProposal.version===proposal.version)sess.activeProposal=null
+ for(const m of msgs.value)
+  if(m.proposal&&proposal&&m.proposal.id===proposal.id
+   &&m.proposal.version===proposal.version)m.proposal=proposal
+ save()}
+async function confirmProposal(m){
+ const sess=activeSession(),proposal=m.proposal
+ if(!sess?.conversationId||!proposal||proposalBusy.value)return
+ proposalBusy.value=proposal.id+':'+proposal.version
+ try{
+  const r=await api('/api/chat/conversations/'+encodeURIComponent(sess.conversationId)
+   +'/proposals/'+encodeURIComponent(proposal.id)+'/confirm',
+   {method:'POST',body:JSON.stringify({version:proposal.version,
+    idempotency_key:'confirm-'+proposal.id+'-v'+proposal.version})})
+  if(!r.ok){emit('toast',errTextOf(r.error)||t('确认失败 HTTP {0}',r.status))
+   await loadBackendHistory(sess,true);return}
+  syncProposalState(r.data?.proposal||proposal)
+  if(sess)sess.phase=r.data?.phase||sess.phase
+  if(r.data?.result_kind==='workflow_recipe'){
+   msgs.value.push({who:'agent',text:r.data.reply||t('Workflow 已创建，尚未运行。')})
+   emit('toast',t('Workflow 已创建（未运行）'));emit('refresh')}
+  else if(r.data?.id){
+   const taskId=r.data.id
+   const dm={who:'agent',callLabel:'派发子 agent',text:'',reasoning:'',
+    thinkOpen:false,taskId,taskDispatch:true,taskStatus:'queued'}
+   applyTaskSnapshot(dm,taskSnapshot(r.data),false)
+   if(!dm.taskStatus)dm.taskStatus='queued'
+   msgs.value.push(dm)
+   setPending({sessionId:sess.id,startedAt:Date.now(),mode:'task',idemKey:'',taskId})
+   emit('refresh');pollTask(taskId,sess.id,true)}
+  save();scrollBottom()
+ }catch(e){emit('toast',t('确认失败（网络），提案状态以刷新后为准'))
+  await loadBackendHistory(sess,true)}
+ finally{proposalBusy.value=''}}
+async function rejectProposal(m){
+ const sess=activeSession(),proposal=m.proposal
+ if(!sess?.conversationId||!proposal||proposalBusy.value)return
+ proposalBusy.value=proposal.id+':'+proposal.version
+ try{
+  const r=await api('/api/chat/conversations/'+encodeURIComponent(sess.conversationId)
+   +'/proposals/'+encodeURIComponent(proposal.id)+'/reject',
+   {method:'POST',body:JSON.stringify({version:proposal.version})})
+  if(!r.ok){emit('toast',errTextOf(r.error)||t('拒绝失败 HTTP {0}',r.status))
+   await loadBackendHistory(sess,true);return}
+  syncProposalState(r.data?.proposal||{...proposal,status:'rejected'})
+  if(sess)sess.phase=r.data?.phase||'idle'
+  msgs.value.push({who:'agent',text:t('方案已拒绝，未建任务、未派发。咱们继续聊，改好再生成新提案。')})
+  save();scrollBottom()
+ }catch(e){emit('toast',t('拒绝失败（网络）'))}
+ finally{proposalBusy.value=''}}
 async function send(){if(!canSend.value)return
  const rawText=input.value.trim()
  const atts=pending.value.filter(p=>p.id||p.localUrl)
   .map(p=>({id:p.id,name:p.name,path:p.path,url:p.url,mime:p.mime,kind:p.kind,size:p.size}))
  const q=quoted.value,taskMode=opt.taskMode
  input.value='';pending.value=[];quoted.value=null;autoGrow()
+ /* 首次发送前先把旧历史导入后端并绑定 conversationId（导入不含本条，
+    本条由后端 canonical append 入历史，避免重复拼接） */
+ if(!props.demo&&!activeSession()?.conversationId)await importSessions(true)
  const idemKey='chat-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)
  msgs.value.push({who:'user',text:rawText,quote:q,attachments:atts,idemKey,
   sendMode:taskMode?'task':'discuss'});save();scrollBottom()
@@ -586,10 +843,10 @@ async function send(){if(!canSend.value)return
    输入框里的草稿与待发附件不动。 */
 function hasPrevUser(i){for(let j=i-1;j>=0;j--)if(msgs.value[j].who==='user')return true
  return false}
-async function retryMsg(i){if(busy.value)return emit('toast','正在生成回复，等这条完成再重试')
+async function retryMsg(i){if(busy.value)return emit('toast',t('正在生成回复，等这条完成再重试'))
  clearTimeout(restoreTimer);restoreTimer=null;setPending(null)
  let j=-1;for(let k=i-1;k>=0;k--)if(msgs.value[k].who==='user'){j=k;break}
- if(j<0)return emit('toast','找不到可重试的上一条提问')
+ if(j<0)return emit('toast',t('找不到可重试的上一条提问'))
  const u=msgs.value[j],errMsg=msgs.value[i]
  const taskMode=u.sendMode?u.sendMode==='task':opt.taskMode
  /* Idempotency (P1-4): a known terminal failure/cancellation (or a
@@ -614,76 +871,102 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 </script>
 <template>
 <div class="chatwrap" @dragover.prevent="dragging=true" @dragleave="dragging=false" @drop.prevent="onDrop">
- <div v-if="dragging" class="dropmask">松开上传图片 / 视频 / 文件</div>
+ <div v-if="dragging" class="dropmask">{{t('松开上传图片 / 视频 / 文件')}}</div>
  <Teleport to="body">
- <aside class="histrail" :class="{open:railOpen}" aria-label="历史对话"
+ <aside class="histrail" :class="{open:railOpen}" :aria-label="t('历史对话')"
   @mouseenter="railEnter" @mouseleave="railLeave" @focusin="railEnter" @focusout="railLeave">
-  <button class="histhead" title="历史对话" @click="railOpen=!railOpen">
+  <button class="histhead" :title="t('历史对话')" @click="railOpen=!railOpen">
    <span class="histicon"><svg viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 1 2.5 6M3.5 12H7M3.5 12l-.5-3.5M12 7.5V12l3 2"/></svg></span>
-   <span class="histlabel">历史对话</span>
+   <span class="histlabel">{{t('历史对话')}}</span>
    <span class="histcount num">{{sessions.length}}</span>
   </button>
   <div class="histlist">
    <button v-for="s in sortedSessions" :key="s.id" class="histitem"
-    :class="{on:s.id===activeId}" :title="s.title" @click="switchSession(s.id)">
-    <span class="histdot">{{s.title.slice(0,1)}}</span>
-    <span class="histmeta"><b>{{s.title}}</b>
-     <small>{{relTime(s.updatedAt)}} · {{userCount(s)}} 条提问</small></span>
-    <span class="histdel" title="删除这条对话" @click.stop="delSession(s)">×</span>
+    :class="{on:s.id===activeId}" :title="s.title==='新对话'?t('新对话'):s.title" @click="switchSession(s.id)">
+    <span class="histdot">{{(s.title==='新对话'?t('新对话'):s.title).slice(0,1)}}</span>
+    <span class="histmeta"><b>{{s.title==='新对话'?t('新对话'):s.title}}</b>
+     <small>{{t('{0} · {1} 条提问',relTime(s.updatedAt),userCount(s))}}</small></span>
+    <span class="histdel" :title="t('删除这条对话')" @click.stop="delSession(s)">×</span>
    </button>
-   <p v-if="!sessions.length" class="histempty">暂无历史对话</p>
+   <p v-if="!sessions.length" class="histempty">{{t('暂无历史对话')}}</p>
   </div>
-  <button class="histnew" title="新建对话" @click="newChat">
+  <button class="histnew" :title="t('新建对话')" @click="newChat">
    <span class="histnewicon"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
-   <span class="histlabel">新建对话</span>
+   <span class="histlabel">{{t('新建对话')}}</span>
   </button>
  </aside>
  </Teleport>
  <div class="msgs" ref="scrollBox" @click="onMsgsClick">
   <div v-for="(m,i) in msgs" :key="i" class="msg" :class="m.who">
-   <div v-if="m.reasoning||m.reasoningNote" class="reasoning">
-    <button class="thinkhead" :title="m.thinkOpen?'收起思考输出':'展开思考输出'"
+   <div v-if="m.reasoning||m.reasoningNote||m.thoughtChars" class="reasoning">
+    <button class="thinkhead" :title="t(m.thinkOpen?'收起思考输出':'展开思考输出')"
      @click="m.thinkOpen=!m.thinkOpen">
-     <span>{{m.taskId&&!m.taskDone?'深度思考中':'已思考'}}{{m.thinkMs?'（用时 '+fmtSecs(Math.round(m.thinkMs/1000))+'）':''}}{{m.reasoning?' · '+m.reasoning.length+' 字':''}}</span>
+     <span>{{t(m.taskId&&!m.taskDone?'深度思考中':'已思考')}}{{m.thinkMs?t('（用时 {0}）',fmtSecs(Math.round(m.thinkMs/1000))):''}}{{(m.thoughtChars||m.reasoning?.length)?t(' · {0} 字',m.thoughtChars||m.reasoning.length):''}}{{m.taskDispatch?t(' · 摘要'):''}}</span>
      <span class="chev" :class="{open:m.thinkOpen}">›</span>
-     <span v-if="!m.thinkOpen&&m.callLabel" class="calltag">{{m.callLabel}}</span>
+     <span v-if="!m.thinkOpen&&m.callLabel" class="calltag">{{t(m.callLabel)}}</span>
     </button>
-    <div v-if="m.thinkOpen" class="thinkbody"><StreamMd :text="m.reasoning||m.reasoningNote" :live="!!(m.taskId&&!m.taskDone)"/><pre v-if="m.taskTool" class="tasktool">{{m.taskTool}}</pre></div></div>
+    <div v-if="m.thinkOpen" class="thinkbody"><StreamMd v-if="m.reasoning||m.reasoningNote" :text="m.reasoning||m.reasoningNote" :live="!!(m.taskId&&!m.taskDone)"/><div v-if="m.taskDispatch" class="msgnote">{{t('这里只显示折叠摘要，子 agent 思考全文在任务中心查看。')}}</div><pre v-if="m.taskTool" class="tasktool">{{m.taskTool}}</pre></div></div>
    <div v-if="m.attachments?.length" class="attrow">
     <template v-for="a in m.attachments" :key="a.id||a.name">
      <img v-if="a.kind==='image'" class="attimg" :src="a.url" :alt="a.name" :title="a.path">
      <video v-else-if="a.kind==='video'" class="attvid" :src="a.url" controls preload="metadata" :title="a.path"></video>
      <span v-else class="attchip" :title="a.path">{{a.kind==='audio'?'♪':'▣'}} {{a.name}} · {{fmtSize(a.size)}}</span>
     </template></div>
-   <div v-if="m.quote" class="quotebar">引用{{m.quote.who==='user'?'自己':'主 agent'}}：{{m.quote.text.slice(0,120)}}{{m.quote.text.length>120?'…':''}}</div>
+   <div v-if="m.quote" class="quotebar">{{t('引用{0}：',t(m.quote.who==='user'?'自己':'主 agent'))}}{{m.quote.text.slice(0,120)}}{{m.quote.text.length>120?'…':''}}</div>
    <div v-if="m.text" class="bubble" :class="{err:isErrorMsg(m)}"><StreamMd :text="m.text" :live="!!(m.taskId&&!m.taskDone)"/></div>
    <div v-else-if="m.taskId&&!m.taskDone" class="bubble taskwait">
-    {{({queued:'已建任务，串行排队中…',planning:'规划中…',running:'子 agent 执行中…',
-     waiting_approval:'等你审批，批完继续…'})[m.taskStatus]||'任务执行中…'}}
-    <span class="msgnote">深度思考与正文生成后显示在这里，任务中心可看进度。</span></div>
+    {{t(({queued:'已建任务，串行排队中…',planning:'规划中…',running:'子 agent 执行中…',
+     waiting_approval:'等你审批，批完继续…'})[m.taskStatus]||'任务执行中…')}}
+    <span class="msgnote">{{t('结论正文生成后显示在这里；思考只显示状态/字数/折叠摘要，全文在任务中心。')}}</span></div>
+   <div v-if="m.proposal" class="proposalcard">
+    <div class="proposalhead">
+     <b>{{t(m.proposal.kind==='workflow_create'?'Workflow 创建提案':'执行提案')}} v{{m.proposal.version}}</b>
+     <span class="chip" :class="proposalConfirmable(m)?'ok':''">{{t(PROPOSAL_STATUS[proposalStatus(m)]||proposalStatus(m))}}</span>
+    </div>
+    <div class="proposaltitle">{{m.proposal.title}}</div>
+    <div v-if="m.proposal.objective" class="proposalobj">{{m.proposal.objective}}</div>
+    <ol v-if="m.proposal.steps?.length" class="proposalsteps">
+     <li v-for="st in m.proposal.steps" :key="st.id">{{st.title||st.detail}}
+      <small v-if="st.depends_on?.length">{{t('（依赖 {0}）',st.depends_on.join(', '))}}</small>
+      <small v-if="st.acceptance">{{t('验收：{0}',st.acceptance)}}</small></li>
+    </ol>
+    <div v-if="m.proposal.acceptance?.length" class="msgnote">{{t('验收标准：{0}',m.proposal.acceptance.join('；'))}}</div>
+    <div v-if="m.proposal.permissions?.length" class="msgnote">{{t('请求权限：{0}',m.proposal.permissions.join(', '))}}</div>
+    <div v-if="m.proposal.decision?.reason" class="msgnote">{{t('路线判定：{0}',m.proposal.decision.reason)}}</div>
+    <div v-if="m.proposal.kind==='workflow_create'&&proposalStatus(m)==='created'" class="msgnote">{{t('已保存到配方库，未运行；去 Workflow 页载入画布后自行运行。')}}</div>
+    <div v-else-if="m.proposal.kind==='workflow_create'" class="msgnote">{{t('确认后只创建保存 Workflow，不运行；运行由你之后自行决定。')}}</div>
+    <div v-if="proposalConfirmable(m)" class="proposalrow">
+     <button class="btn ok" :disabled="!!proposalBusy"
+      @click="confirmProposal(m)">{{m.proposal.confirm_label||t(m.proposal.kind==='workflow_create'?'确认创建 Workflow':'确认并开始执行')}}</button>
+     <button class="btn" :disabled="!!proposalBusy"
+      @click="rejectProposal(m)">{{t('拒绝方案')}}</button>
+     <span class="msgnote">{{t('未确认不会建任务、不会派发子 agent；改方案直接在下面说，会生成新版本。')}}</span>
+    </div>
+   </div>
+   <div v-if="m.proposalNote" class="msgnote">{{m.proposalNote}}</div>
    <div v-if="isErrorMsg(m)&&hasPrevUser(i)" class="retryrow">
-    <button class="retrybtn" :disabled="busy" title="重发上一条提问（含附件）"
-     @click="retryMsg(i)">重试</button>
-    <span class="msgnote">重发上一条提问（含附件）</span></div>
+    <button class="retrybtn" :disabled="busy" :title="t('重发上一条提问（含附件）')"
+     @click="retryMsg(i)">{{t('重试')}}</button>
+    <span class="msgnote">{{t('重发上一条提问（含附件）')}}</span></div>
    <div class="msgactions">
-    <button title="复制这条消息" @click="copyText(m.text)">复制</button>
-    <button title="引用这条消息回复" @click="quoteMsg(m)">引用</button>
+    <button :title="t('复制这条消息')" @click="copyText(m.text)">{{t('复制')}}</button>
+    <button :title="t('引用这条消息回复')" @click="quoteMsg(m)">{{t('引用')}}</button>
    </div>
    <div v-if="m.searchNote" class="msgnote">{{m.searchNote}}</div>
-   <div v-if="m.taskId" class="msgnote num">任务 {{m.taskId}}<span v-if="m.taskKind"> · {{m.taskKind==='workflow'?'工作流':m.taskKind}}</span><span v-if="m.taskStatus"> · {{m.taskAction&&!m.taskDone?m.taskAction:({queued:'排队中',planning:'规划中',running:'执行中',waiting_approval:'等审批',completed:'已完成',succeeded:'已完成',failed:'失败',cancelled:'已取消',unknown:'待确认'})[m.taskStatus]||m.taskStatus}}</span><span v-if="m.taskProgress!=null"> · 进度 {{m.taskProgress}}%</span><span v-if="m.taskDurationMs!=null"> · 用时 {{fmtSecs(Math.round(m.taskDurationMs/1000))}}</span><span v-else-if="m.taskElapsed"> · 已运行 {{m.taskElapsed}}</span><span v-if="m.taskTokens"> · {{m.taskTokens}} tok</span><span v-if="m.taskErrorCode&&!m.taskDone"> · {{m.taskErrorCode}}</span><span v-if="m.taskEvent&&!m.taskDone"> · 最近事件 {{m.taskEvent}}</span></div>
+   <div v-if="m.taskId" class="msgnote num">{{t('任务 {0}',m.taskId)}}<span v-if="m.taskKind"> · {{m.taskKind==='workflow'?t('工作流'):m.taskKind}}</span><span v-if="m.taskStatus"> · {{m.taskAction&&!m.taskDone?m.taskAction:t(({queued:'排队中',planning:'规划中',running:'执行中',waiting_approval:'等审批',completed:'已完成',succeeded:'已完成',failed:'失败',cancelled:'已取消',unknown:'待确认'})[m.outcome==='partial'?'partial':m.taskStatus]||(m.outcome==='partial'?'部分完成':m.taskStatus))}}</span><span v-if="m.taskProgress!=null">{{t(' · 进度 {0}%',m.taskProgress)}}</span><span v-if="m.taskDurationMs!=null">{{t(' · 用时 {0}',fmtSecs(Math.round(m.taskDurationMs/1000)))}}</span><span v-else-if="m.taskElapsed">{{t(' · 已运行 {0}',m.taskElapsed)}}</span><span v-if="m.taskTokens"> · {{m.taskTokens}} tok</span><span v-if="m.taskErrorCode&&!m.taskDone"> · {{m.taskErrorCode}}</span><span v-if="m.taskEvent&&!m.taskDone">{{t(' · 最近事件 {0}',m.taskEvent)}}</span></div>
    <div v-if="m.taskId&&!m.taskDone&&m.taskProgress!=null" class="taskbar"><i :style="{width:m.taskProgress+'%'}"></i></div>
   </div>
   <div v-if="busy" class="msg agent">
    <div class="reasoning live">
-    <button class="thinkhead" :title="live.open?'收起思考输出':'展开思考输出'"
+    <button class="thinkhead" :title="t(live.open?'收起思考输出':'展开思考输出')"
      @click="live.open=!live.open">
-     <span>{{liveLabel}}{{thinkSecs?'（'+fmtSecs(thinkSecs)+'）':''}}</span>
+     <span>{{liveLabel}}{{thinkSecs?t('（{0}）',fmtSecs(thinkSecs)):''}}</span>
      <span class="chev" :class="{open:live.open}">›</span>
      <span class="calltag">{{callLabel}}</span></button>
     <div v-if="liveDetail" class="livedetail num">{{liveDetail}}</div>
-    <div v-if="live.open&&live.reasoning" class="thinkbody livebody"><StreamMd :text="live.reasoning.slice(-8000)" live/></div>
+    <div v-if="live.open&&live.reasoning&&opt.deepThink" class="thinkbody livebody"><StreamMd :text="live.reasoning.slice(-8000)" live/></div>
     <div v-else-if="live.open&&!live.taskMode&&opt.deepThink&&live.phase==='thinking'"
-     class="thinkbody">已检测到思考流，等待 reasoning 文本…</div>
+     class="thinkbody">{{t('已检测到思考流，等待 reasoning 文本…')}}</div>
    </div>
    <div v-if="live.text" class="bubble livetext"><StreamMd :text="live.text" live/></div>
    <div v-else class="bubble typing"><i></i><i></i><i></i></div></div>
@@ -695,48 +978,48 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
     <img v-if="p.kind==='image'&&(p.url||p.localUrl)" :src="p.url||p.localUrl" alt="">
     <span v-else class="trayicon">{{p.kind==='video'?'▶':p.kind==='audio'?'♪':'▣'}}</span>
     <span class="traymeta"><b>{{p.name}}</b>
-     <small>{{p.error||(p.progress<100?('上传中 '+p.progress+'%'):fmtSize(p.size)+' · 已传地址')}}</small></span>
-    <button class="trayx" title="移除" @click="removePending(p)">×</button>
+     <small>{{p.error||(p.progress<100?t('上传中 {0}%',p.progress):t('{0} · 已传地址',fmtSize(p.size)))}}</small></span>
+    <button class="trayx" :title="t('移除')" @click="removePending(p)">×</button>
    </div>
   </div>
-  <div v-if="quoted" class="quotebar comp">引用{{quoted.who==='user'?'自己':'主 agent'}}：{{quoted.text.slice(0,100)}}{{quoted.text.length>100?'…':''}}
-   <button class="trayx" title="取消引用" @click="quoted=null">×</button></div>
+  <div v-if="quoted" class="quotebar comp">{{t('引用{0}：',t(quoted.who==='user'?'自己':'主 agent'))}}{{quoted.text.slice(0,100)}}{{quoted.text.length>100?'…':''}}
+   <button class="trayx" :title="t('取消引用')" @click="quoted=null">×</button></div>
   <textarea ref="ta" v-model="input" rows="1" @keydown="onKey" @input="autoGrow" @paste="onPaste"
-   :placeholder="opt.taskMode?'说目标，发送即建工作流任务…':'和模型讨论项目、拍板方案…（拖放/粘贴图片、视频、文件）'"></textarea>
+   :placeholder="t(opt.taskMode?'说目标，先出方案和提案，确认后才执行…':'和模型讨论项目、拍板方案…（拖放/粘贴图片、视频、文件）')"></textarea>
   <div class="comprow">
    <button class="capsule" :class="{on:opt.deepThink}" @click="opt.deepThink=!opt.deepThink;save()"
-    title="深度思考开关">◐ 深度思考</button>
-   <select v-if="opt.deepThink" class="capsule sel" v-model="opt.thinking" @change="save()" title="思考档位">
-    <option v-for="[v,label] in LEVELS" :key="v" :value="v">{{label}}</option></select>
+    :title="t('深度思考开关')">◐ {{t('深度思考')}}</button>
+   <select v-if="opt.deepThink" class="capsule sel" v-model="opt.thinking" @change="save()" :title="t('思考档位')">
+    <option v-for="[v,label] in LEVELS" :key="v" :value="v">{{t(label)}}</option></select>
    <button class="capsule" :class="{on:opt.smartSearch,off:!meta.searchEnabled&&!demo}"
-    @click="toggleSearch" :title="meta.searchEnabled?'智能搜索（SearXNG）':'智能搜索未启用'">◎ 智能搜索</button>
-   <button class="capsule task" :class="{on:opt.taskMode}" @click="opt.taskMode=!opt.taskMode;save()"
-    title="开=发送即建工作流任务；关=只讨论项目">⚙ 任务模式{{opt.taskMode?'开':'关'}}</button>
+    @click="toggleSearch" :title="t(meta.searchEnabled?'智能搜索（SearXNG）':'智能搜索未启用')">◎ {{t('智能搜索')}}</button>
+   <button class="capsule task" :class="{on:opt.taskMode}" @click="setTaskMode(!opt.taskMode)"
+    :title="t('开=明确要执行，先出提案确认后派发；关=讨论，明确执行时才生成提案')">⚙ {{t('任务模式')}}{{t(opt.taskMode?'开':'关')}}</button>
    <div class="sp"></div>
-   <span class="statstag num" :title="stats.estimated?'上下文为估算值，回复后按模型 usage 校准':'按模型 usage 实测'">
-    ⚡ {{stats.tps||'—'}} tok/s · 上下文 {{ctxLabel}}{{stats.estimated?'（估算）':''}}</span>
+   <span class="statstag num" :title="t(stats.estimated?'上下文为估算值，回复后按模型 usage 校准':'按模型 usage 实测')">
+    {{t('⚡ {0} tok/s · 上下文 {1}',stats.tps||'—',ctxLabel)}}{{stats.estimated?t('（估算）'):''}}</span>
    <input ref="fileInput" type="file" multiple hidden
     accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.zip,.log"
     @change="addFiles($event.target.files);$event.target.value=''">
-   <button class="roundbtn" title="上传图片/视频/文件" @click="fileInput.click()">
+   <button class="roundbtn" :title="t('上传图片/视频/文件')" @click="fileInput.click()">
     <svg viewBox="0 0 24 24"><path d="M21 12.5l-8.5 8.5a5.5 5.5 0 01-7.8-7.8L13 5a3.7 3.7 0 015.2 5.2l-8.2 8.2a1.85 1.85 0 01-2.6-2.6L14 9.2"/></svg></button>
-   <button class="roundbtn send" :disabled="!canSend" title="发送（Enter）" @click="send">
+   <button class="roundbtn send" :disabled="!canSend" :title="t('发送（Enter）')" @click="send">
     <svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
   </div>
  </div>
  <div class="compfoot">
-  <select class="footsel" :value="opt.workspace" @change="pickWorkspace" title="工作区">
-   <option v-for="w in meta.workspaces" :key="w.id" :value="w.path">{{w.label}} · {{w.path}}</option>
+  <select class="footsel" :value="opt.workspace" @change="pickWorkspace" :title="t('工作区')">
+   <option v-for="w in meta.workspaces" :key="w.id" :value="w.path">{{t(w.label)}} · {{w.path}}</option>
    <option v-if="opt.workspace&&!meta.workspaces.some(w=>w.path===opt.workspace)"
-    :value="opt.workspace">{{opt.workspaceLabel}} · {{opt.workspace}}</option>
-   <option value="__custom">自定义路径…</option></select>
+    :value="opt.workspace">{{t(opt.workspaceLabel)}} · {{opt.workspace}}</option>
+   <option value="__custom">{{t('自定义路径…')}}</option></select>
   <select class="footsel" :value="opt.taskMode?'task':'discuss'"
-   @change="opt.taskMode=$event.target.value==='task';save()" title="模式">
-   <option value="discuss">讨论项目</option><option value="task">工作流任务</option></select>
-  <span class="modeltag num">{{modelLabel}} · {{opt.deepThink?opt.thinking:'思考关'}} · {{modeLabel}}</span>
+   @change="setTaskMode($event.target.value==='task')" :title="t('模式')">
+   <option value="discuss">{{t('讨论项目')}}</option><option value="task">{{t('工作模式')}}</option></select>
+  <span class="modeltag num">{{modelLabel}} · {{opt.deepThink?opt.thinking:t('思考关')}} · {{modeLabel}}</span>
   <div class="sp"></div>
-  <button class="newchat" @click="newChat">新对话</button>
-  <span class="hint">Enter 发送 · Shift+Enter 换行</span>
+  <button class="newchat" @click="newChat">{{t('新对话')}}</button>
+  <span class="hint">{{t('Enter 发送 · Shift+Enter 换行')}}</span>
  </div>
 </div>
 </template>
@@ -761,8 +1044,8 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
  transition:width var(--dur-500) var(--ease)}
 .msg.user .bubble{background:var(--surface2);border-radius:var(--radius-22);padding:var(--sp-10) var(--sp-16)}
 .msg.agent .bubble{padding:var(--sp-2) var(--sp-4)}
-.reasoning{font-size:var(--text-12-5);color:var(--muted);background:var(--surface2);border-radius:var(--radius-14);
- padding:var(--sp-8) var(--sp-12);max-width:100%;min-width:0;overflow-wrap:anywhere;word-break:break-word}
+.reasoning{font-size:var(--text-12-5);color:var(--muted);border-left:2px solid color-mix(in srgb,var(--line) 90%,transparent);
+ padding:var(--sp-2) var(--sp-0) var(--sp-2) var(--sp-12);max-width:100%;min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .thinkhead{display:flex;align-items:center;gap:var(--sp-6);border:0;background:transparent;
  color:var(--muted);font-weight:650;font-size:var(--text-12-5);padding:var(--sp-2) var(--sp-0);text-align:left}
 .thinkhead .chev{display:inline-block;transition:transform var(--dur-350) var(--spring);font-size:var(--text-15);line-height:1}
@@ -828,8 +1111,8 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
 .roundbtn svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.9;
  stroke-linecap:round;stroke-linejoin:round}
 .roundbtn:hover{background:var(--surface2);color:var(--ink)}
-.roundbtn.send{background:var(--accent);color:var(--white)}
-.roundbtn.send:hover{filter:brightness(1.1);color:var(--white)}
+.roundbtn.send{background:var(--accent);color:var(--accent-ink)}
+.roundbtn.send:hover{filter:brightness(1.1);color:var(--accent-ink)}
 .roundbtn.send:disabled{background:var(--surface2);color:var(--muted);cursor:not-allowed;filter:none}
 .compfoot{flex:none;width:min(880px,calc(100% - 28px));margin:var(--sp-0) auto;
  display:flex;align-items:center;gap:var(--sp-8);flex-wrap:wrap;padding:var(--sp-6) var(--sp-6) var(--sp-8)}
@@ -915,8 +1198,35 @@ function autoGrow(){nextTick(()=>{const el=ta.value;if(!el)return
  .capsule{padding:var(--sp-5) var(--sp-11);font-size:var(--text-12)}.msgs{padding:var(--sp-8) var(--sp-10) var(--sp-12);gap:var(--sp-12)}
  .composer,.compfoot{width:calc(100% - 16px)}
  .trayitem{max-width:min(250px,82vw)}.roundbtn{width:34px;height:34px}}
+.proposalcard{border-left:3px solid var(--accent);padding:var(--sp-4) var(--sp-0) var(--sp-4) var(--sp-16);
+ display:flex;flex-direction:column;gap:var(--sp-8);max-width:100%}
+.proposalhead{display:flex;align-items:center;gap:var(--sp-8);flex-wrap:wrap}
+.proposaltitle{font-weight:700}
+.proposalobj{color:var(--muted)}
+.proposalsteps{margin:var(--sp-0);padding-left:var(--sp-20);
+ display:flex;flex-direction:column;gap:var(--sp-4)}
+.proposalsteps small{color:var(--muted);margin-left:var(--sp-6)}
+.proposalrow{display:flex;align-items:center;gap:var(--sp-10);flex-wrap:wrap;
+ margin-top:var(--sp-4)}
 </style>
 <style>
+/* 对话中心 markdown 节奏：段间距 0.618em（约 0.618 个字符），
+   标题/列表/代码块/引用/表格/分隔线同一节奏。只作用于
+   .chatwrap 内，不影响任务中心/知识库共用的全局 .md。 */
+.chatwrap .md{white-space:normal}
+.chatwrap .thinkbody{white-space:normal}
+.chatwrap .md p{margin:var(--sp-0) var(--sp-0) var(--sp-0-618-em)}
+.chatwrap .md p:last-child{margin-bottom:var(--sp-0)}
+.chatwrap .md h1,.chatwrap .md h2,.chatwrap .md h3,.chatwrap .md h4{margin:var(--sp-0-618-em) var(--sp-0) var(--sp-0-309-em)}
+.chatwrap .md h1:first-child,.chatwrap .md h2:first-child,.chatwrap .md h3:first-child,.chatwrap .md h4:first-child{margin-top:var(--sp-0)}
+.chatwrap .md ul,.chatwrap .md ol{margin:var(--sp-0) var(--sp-0) var(--sp-0-618-em)}
+.chatwrap .md li{margin:var(--sp-0) var(--sp-0) var(--sp-0-309-em)}
+.chatwrap .md li:last-child{margin-bottom:var(--sp-0)}
+.chatwrap .md pre,.chatwrap .md .codeblock,.chatwrap .md blockquote,.chatwrap .md .mdtable,.chatwrap .md hr{margin:var(--sp-0-618-em) var(--sp-0)}
+.chatwrap .md pre:first-child,.chatwrap .md .codeblock:first-child,.chatwrap .md blockquote:first-child,.chatwrap .md .mdtable:first-child{margin-top:var(--sp-0)}
+.chatwrap .md pre:last-child,.chatwrap .md .codeblock:last-child,.chatwrap .md blockquote:last-child,.chatwrap .md .mdtable:last-child{margin-bottom:var(--sp-0)}
+.chatwrap .md blockquote{padding-top:var(--sp-0-309-em);padding-bottom:var(--sp-0-309-em)}
+.chatwrap .md .math-block{padding:var(--sp-0-309-em) var(--sp-0)}
 .md p{margin:var(--sp-0-35-em) var(--sp-0)}.md p:first-child{margin-top:var(--sp-0)}.md p:last-child{margin-bottom:var(--sp-0)}
 .md h1,.md h2,.md h3,.md h4{margin:var(--sp-0-7-em) var(--sp-0) var(--sp-0-35-em);line-height:1.3}
 .md h1{font-size:var(--text-1-35-em)}.md h2{font-size:var(--text-1-22-em)}.md h3{font-size:var(--text-1-1-em)}
