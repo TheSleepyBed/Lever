@@ -56,13 +56,13 @@ func (h *Handlers) Timer(ctx context.Context, node workflow.Node, inputs map[str
 		delay = time.Duration(sec * float64(time.Second))
 	}
 	if delay < 0 || delay > maxTimerDelay {
-		return nodekit.FailedWF(errcode.BadDelay, fmt.Sprintf("定时器延时 %s 超出范围 [0,%s]", delay, maxTimerDelay), "在节点参数里填 delay_seconds（秒）或 delay_ms"), nil
+		return nodekit.FailedWF(errcode.BadDelay, fmt.Sprintf("Timer delay %s is out of range [0,%s]", delay, maxTimerDelay), "Fill in delay_seconds (seconds) or delay_ms in the node parameters"), nil
 	}
 	start := time.Now()
 	if err := waitCtx(ctx, delay); err != nil {
 		return nil, err
 	}
-	return workflow.OKEnvelope(fmt.Sprintf("定时器等待 %s 完成，放行下游", delay.Round(time.Millisecond)),
+	return workflow.OKEnvelope(fmt.Sprintf("Timer waited %s; downstream released", delay.Round(time.Millisecond)),
 		map[string]any{"delay_ms": delay.Milliseconds(), "waited_ms": time.Since(start).Milliseconds()}, nil), nil
 }
 
@@ -85,31 +85,31 @@ func (h *Handlers) Schedule(ctx context.Context, node workflow.Node, inputs map[
 	case cronExpr != "":
 		parsed, err := nodekit.ParseCron(cronExpr)
 		if err != nil {
-			return nodekit.FailedWF(errcode.BadCron, "cron 表达式无效："+err.Error(), "5 段格式，如 0 9 * * *"), nil
+			return nodekit.FailedWF(errcode.BadCron, "Invalid cron expression: "+err.Error(), "5-field format, e.g. 0 9 * * *"), nil
 		}
 		target = parsed.Next(now)
 		if target.IsZero() {
-			return nodekit.FailedWF(errcode.BadCron, "cron 表达式未来 5 年内无触发时间", ""), nil
+			return nodekit.FailedWF(errcode.BadCron, "Cron expression has no trigger time in the next 5 years", ""), nil
 		}
 		desc = "cron " + cronExpr
 	case at != "":
 		t, err := parseAtTime(at, now)
 		if err != nil {
-			return nodekit.FailedWF(errcode.BadAtTime, "指定时间无效："+err.Error(), "填 RFC3339 或 HH:MM"), nil
+			return nodekit.FailedWF(errcode.BadAtTime, "Invalid specified time: "+err.Error(), "Use RFC3339 or HH:MM"), nil
 		}
 		target = t
 		desc = "at " + at
 	default:
-		return nodekit.FailedWF(errcode.MissingSchedule, "定时任务节点缺 cron 或指定时间", "在节点参数里填 cron（如 0 9 * * *）或时间 HH:MM"), nil
+		return nodekit.FailedWF(errcode.MissingSchedule, "Schedule node is missing cron or a specified time", "Fill in cron (e.g. 0 9 * * *) or a HH:MM time in the node parameters"), nil
 	}
 	wait := time.Until(target)
 	if wait > maxScheduleWait {
-		return nodekit.FailedWF(errcode.ScheduleTooFar, fmt.Sprintf("下次触发 %s 距今 %s，超过上限 %s", target.Format(time.RFC3339), wait.Round(time.Minute), maxScheduleWait), ""), nil
+		return nodekit.FailedWF(errcode.ScheduleTooFar, fmt.Sprintf("Next trigger %s is %s away, over the %s limit", target.Format(time.RFC3339), wait.Round(time.Minute), maxScheduleWait), ""), nil
 	}
 	if err := waitCtx(ctx, wait); err != nil {
 		return nil, err
 	}
-	return workflow.OKEnvelope(fmt.Sprintf("定时触发（%s）已到 %s，放行下游", desc, target.Format("2006-01-02 15:04:05")),
+	return workflow.OKEnvelope(fmt.Sprintf("Scheduled trigger (%s) reached %s; downstream released", desc, target.Format("2006-01-02 15:04:05")),
 		map[string]any{"schedule": desc, "scheduled_for": target.Format(time.RFC3339),
 			"waited_ms": max64(0, wait.Milliseconds())}, nil), nil
 }
@@ -143,7 +143,7 @@ func parseAtTime(s string, now time.Time) (time.Time, error) {
 			return target, nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("无法解析 %q", s)
+	return time.Time{}, fmt.Errorf("cannot parse %q", s)
 }
 
 func (h *Handlers) Prompt(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
@@ -153,14 +153,14 @@ func (h *Handlers) Prompt(ctx context.Context, node workflow.Node, inputs map[st
 		nodekit.StrIn(inputs, "objective"),
 		node.Goal))
 	if text == "" {
-		return nodekit.FailedWF(errcode.EmptyPrompt, "prompt 节点是空的", "在节点框里写 prompt"), nil
+		return nodekit.FailedWF(errcode.EmptyPrompt, "Prompt node is empty", "Write the prompt in the node box"), nil
 	}
 	if r := []rune(text); len(r) > maxPromptRunes {
-		return nodekit.FailedWF(errcode.PromptTooLong, fmt.Sprintf("prompt %d 字超过上限 %d", len(r), maxPromptRunes), ""), nil
+		return nodekit.FailedWF(errcode.PromptTooLong, fmt.Sprintf("Prompt is %d characters, over the %d limit", len(r), maxPromptRunes), ""), nil
 	}
 	stack := append(nodekit.PromptStackIn(inputs), text)
 	return workflow.OKEnvelope(
-		fmt.Sprintf("prompt 已叠加（栈深 %d）：%s", len(stack), nodekit.TruncateStr(text, 80)),
+		fmt.Sprintf("Prompt stacked (stack depth %d): %s", len(stack), nodekit.TruncateStr(text, 80)),
 		map[string]any{"prompt": text, "prompt_stack": stack}, nil), nil
 }
 

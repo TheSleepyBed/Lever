@@ -50,8 +50,8 @@ func (h *Handlers) Dispatch(ctx context.Context, node workflow.Node, inputs map[
 	svc := nodekit.TaskService(h.deps, h.tasks)
 	if svc == nil {
 		return nodekit.FailedWF(errcode.DispatchUnavailable,
-			"任务服务未就绪（core.Tasks 为空），无法派发子 agent",
-			"确认守护进程已完整启动；子 agent 执行体需要 dsh"), nil
+			"Task service is not ready (core.Tasks is empty); cannot dispatch a sub-agent",
+			"Confirm the daemon fully started; the sub-agent executor needs dsh"), nil
 	}
 	rawObjective := nodekit.FirstNonEmpty(
 		nodekit.StrIn(node.Config, "objective"),
@@ -61,8 +61,8 @@ func (h *Handlers) Dispatch(ctx context.Context, node workflow.Node, inputs map[
 	objective := strings.TrimSpace(renderDispatchObjective(rawObjective, node, inputs))
 	if objective == "" {
 		return nodekit.FailedWF(errcode.MissingObjective,
-			"dispatch 节点没有子任务目标（config.objective / inputs.objective / goal 均为空）",
-			"在节点参数里写子任务目标，可用 {{_item}} / {{iteration}}"), nil
+			"Dispatch node has no sub-task objective (config.objective / inputs.objective / goal are all empty)",
+			"Write the sub-task objective in the node parameters; {{_item}} / {{iteration}} are available"), nil
 	}
 	role := nodekit.FirstNonEmpty(string(node.Role),
 		nodekit.StrIn(node.Config, "role"), nodekit.StrIn(inputs, "role"))
@@ -74,7 +74,7 @@ func (h *Handlers) Dispatch(ctx context.Context, node workflow.Node, inputs map[
 	}
 	if !nodekit.ValidRole(role) {
 		return nodekit.FailedWF(errcode.BadRole,
-			"dispatch 角色 "+role+" 不是注册角色（researcher/analyst/coder/reviewer/planner/operator/writer）",
+			"Dispatch role "+role+" is not a registered role (researcher/analyst/coder/reviewer/planner/operator/writer)",
 			""), nil
 	}
 	contextText := strings.TrimSpace(strings.Join([]string{
@@ -118,7 +118,7 @@ func (h *Handlers) Dispatch(ctx context.Context, node workflow.Node, inputs map[
 		t, err = svc.Submit(req)
 	}
 	if err != nil {
-		return nodekit.FailedWF(errcode.DispatchSubmitFailed, "派发子任务失败："+err.Error(), ""), nil
+		return nodekit.FailedWF(errcode.DispatchSubmitFailed, "Dispatching the sub-task failed: "+err.Error(), ""), nil
 	}
 	env, done, err := svc.Wait(ctx, t.ID)
 	// Container/node approved after the sub-agent suspended: approve
@@ -137,18 +137,18 @@ func (h *Handlers) Dispatch(ctx context.Context, node workflow.Node, inputs map[
 			_ = svc.Cancel(t.ID)
 			return nil, ctx.Err()
 		}
-		return nodekit.FailedWF(errcode.DispatchWaitFailed, "等待子任务结果失败："+err.Error(), ""), nil
+		return nodekit.FailedWF(errcode.DispatchWaitFailed, "Waiting for the sub-task result failed: "+err.Error(), ""), nil
 	}
 	status := kernel.NormalizeEnvelopeStatus(env.Status)
 	summary := strings.TrimSpace(env.Summary)
 	if summary == "" {
 		summary = status
 	}
-	output := env.Summary
-	if env.Data != nil {
-		if raw, ok := env.Data["raw"].(string); ok && raw != "" {
-			output = raw
-		}
+	// Phase 4: output is the readable body/summary; the raw
+	// envelope JSON stays in envelope_data.raw for detail.
+	output := env.Body
+	if output == "" {
+		output = env.Summary
 	}
 	data := map[string]any{
 		"output":        output, // full text; summary field is capped below
@@ -204,6 +204,8 @@ func (h *Handlers) Dispatch(ctx context.Context, node workflow.Node, inputs map[
 		Artifacts: env.Artifacts,
 		Data:      data,
 		NextHint:  env.NextHint,
+		Body:      env.Body, Findings: env.Findings, ChangedFiles: env.ChangedFiles,
+		Tests: env.Tests, Unresolved: env.Unresolved, Errors: env.Errors,
 	}
 	return out, nil
 }

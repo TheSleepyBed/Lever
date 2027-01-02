@@ -497,16 +497,19 @@ func (r *Response) Envelope() *kernel.Envelope {
 // ErrorEnvelope converts a search error into a failed envelope.
 func ErrorEnvelope(err error) *kernel.Envelope {
 	code, msg := "search_failed", err.Error()
+	retryable := false
 	var se *Error
 	if errors.As(err, &se) {
 		code, msg = se.Code, se.Message
+		retryable = se.Retryable
 	}
+	msg = kernel.RedactSecrets(msg)
 	return &kernel.Envelope{
 		Status:    "failed",
 		Summary:   msg,
 		Artifacts: []string{},
-		Data:      map[string]any{"untrusted": true},
-		Error:     &kernel.ErrInfo{Code: code, Message: msg},
+		Data:      map[string]any{"untrusted": true, "retryable": retryable},
+		Error:     &kernel.ErrInfo{Code: code, Message: msg, Retryable: retryable},
 		NextHint:  "search failure must not block the queue; continue without web results or retry later",
 	}
 }

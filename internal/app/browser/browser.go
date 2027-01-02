@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lever/internal/infrastructure/errcode"
+	"lever/internal/kernel"
 	"lever/internal/observability/obs"
 	"lever/internal/tools/browser"
 )
@@ -23,6 +24,16 @@ type Service struct {
 	DataDir string
 	Manager *browser.Manager
 	Log     obs.Logger
+	// Config, when wired (compose), persists browser settings
+	// to config.toml [browser] (A1 single source of truth);
+	// nil keeps the legacy browser-settings.json path for
+	// partial assemblies/tests.
+	Config ConfigUpdater
+}
+
+// ConfigUpdater is the consumer-side config.toml write port.
+type ConfigUpdater interface {
+	UpdateValues(updates map[string]any) (map[string]any, error)
 }
 
 // Error carries the exact HTTP status, error code and message
@@ -31,6 +42,13 @@ type Error struct {
 	Status int
 	Code   string
 	Msg    string
+	// Retryable/NeedsApproval carry the structured browser
+	// error flags through the API to the model side (MCP), so
+	// the agent decides retry vs stop-and-wait from fields,
+	// not message text.
+	Retryable     bool
+	NeedsApproval bool
+	NeedsKernel   bool
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -39,21 +57,45 @@ func (s *Service) HasManager() bool { return s.Manager != nil }
 
 // Status is the browser status payload; a missing manager is a
 // 200 with running=false, as it always was.
-func (s *Service) Status() map[string]any {
+func (s *Service) Status() map[string]any { return s.StatusFor(false) }
+
+// StatusFor is Status with caller awareness: pending browser
+// approvals are owner-only information (an agent must not learn
+// approval ids or other sessions' pending acts).
+func (s *Service) StatusFor(isAgent bool) map[string]any {
 	if s.Manager == nil {
 		return map[string]any{"running": false, "note": "浏览器管理器未就绪"}
 	}
 	st := s.Manager.Status()
-	return map[string]any{
+	tools := browser.Tools()
+	if !st.Enabled {
+		tools = []browser.ToolSpec{} // module off: tools unregistered
+	}
+	out := map[string]any{
+		"enabled": st.Enabled,
 		"running": st.Running, "headless": st.Headless, "executable": st.Executable,
 		"pid": st.PID, "cdp_address": st.CDPAddress, "current_url": st.CurrentURL,
 		"current_title": st.CurrentTitle, "snapshot_id": st.SnapshotID,
 		"idle_timeout_sec": st.IdleTimeoutSec, "note": st.Note,
-		"profile_dir": st.ProfileDir, "user_agent": st.UserAgent,
+		"started_at": st.StartedAt, "last_used_at": st.LastUsedAt,
+		"profile_dir": st.ProfileDir, "profile_fallback": st.ProfileFallback,
+		"user_agent":          st.UserAgent,
 		"executable_path":     st.ExecutablePath,
+		"kernel":              st.Kernel,
+		"actual_kernel":       st.ActualKernel,
+		"kernel_name":         st.KernelName,
+		"kernel_path":         st.KernelPath,
+		"kernel_error":        st.KernelError,
+		"kernel_availability": st.KernelAvailability,
+		"sessions":            st.Sessions,
 		"allow_private_hosts": st.AllowPrivateHosts, "allow_fake_ip": st.AllowFakeIP,
-		"tools": browser.Tools(), "log": s.Manager.ActionLog(),
+		"tools": tools, "log": s.Manager.ActionLog(),
+		"downloads": st.Downloads,
 	}
+	if !isAgent {
+		out["approvals"] = st.Approvals
+	}
+	return out
 }
 
 // RawStatus is the manager status for the system payload, or nil
@@ -65,20 +107,41 @@ func (s *Service) RawStatus() any {
 	return s.Manager.Status()
 }
 
+// snapshotDTO is the typed-outbound snapshot: every field the
+// manager produced reaches the caller — in particular the
+// screenshot image (Phase 2: the old hand-written whitelist
+// silently stripped image_base64, so the model never saw a
+// frame). The MCP layer converts image_base64 into an image
+// content block and strips it from the text channel.
 func snapshotDTO(snap *browser.Snapshot) map[string]any {
 	els := make([]any, 0, len(snap.Elements))
 	for _, el := range snap.Elements {
-		els = append(els, map[string]any{
+		row := map[string]any{
 			"n": el.Ref, "ref": el.Ref, "role": el.Role, "tag": el.Tag,
 			"type": el.Type, "text": el.Text, "label": el.Label,
 			"placeholder": el.Placeholder, "href": el.Href,
 			"disabled": el.Disabled, "is_password": el.IsPassword,
-		})
+			"has_value": el.HasValue,
+		}
+		if el.Checked != nil {
+			row["checked"] = *el.Checked
+		}
+		els = append(els, row)
 	}
 	out := map[string]any{
 		"snapshot_id": snap.ID, "url": snap.URL, "title": snap.Title,
 		"elements": els, "total_elements": snap.Total, "offset": snap.Offset,
 		"truncated": snap.Truncated, "untrusted": true, "warning": snap.Warning,
+		"captured_at":    snap.Captured,
+		"observation":    snap.Observation,
+		"content_source": snap.ContentSource,
+		"control":        snap.Control,
+		"session_id":     snap.SessionID,
+		"session_kind":   snap.SessionKind,
+		"session_state":  snap.SessionState,
+	}
+	if snap.A11y != nil {
+		out["a11y"] = snap.A11y
 	}
 	if snap.Source != nil {
 		out["source"] = snap.Source
@@ -89,6 +152,65 @@ func snapshotDTO(snap *browser.Snapshot) map[string]any {
 	if snap.Grid != nil {
 		out["grid"] = snap.Grid
 	}
+	if snap.Screenshot != nil {
+		out["screenshot"] = snap.Screenshot
+	}
+	if snap.CaptureStatus != "" {
+		out["capture_status"] = snap.CaptureStatus
+		out["final_url"] = snap.FinalURL
+		out["net_error"] = snap.NetError
+	}
+	if snap.SnapshotError != "" {
+		out["snapshot_error"] = snap.SnapshotError
+	}
+	if snap.Session != nil {
+		out["session"] = snap.Session
+	}
+	if snap.Sessions != nil {
+		out["sessions"] = snap.Sessions
+	}
+	if snap.Downloads != nil {
+		out["downloads"] = snap.Downloads
+	}
+	if snap.ImageBase64 != "" {
+		out["image_base64"] = snap.ImageBase64
+		out["image_mime"] = snap.ImageMIME
+	}
+	return out
+}
+
+// ownerFor resolves the server-side owner identity. Agent-token
+// callers present task/agent ids via the MCP client (never from
+// model arguments — the MCP layer strips and injects them);
+// everyone else is the human frontend.
+func ownerFor(isAgent bool, taskID, agentID string) browser.Owner {
+	if !isAgent {
+		return browser.OwnerFrontend
+	}
+	if agentID == "" {
+		agentID = "agent"
+	}
+	kind := "sub-agent"
+	if agentID == "main-agent" {
+		kind = "main-agent"
+	}
+	return browser.Owner{TaskID: taskID, AgentID: agentID, Kind: kind}
+}
+
+func browserErr(err error) *Error {
+	code := errcode.BrowserFailed
+	status := 400
+	out := &Error{Status: status, Code: code, Msg: kernel.RedactSecrets(err.Error())}
+	var be *browser.Error
+	if errors.As(err, &be) && be.Code != "" {
+		out.Code = be.Code
+		out.Retryable = be.Retryable
+		out.NeedsApproval = be.NeedsApproval
+		out.NeedsKernel = be.NeedsKernel
+		if be.Code == errcode.BrowserDisabled || be.Code == errcode.BrowserSessionForbidden {
+			out.Status = 403
+		}
+	}
 	return out
 }
 
@@ -98,12 +220,7 @@ func (s *Service) Navigate(ctx context.Context, url string) (map[string]any, *Er
 	defer cancel()
 	snap, err := s.Manager.Navigate(ctx, url)
 	if err != nil {
-		code := errcode.BrowserFailed
-		var be *browser.Error
-		if errors.As(err, &be) {
-			code = be.Code
-		}
-		return nil, &Error{400, code, err.Error()}
+		return nil, browserErr(err)
 	}
 	return map[string]any{"ok": true, "snapshot": snapshotDTO(snap)}, nil
 }
@@ -114,7 +231,23 @@ func (s *Service) Snapshot(ctx context.Context, offset, limit int) (map[string]a
 	defer cancel()
 	snap, err := s.Manager.Snapshot(ctx, offset, limit)
 	if err != nil {
-		return nil, &Error{400, errcode.BrowserFailed, err.Error()}
+		return nil, browserErr(err)
+	}
+	return map[string]any{"snapshot": snapshotDTO(snap)}, nil
+}
+
+// A11y returns the read-only accessibility-tree view of one
+// session for the browser page (Phase 7). Owner-session only at
+// the API layer: the agent-token allowlist excludes the route,
+// so a model can never use it to peek at another session.
+func (s *Service) A11y(ctx context.Context, sessionID string, offset, limit int, query string, interactiveOnly bool) (map[string]any, *Error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	snap, err := s.Manager.A11ySnapshotForUser(ctx, sessionID, browser.A11yOptions{
+		Offset: offset, Limit: limit, Query: query, InteractiveOnly: interactiveOnly,
+	})
+	if err != nil {
+		return nil, browserErr(err)
 	}
 	return map[string]any{"snapshot": snapshotDTO(snap)}, nil
 }
@@ -133,17 +266,22 @@ func (s *Service) Screenshot(ctx context.Context, grid bool) ([]byte, string, *E
 		png, meta, err = s.Manager.Screenshot(ctx)
 	}
 	if err != nil {
-		return nil, "", &Error{400, errcode.BrowserFailed, err.Error()}
+		return nil, "", browserErr(err)
 	}
 	return png, meta.URL, nil
 }
 
 // ActionRequest is the POST /api/browser/action body.
+// OwnerTaskID/OwnerAgentID are injected by the MCP client from
+// its own identity (model arguments cannot set them: they live
+// outside Args and the MCP layer strips same-named args).
 type ActionRequest struct {
-	Tool     string         `json:"tool"`
-	Action   string         `json:"action"`
-	Args     map[string]any `json:"args"`
-	Approved bool           `json:"approved"`
+	Tool         string         `json:"tool"`
+	Action       string         `json:"action"`
+	Args         map[string]any `json:"args"`
+	Approved     bool           `json:"approved"`
+	OwnerTaskID  string         `json:"owner_task_id,omitempty"`
+	OwnerAgentID string         `json:"owner_agent_id,omitempty"`
 }
 
 // ErrUnavailable: partial assembly (api: structured 503).
@@ -155,8 +293,8 @@ var ErrUnavailable = errors.New("浏览器未就绪")
 // handler always ordered it.
 func (s *Service) Action(ctx context.Context, body ActionRequest, isAgent bool) (map[string]any, error) {
 	if body.Approved && isAgent {
-		return nil, &Error{403, errcode.AgentTokenScope,
-			"agent token 不能自带 approved 执行浏览器动作，批准只能由主人会话给出"}
+		return nil, &Error{Status: 403, Code: errcode.AgentTokenScope,
+			Msg: "an agent token must not self-approve browser actions; approval can only come from the owner session"}
 	}
 	if s.Manager == nil {
 		return nil, ErrUnavailable
@@ -167,14 +305,10 @@ func (s *Service) Action(ctx context.Context, body ActionRequest, isAgent bool) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	snap, err := s.Manager.ExecuteTool(ctx, toolName, body.Args, body.Approved)
+	owner := ownerFor(isAgent, body.OwnerTaskID, body.OwnerAgentID)
+	snap, err := s.Manager.ExecuteToolAs(ctx, owner, toolName, body.Args, body.Approved)
 	if err != nil {
-		code := errcode.BrowserFailed
-		var be *browser.Error
-		if errors.As(err, &be) && be.Code != "" {
-			code = be.Code // needs_approval / navigation_failed reach the agent verbatim
-		}
-		return nil, &Error{400, code, err.Error()}
+		return nil, browserErr(err)
 	}
 	return map[string]any{"ok": true, "snapshot": snapshotDTO(snap)}, nil
 }
@@ -184,7 +318,7 @@ func (s *Service) Stop(ctx context.Context) *Error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := s.Manager.Stop(ctx); err != nil {
-		return &Error{500, errcode.BrowserFailed, err.Error()}
+		return &Error{Status: 500, Code: errcode.BrowserFailed, Msg: kernel.RedactSecrets(err.Error())}
 	}
 	return nil
 }
@@ -194,11 +328,38 @@ func (s *Service) ActionLog() map[string]any {
 	return map[string]any{"log": s.Manager.ActionLog()}
 }
 
+// DecideApproval records the owner's decision on a pending
+// browser approval (owner session only at the API layer).
+func (s *Service) DecideApproval(id string, approve bool) (map[string]any, *Error) {
+	if s.Manager == nil {
+		return nil, &Error{Status: 503, Code: errcode.BrowserUnavailable, Msg: "浏览器未就绪"}
+	}
+	rec, err := s.Manager.DecideApproval(id, approve)
+	if err != nil {
+		return nil, browserErr(err)
+	}
+	return map[string]any{"ok": true, "approval": rec}, nil
+}
+
+// ControlAction applies one user handoff decision
+// (confirm|reject|pause|resume|handback|request).
+func (s *Service) ControlAction(sessionID, action string) (map[string]any, *Error) {
+	if s.Manager == nil {
+		return nil, &Error{Status: 503, Code: errcode.BrowserUnavailable, Msg: "浏览器未就绪"}
+	}
+	info, err := s.Manager.ControlAction(sessionID, action)
+	if err != nil {
+		return nil, browserErr(err)
+	}
+	return map[string]any{"ok": true, "session": info}, nil
+}
+
 // ---------- browser settings (极简浏览器) ----------
 //
-// allow_private_hosts + allow_fake_ip, editable on the settings
-// page, persisted to dataDir/browser-settings.json and hot-applied
-// to the running browser manager (next navigation uses them).
+// allow_private_hosts + allow_fake_ip + kernel, editable on the
+// settings page, persisted to config.toml [browser] and
+// hot-applied to the running browser manager (next navigation /
+// next launch uses them).
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
@@ -220,12 +381,25 @@ func (s *Service) SettingsDTO() map[string]any {
 		hosts = []string{}
 	}
 	st := s.Manager.Status()
+	kernel := bs.Kernel
+	if kernel == "" {
+		kernel = browser.KernelAuto
+	}
+	det := browser.DetectKernel(kernel, bs.ExecutablePath)
 	return map[string]any{
-		"available": true, "allow_private_hosts": hosts,
+		"available": true, "enabled": s.Manager.Enabled(),
+		"allow_private_hosts":      hosts,
 		"allow_private_hosts_text": strings.Join(hosts, ", "),
 		"allow_fake_ip":            bs.AllowFakeIP,
 		"profile_dir":              st.ProfileDir,
 		"executable_path":          firstNonEmpty(bs.ExecutablePath, st.ExecutablePath),
+		"kernel":                   kernel,
+		"actual_kernel":            det.Actual,
+		"kernel_name":              det.ActualName,
+		"kernel_path":              det.Path,
+		"kernel_error":             det.Error,
+		"kernel_hint":              det.Hint,
+		"kernel_searched":          det.Searched,
 	}
 }
 
@@ -236,6 +410,7 @@ type UpdateSettingsRequest struct {
 	AllowPrivateHostsList []string `json:"allow_private_hosts_list"`
 	AllowFakeIP           *bool    `json:"allow_fake_ip"`
 	ExecutablePath        *string  `json:"executable_path"`
+	Kernel                *string  `json:"kernel"`
 }
 
 // UpdateSettings validates, persists, then hot-applies (same
@@ -245,7 +420,7 @@ func (s *Service) UpdateSettings(req UpdateSettingsRequest) *Error {
 	if req.AllowPrivateHosts != nil {
 		hosts, err := browser.ParseAllowPrivateHosts(*req.AllowPrivateHosts)
 		if err != nil {
-			return &Error{400, errcode.BadBrowserSettings, err.Error()}
+			return &Error{Status: 400, Code: errcode.BadBrowserSettings, Msg: kernel.RedactSecrets(err.Error())}
 		}
 		next.AllowPrivateHosts = hosts
 	}
@@ -258,17 +433,69 @@ func (s *Service) UpdateSettings(req UpdateSettingsRequest) *Error {
 	if req.ExecutablePath != nil {
 		next.ExecutablePath = *req.ExecutablePath
 	}
-	if err := next.Validate(); err != nil {
-		return &Error{400, errcode.BadBrowserSettings, err.Error()}
+	if req.Kernel != nil {
+		next.Kernel = *req.Kernel
 	}
-	if err := browser.SaveSettings(s.DataDir, next); err != nil {
-		return &Error{500, errcode.SaveFailed, "保存浏览器设置失败：" + err.Error()}
+	if err := next.Validate(); err != nil {
+		return &Error{Status: 400, Code: errcode.BadBrowserSettings, Msg: kernel.RedactSecrets(err.Error())}
+	}
+	if s.Config != nil {
+		updates := map[string]any{
+			"browser.allow_private_hosts": strings.Join(next.AllowPrivateHosts, ", "),
+			"browser.allow_fake_ip":       next.AllowFakeIP,
+			"browser.executable":          next.ExecutablePath,
+		}
+		if next.Kernel != "" {
+			updates["browser.kernel"] = next.Kernel
+		}
+		if _, err := s.Config.UpdateValues(updates); err != nil {
+			return &Error{Status: 400, Code: errcode.BadBrowserSettings, Msg: kernel.RedactSecrets(err.Error())}
+		}
+	} else if err := browser.SaveSettings(s.DataDir, next); err != nil {
+		return &Error{Status: 500, Code: errcode.SaveFailed, Msg: "保存浏览器设置失败：" + kernel.RedactSecrets(err.Error())}
 	}
 	s.Manager.SetBrowserSettings(next)
 	if s.Log != nil {
 		s.Log.Info("browser_settings_updated",
 			"allow_private_hosts", strings.Join(next.AllowPrivateHosts, ","),
-			"allow_fake_ip", next.AllowFakeIP)
+			"allow_fake_ip", next.AllowFakeIP, "kernel", next.Kernel)
 	}
 	return nil
+}
+
+// ProbeKernel is the mini-browser page real launch probe: it
+// starts the chosen kernel headless on a temp profile and
+// verifies CDP, instead of trusting file existence.
+func (s *Service) ProbeKernel(ctx context.Context, kernel, executable string) map[string]any {
+	noSandbox := false
+	if s.Manager != nil {
+		noSandbox = s.Manager.NoSandbox()
+		// Empty body = probe the saved configuration (the
+		// mini-browser page has no unsaved kernel picker).
+		bs := s.Manager.BrowserSettings()
+		if kernel == "" {
+			kernel = bs.Kernel
+		}
+		if executable == "" {
+			executable = bs.ExecutablePath
+		}
+	}
+	res := browser.ProbeKernel(ctx, kernel, executable, noSandbox)
+	return map[string]any{
+		"ok": res.OK, "kernel": res.Kernel, "actual": res.Actual,
+		"actual_name": res.ActualName, "path": res.Path,
+		"user_agent": res.UserAgent, "duration_ms": res.DurationMs,
+		"error": res.Error, "hint": res.Hint,
+	}
+}
+
+// StartKernelInstall starts (or joins) the on-demand Chromium
+// install offered by the mini-browser page when no kernel is
+// available. Owner-session only at the API layer.
+func (s *Service) StartKernelInstall() (map[string]any, *Error) {
+	if s.Manager == nil {
+		return nil, &Error{Status: 503, Code: errcode.BrowserUnavailable, Msg: "浏览器管理器未就绪"}
+	}
+	av := s.Manager.StartKernelInstall()
+	return map[string]any{"ok": true, "kernel_availability": av}, nil
 }

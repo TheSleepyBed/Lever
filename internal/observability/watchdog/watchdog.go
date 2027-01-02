@@ -139,26 +139,51 @@ func DiskChecker(path string, thresholds resource.Thresholds) Checker {
 	}}
 }
 
-// MemoryChecker reports the resource gate tier.
+// MemoryChecker reports the memory tier only. The resource
+// gate decision mixes disk reasons in (disk has its own
+// DiskChecker + pause_dispatch); letting a chronically tight
+// disk mark memory degraded armed a browser recycle every
+// cooldown on machines whose memory was fine (2027-01-02
+// Gemini run: disk 7.7% free kept memory permanently degraded
+// and watchdog recycled the live session mid-task).
+// Only memory Danger is Down (the healer's recycle trigger);
+// memory Warning is Degraded/alert-only — beside a local model
+// that occupies most of RAM, warning-level available memory is
+// the normal state, not a reason to kill the browser.
 func MemoryChecker(gate *resource.Gate) Checker {
 	return FuncChecker{Name: Memory, Fn: func(ctx context.Context) (Status, string) {
 		d, err := gate.Sample()
 		if err != nil {
 			return Unknown, err.Error()
 		}
-		switch d.Level {
-		case resource.Danger:
-			// Degraded, not Down: beside a local model low
-			// available memory is expected, the resource gate
-			// already pauses dispatch, and Down spams
-			// watchdog_down every patrol (same call DiskChecker
-			// makes). Heal still recycles the browser early.
-			return Degraded, strings.Join(d.Reasons, "; ")
-		case resource.Warning:
-			return Degraded, strings.Join(d.Reasons, "; ")
-		}
-		return OK, ""
+		return classifyMemoryDecision(d)
 	}}
+}
+
+// classifyMemoryDecision is the pure core: disk reasons never
+// count toward memory, and the tier is recomputed from the
+// remaining reasons' severity markers rather than trusting the
+// mixed gate level (a disk-danger + memory-warning sample is
+// memory Warning, not Danger).
+func classifyMemoryDecision(d resource.Decision) (Status, string) {
+	var mem []string
+	danger := false
+	for _, r := range d.Reasons {
+		if strings.HasPrefix(r, "disk free") {
+			continue
+		}
+		mem = append(mem, r)
+		if strings.Contains(r, "danger") && !strings.Contains(r, "reference only") {
+			danger = true
+		}
+	}
+	if len(mem) == 0 {
+		return OK, ""
+	}
+	if danger {
+		return Down, strings.Join(mem, "; ")
+	}
+	return Degraded, strings.Join(mem, "; ")
 }
 
 // QueueChecker flags a stuck queue: depth > 0 and the oldest queued
@@ -419,8 +444,9 @@ func (h *Healer) SetEnabled(on bool) {
 }
 
 // Heal processes one report: Down components get their graded action,
-// Degraded components alert only (except memory, which recycles the
-// browser early). OK components reset their attempt counters.
+// Degraded components alert only (memory included: only memory
+// Danger, reported Down, recycles the browser). OK components
+// reset their attempt counters.
 func (h *Healer) Heal(ctx context.Context, rep Report) []HealOutcome {
 	var outcomes []HealOutcome
 	for _, res := range rep.Results {
@@ -431,7 +457,7 @@ func (h *Healer) Heal(ctx context.Context, rep Report) []HealOutcome {
 			continue
 		}
 		action := ActionFor(res.Component)
-		if res.Status == Degraded && res.Component != Memory {
+		if res.Status == Degraded {
 			action = ActionAlertOnly
 		}
 		if res.Status == Unknown {

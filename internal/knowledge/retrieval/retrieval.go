@@ -109,7 +109,7 @@ func Open(dir string, embed EmbedConfig) (*Store, error) {
 		var de *jsonstore.DecodeError
 		if errors.As(err, &de) {
 			kept := atomicfile.PreserveCorrupt(filepath.Join(dir, "index.json"))
-			return nil, fmt.Errorf("knowledge: index.json 损坏（%v），已保留为 %s，未清空；修复或删除该文件后重试", de.Err, kept)
+			return nil, fmt.Errorf("knowledge: index.json is corrupted (%v); kept as %s, not cleared — fix or delete that file and retry", de.Err, kept)
 		}
 		return nil, fmt.Errorf("knowledge: read index.json: %w", err)
 	}

@@ -3,6 +3,7 @@ package daemon
 import (
 	"fmt"
 	"lever/prompt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,6 +75,28 @@ func GenerateDSHPatch(cfg *config.Config, mount CollabMount, extra ...MCPMount) 
 	b.WriteString("- id: agent-loop\n")
 	b.WriteString("  config:\n")
 	b.WriteString("    maxParallelToolCalls: 1\n")
+	// Context compaction: dsh-base already mounts
+	// compaction-basic + tool-result-pruner rows, so tune them
+	// by id (config replace, same seam as subagent/agent-loop
+	// above) instead of inserting duplicates — only one
+	// provider may own ctx.compaction. Row ids/package names
+	// per upstream dsh docs; not re-verified against a live
+	// 0.3.0-rc.5 dump-config in this change.
+	// Headroom/maxTokens config values are stated at the
+	// 131072 reference window and scaled with context_window.
+	headroom := scaleCompactionTokens(cfg.DSH.CompactionHeadroomTokens, cfg.DSH.ContextWindow)
+	maxTokens := scaleCompactionTokens(cfg.DSH.CompactionMaxTokens, cfg.DSH.ContextWindow)
+	b.WriteString("- id: compaction-basic\n")
+	b.WriteString("  config:\n")
+	fmt.Fprintf(&b, "    thresholdRatio: %s\n", yamlFloat(cfg.DSH.CompactionThresholdRatio))
+	fmt.Fprintf(&b, "    headroomTokens: %d\n", headroom)
+	fmt.Fprintf(&b, "    retainRatio: %s\n", yamlFloat(cfg.DSH.CompactionRetainRatio))
+	fmt.Fprintf(&b, "    maxTokens: %d\n", maxTokens)
+	b.WriteString("- id: tool-result-pruner\n")
+	b.WriteString("  config:\n")
+	fmt.Fprintf(&b, "    thresholdChars: %d\n", cfg.DSH.PrunerThresholdChars)
+	fmt.Fprintf(&b, "    headChars: %d\n", cfg.DSH.PrunerHeadChars)
+	fmt.Fprintf(&b, "    tailChars: %d\n", cfg.DSH.PrunerTailChars)
 	if mount.Command != "" {
 		b.WriteString("- insert:\n")
 		b.WriteString("    - id: mcp-collaboration\n")
@@ -89,6 +112,12 @@ func GenerateDSHPatch(cfg *config.Config, mount CollabMount, extra ...MCPMount) 
 			}
 			fmt.Fprintf(&b, "        args: [%s]\n", strings.Join(quoted, ", "))
 		}
+		// Per-task owner identity passes by name: the daemon
+		// sets LEVER_TASK_ID/LEVER_COLLAB_DEPTH around each
+		// dispatch, so an MCP process dsh (re)spawns mid-task
+		// inherits the live task identity. (The resident MCP
+		// additionally re-reads the identity file per call.)
+		b.WriteString("        envAllowlist: [LEVER_TASK_ID, LEVER_COLLAB_DEPTH, LEVER_BROWSER_AGENT_ID]\n")
 		fmt.Fprintf(&b, "        toolCallTimeoutMs: %d\n", cfg.Limits.ToolCallTimeoutMs)
 	}
 	// User MCP servers (Skills-MCP page, approved + enabled):
@@ -125,6 +154,27 @@ func GenerateDSHPatch(cfg *config.Config, mount CollabMount, extra ...MCPMount) 
 		fmt.Fprintf(&b, "        toolCallTimeoutMs: %d\n", cfg.Limits.ToolCallTimeoutMs)
 	}
 	return b.String()
+}
+
+// scaleCompactionTokens scales a token budget stated at the
+// 131072 reference window to the configured context window
+// (never below 1 for a positive input, so a small window still
+// gets a usable summary cap).
+func scaleCompactionTokens(atReference, contextWindow int) int {
+	if atReference <= 0 || contextWindow <= 0 {
+		return atReference
+	}
+	scaled := int(math.Round(float64(atReference) * float64(contextWindow) / 131072))
+	if scaled < 1 {
+		scaled = 1
+	}
+	return scaled
+}
+
+// yamlFloat renders a ratio without trailing-zero noise
+// (0.75 stays "0.75", never "0.750000").
+func yamlFloat(v float64) string {
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", v), "0"), ".")
 }
 
 // yamlScalar quotes a scalar when it could be misread (URLs, ids

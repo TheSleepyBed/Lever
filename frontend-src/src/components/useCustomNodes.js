@@ -16,6 +16,7 @@ import {api,apiRaw} from '../api.js'
 import {STORAGE_KEYS,storageGet,storageSetJSON} from '../storage.js'
 import {clone} from '../canvasStore.js'
 import {collectCustomDefs,downloadJSON} from '../recipeCodec.js'
+import {t} from '../i18n.js'
 
 export function useCustomNodes({store,props,emit,buildRecipe}){
  const panels=store.panels
@@ -29,8 +30,8 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
   color:CUSTOM_NODE_COLOR,kind:'prompt',prompt:'',role:'researcher',
   language:'python',code:'',method:'GET',url:'',body:'',
   workflow:null,workflowName:'',timeout_ms:0,retries:0,
-  inputs:[{name:'text',label:'输入文本',kind:'text',type:'text',required:true,default:'',description:''}],
-  outputs:[{name:'result',label:'结果',kind:'text'}],params:[]})
+  inputs:[{name:'text',label:t('输入文本'),kind:'text',type:'text',required:true,default:'',description:''}],
+  outputs:[{name:'result',label:t('结果'),kind:'text'}],params:[]})
  const customForm=ref(blankCustomForm())
  function customDemoStore(){
   const raw=storageGet(STORAGE_KEYS.customNodesDemo)
@@ -48,7 +49,7 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
   try{
    if(props.demo){customDefs.value=customDemoStore();return}
    const r=await api('/api/custom-nodes')
-   if(!r.ok)throw new Error(r.error?.message||('加载失败 '+r.status))
+   if(!r.ok)throw new Error(r.error?.message||t('加载失败 {0}',r.status))
    customDefs.value=r.data.custom_nodes||[]
   }catch(e){customErr.value=e.message}finally{customBusy.value=false}}
  watch(()=>panels.isOpen('picker'),v=>{if(v)loadCustomDefs()})
@@ -64,15 +65,15 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
    if(props.demo){const list=customDemoStore();const d=list.find(x=>x.id===def.id)
     if(d){d.approved_hash=d.hash||'demo'}customDemoWrite(list);customDefs.value=list}
    else{const r=await api('/api/custom-nodes/'+encodeURIComponent(def.id)+'/approve',{method:'POST'})
-    if(!r.ok)throw new Error(r.error?.message||('审核失败 '+r.status))
+    if(!r.ok)throw new Error(r.error?.message||t('审核失败 {0}',r.status))
     await loadCustomDefs()}
    /* clear the red frame on canvas nodes waiting for this review */
    if(props.nodes.some(n=>n.customPending&&n.preset===def.id))
     emit('update:nodes',props.nodes.map(n=>n.preset===def.id?{...n,customPending:false}:n))
-   emit('toast','已通过审核「'+def.name+'」，可以正常使用')
+   emit('toast',t('已通过审核「{0}」，可以正常使用',def.name))
   }catch(e){customErr.value=e.message}finally{customBusy.value=false}}
  function addCustomNode(def){
-  if(customNeedsReview(def)){emit('toast','「'+def.name+'」是外部导入的自定义节点，先在待审核列表里看过定义并通过');return}
+  if(customNeedsReview(def)){emit('toast',t('「{0}」是外部导入的自定义节点，先在待审核列表里看过定义并通过',def.name));return}
   const id='n'+Date.now().toString(36)
   const inputs={},params={}
   for(const f of def.inputs||[])inputs[f.name||f]=f.default??''
@@ -117,7 +118,7 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
   customBusy.value=true;customErr.value=''
   try{const res=await store.recipes.call('GET','/api/recipes/'+encodeURIComponent(id))
    const pv=res.data?.recipe?.preview
-   if(!res.ok||!pv)throw new Error(res.err||'配方内容缺失')
+   if(!res.ok||!pv)throw new Error(res.err||t('配方内容缺失'))
    customForm.value.workflow={name:pv.name||res.data.recipe.name,nodes:clone(pv.nodes||[]),
     edges:clone(pv.edges||[]),params:clone(pv.params||[]),
     custom_nodes:clone(pv.custom_nodes||collectCustomDefs(pv.nodes||[]))}
@@ -125,16 +126,16 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
    if(!customForm.value.name)customForm.value.name=customForm.value.workflowName
    if(pv.params?.length&&!customForm.value.params.length)
     customForm.value.params=clone(pv.params)
-   emit('toast','已打包工作流「'+customForm.value.workflowName+'」（'+pv.nodes.length+' 节点），保存后即成 package 节点')
-  }catch(e){customErr.value='打包失败：'+e.message}finally{customBusy.value=false}}
+   emit('toast',t('已打包工作流「{0}」（{1} 节点），保存后即成 package 节点',customForm.value.workflowName,pv.nodes.length))
+  }catch(e){customErr.value=t('打包失败：{0}',e.message)}finally{customBusy.value=false}}
  function packageFromCanvas(){
-  if(!props.nodes.length)return emit('toast','画布为空，先搭一个工作流再打包')
+  if(!props.nodes.length)return emit('toast',t('画布为空，先搭一个工作流再打包'))
   const r=buildRecipe(customForm.value.name||'package')
   customForm.value.workflow={name:r.name,nodes:r.nodes,edges:r.edges,
    params:r.params||[],custom_nodes:r.custom_nodes||[]}
-  customForm.value.workflowName=r.name+'（当前画布）'
+  customForm.value.workflowName=r.name+t('（当前画布）')
   if(r.params?.length&&!customForm.value.params.length)customForm.value.params=clone(r.params)
-  emit('toast','已打包当前画布（'+r.nodes.length+' 节点）')}
+  emit('toast',t('已打包当前画布（{0} 节点）',r.nodes.length))}
  async function saveCustomDef(){
   const f=customForm.value
   const execution={kind:f.kind}
@@ -143,7 +144,7 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
   if(f.kind==='code'){execution.language=f.language;execution.code=f.code}
   if(f.kind==='http'){execution.method=f.method;execution.url=f.url;execution.body=f.body}
   if(f.kind==='subgraph'){
-   if(!f.workflow?.nodes?.length){customErr.value='package 节点先选一个已有工作流打包，或打包当前画布';return}
+   if(!f.workflow?.nodes?.length){customErr.value=t('package 节点先选一个已有工作流打包，或打包当前画布');return}
    execution.workflow=clone(f.workflow)}
   const cleanPorts=rows=>rows.filter(r=>r.name.trim()).map(r=>({...r,name:r.name.trim()}))
   const def={name:f.name.trim(),description:f.description.trim(),created_by:'user',
@@ -154,8 +155,8 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
     options:r.type==='select'?(Array.isArray(r.options)?r.options:
      String(r.options||'').split(/[,，、\n]/).map(x=>x.trim()).filter(Boolean)):undefined})),
    execution}
-  if(!def.name){customErr.value='名称不能为空';return}
-  if(!def.outputs.length){customErr.value='至少声明 1 个输出端口';return}
+  if(!def.name){customErr.value=t('名称不能为空');return}
+  if(!def.outputs.length){customErr.value=t('至少声明 1 个输出端口');return}
   customBusy.value=true;customErr.value=''
   try{
    if(props.demo){
@@ -169,37 +170,37 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
      ?await api('/api/custom-nodes/'+encodeURIComponent(customEditId.value),
        {method:'PUT',body:JSON.stringify(def)})
      :await api('/api/custom-nodes',{method:'POST',body:JSON.stringify(def)})
-    if(!r.ok)throw new Error(r.error?.message||('保存失败 '+r.status))
+    if(!r.ok)throw new Error(r.error?.message||t('保存失败 {0}',r.status))
     await loadCustomDefs()
     const saved=customDefs.value.find(d=>d.name===def.name)
     if(saved)customEditId.value=saved.id
    }
-   emit('toast',customEditId.value?'自定义节点已保存（画布上已拖入的节点仍用旧快照）':'自定义节点已注册，直接可用')
+   emit('toast',t(customEditId.value?'自定义节点已保存（画布上已拖入的节点仍用旧快照）':'自定义节点已注册，直接可用'))
   }catch(e){customErr.value=e.message}finally{customBusy.value=false}}
  async function deleteCustomDef(def){
-  if(!confirm('从节点库删除自定义节点「'+def.name+'」？画布上已拖入的节点带快照，不受影响。'))return
+  if(!confirm(t('从节点库删除自定义节点「{0}」？画布上已拖入的节点带快照，不受影响。',def.name)))return
   customBusy.value=true;customErr.value=''
   try{
    if(props.demo){const list=customDemoStore().filter(d=>d.id!==def.id)
     customDemoWrite(list);customDefs.value=list}
    else{const r=await api('/api/custom-nodes/'+encodeURIComponent(def.id),{method:'DELETE'})
-    if(!r.ok)throw new Error(r.error?.message||('删除失败 '+r.status))
+    if(!r.ok)throw new Error(r.error?.message||t('删除失败 {0}',r.status))
     await loadCustomDefs()}
-   emit('toast','已删除自定义节点「'+def.name+'」')
+   emit('toast',t('已删除自定义节点「{0}」',def.name))
   }catch(e){customErr.value=e.message}finally{customBusy.value=false}}
  async function exportCustomDefs(def){
   try{
    if(props.demo){downloadJSON(def?def.id+'.json':'custom-nodes.json',
      {custom_nodes:def?[def]:customDefs.value});return}
    if(!def){const r=await apiRaw('/api/custom-nodes/export?format=zip',{notify:false,timeoutMs:0})
-    if(!r.ok)throw new Error('导出失败 '+r.status)
+    if(!r.ok)throw new Error(t('导出失败 {0}',r.status))
     const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob())
     a.download='lever-custom-nodes.zip';a.click()
-    emit('toast','自定义节点已导出 zip（导入方需审核一次）');return}
+    emit('toast',t('自定义节点已导出 zip（导入方需审核一次）'));return}
    const r=await api('/api/custom-nodes/export?id='+encodeURIComponent(def.id))
-   if(!r.ok)throw new Error(r.error?.message||('导出失败 '+r.status))
+   if(!r.ok)throw new Error(r.error?.message||t('导出失败 {0}',r.status))
    downloadJSON(def.id+'.json',{custom_nodes:r.data.custom_nodes})
-   emit('toast','自定义节点已导出 JSON')
+   emit('toast',t('自定义节点已导出 JSON'))
   }catch(e){customErr.value=e.message}}
  async function importCustomDefs(ev){
   const file=ev.target.files?.[0];ev.target.value=''
@@ -208,28 +209,28 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
   try{
    const isZip=/\.zip$/i.test(file.name)||file.type==='application/zip'
    if(props.demo){
-    if(isZip)throw new Error('演示模式不支持 zip 导入')
+    if(isZip)throw new Error(t('演示模式不支持 zip 导入'))
     const parsed=JSON.parse(await file.text())
     const list=Array.isArray(parsed)?parsed:(parsed.custom_nodes||[parsed])
     const cur=customDemoStore()
     for(const d of list)if(d&&d.name&&!cur.some(x=>x.id===d.id))
      cur.unshift({...d,created_by:'import',approved_hash:''})
     customDemoWrite(cur);customDefs.value=cur
-    emit('toast','已导入 '+list.length+' 个自定义节点，待审核（演示）')
+    emit('toast',t('已导入 {0} 个自定义节点，待审核（演示）',list.length))
    }else{
     let r
     if(isZip){const fd=new FormData();fd.append('file',file)
      r=await api('/api/custom-nodes/import',{method:'POST',body:fd,notify:false,timeoutMs:0})}
     else{const parsed=JSON.parse(await file.text())
      r=await api('/api/custom-nodes/import',{method:'POST',timeoutMs:0,body:JSON.stringify(parsed)})}
-    if(!r.ok)throw new Error(r.error?.message||('导入失败 '+r.status))
+    if(!r.ok)throw new Error(r.error?.message||t('导入失败 {0}',r.status))
     await loadCustomDefs()
     const errs=(r.data.results||[]).filter(x=>x.status==='error'||x.status==='skipped').length
-    emit('toast','已导入 '+r.data.imported+' 个自定义节点'+
-     (r.data.pending_review?'，'+r.data.pending_review+' 个待审核（看过定义再通过）':'')+
-     (errs?'，'+errs+' 项跳过/失败':''))
+    emit('toast',t('已导入 {0} 个自定义节点',r.data.imported)+
+     (r.data.pending_review?t('，{0} 个待审核（看过定义再通过）',r.data.pending_review):'')+
+     (errs?t('，{0} 项跳过/失败',errs):''))
    }
-  }catch(e){customErr.value='导入失败：'+e.message}finally{customBusy.value=false}}
+  }catch(e){customErr.value=t('导入失败：{0}',e.message)}finally{customBusy.value=false}}
  /* Workflow import: bundled custom definitions register as pending
     review (exact-hash duplicates skip re-review); canvas nodes using
     a still-pending definition get the red frame until approved. */
@@ -244,7 +245,7 @@ export function useCustomNodes({store,props,emit,buildRecipe}){
    if(pending.size){
     emit('update:nodes',props.nodes.map(n=>n.type==='custom'&&pending.has(n.preset)
      ?{...n,customPending:true}:n))
-    emit('toast','工作流带了 '+pending.size+' 个外部自定义节点，已红框标出，审核通过后可运行（节点库→自定义节点）')}
+    emit('toast',t('工作流带了 {0} 个外部自定义节点，已红框标出，审核通过后可运行（节点库→自定义节点）',pending.size))}
    loadCustomDefs()
    return r.data.results||[]
   }catch(e){return[]}}

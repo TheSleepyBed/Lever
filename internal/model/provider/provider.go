@@ -17,7 +17,6 @@
 package provider
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -30,6 +29,7 @@ import (
 	"time"
 
 	"lever/internal/infrastructure/env"
+	"lever/internal/kernel"
 	"lever/internal/observability/obs"
 )
 
@@ -112,33 +112,6 @@ type streamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 
-// contentPart covers servers that return message content as an array of
-// parts instead of a plain string.
-type contentPart struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
-
-type chatResponse struct {
-	Choices []struct {
-		Message struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
-	Error *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-		Code    any    `json:"code"`
-	} `json:"error"`
-}
-
 const maxResponseBytes = 8 << 20 // a node reply is small; cap runaway bodies
 
 // Chat sends one system+user exchange and returns the assistant text.
@@ -156,19 +129,27 @@ const maxResponseBytes = 8 << 20 // a node reply is small; cap runaway bodies
 // thinking switched off via /no_think. Latency and outcome are
 // recorded in metrics.
 func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (string, error) {
+	resp, err := c.ChatResponse(ctx, system, user, maxOut)
+	return resp.Content, err
+}
+
+// ChatResponse is Chat returning the unified layered
+// response (Phase 4): content, reasoning, tool calls,
+// metadata and the raw record stay separate instead of
+// reasoning/tool payloads being dropped on the floor.
+func (c *Client) ChatResponse(ctx context.Context, system, user string, maxOut int) (kernel.ModelResponse, error) {
 	model := c.Settings().Model
 	start := time.Now()
-	var text string
-	var usage *usageT
+	var res ConvResult
 	var err error
 	noThink := false
 	attempts := 0
 	best := ""
 	for attempt := 1; ; attempt++ {
 		attempts = attempt
-		text, usage, err = c.chatAttempt(ctx, system, user, maxOut, noThink)
-		if len(text) > len(best) {
-			best = text
+		res, err = c.chatAttempt(ctx, system, user, maxOut, noThink)
+		if len(res.Text) > len(best) {
+			best = res.Text
 		}
 		if err == nil {
 			break
@@ -184,8 +165,10 @@ func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (str
 			break
 		}
 	}
+	text := res.Text
 	if err != nil && text == "" {
 		text = best // longest partial from any attempt
+		res.Text = text
 	}
 	elapsed := time.Since(start)
 
@@ -203,9 +186,9 @@ func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (str
 		labels := map[string]string{"model": model, "result": result}
 		c.metrics.Inc("provider_chat_requests_total", labels)
 		c.metrics.Observe("provider_chat_latency_ms", float64(elapsed.Milliseconds()), labels)
-		if usage != nil {
-			c.metrics.Observe("provider_prompt_tokens", float64(usage.PromptTokens), map[string]string{"model": model})
-			c.metrics.Observe("provider_completion_tokens", float64(usage.CompletionTokens), map[string]string{"model": model})
+		if res.PromptTokens > 0 || res.CompletionTokens > 0 {
+			c.metrics.Observe("provider_prompt_tokens", float64(res.PromptTokens), map[string]string{"model": model})
+			c.metrics.Observe("provider_completion_tokens", float64(res.CompletionTokens), map[string]string{"model": model})
 		}
 	}
 	if c.log != nil {
@@ -218,19 +201,20 @@ func (c *Client) Chat(ctx context.Context, system, user string, maxOut int) (str
 			c.log.Info("provider_chat", kv...)
 		}
 	}
-	return text, err
+	res.DurationMs = elapsed.Milliseconds()
+	return res.Response(), err
 }
 
 // chatAttempt is one Chat attempt. noThink appends the /no_think
 // soft switch (used when a previous attempt came back empty because
 // reasoning consumed the whole budget).
-func (c *Client) chatAttempt(ctx context.Context, system, user string, maxOut int, noThink bool) (string, *usageT, error) {
+func (c *Client) chatAttempt(ctx context.Context, system, user string, maxOut int, noThink bool) (ConvResult, error) {
 	s := c.Settings()
 	if s.BaseURL == "" {
-		return "", nil, errors.New("provider: base URL not configured")
+		return ConvResult{}, errors.New("provider: base URL not configured")
 	}
 	if s.Model == "" {
-		return "", nil, errors.New("provider: model not configured")
+		return ConvResult{}, errors.New("provider: model not configured")
 	}
 	if noThink && !strings.Contains(user, "/no_think") {
 		user += " /no_think"
@@ -248,7 +232,7 @@ func (c *Client) chatAttempt(ctx context.Context, system, user string, maxOut in
 	}
 	body, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", nil, fmt.Errorf("provider: encode request: %w", err)
+		return ConvResult{}, fmt.Errorf("provider: encode request: %w", err)
 	}
 
 	// Idle timeout, not a total deadline: silence longer than
@@ -258,7 +242,7 @@ func (c *Client) chatAttempt(ctx context.Context, system, user string, maxOut in
 	defer guard.stop()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, s.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return "", nil, fmt.Errorf("provider: build request: %w", err)
+		return ConvResult{}, fmt.Errorf("provider: build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if s.APIKey != "" {
@@ -267,27 +251,31 @@ func (c *Client) chatAttempt(ctx context.Context, system, user string, maxOut in
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", nil, guard.wrapTransportErr(err)
+		return ConvResult{}, guard.wrapTransportErr(err)
 	}
 	defer resp.Body.Close()
 	guard.touch() // headers arrived; the idle clock now watches the body
 	bodyReader := idleReader{r: resp.Body, g: guard}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(bodyReader, 64<<10))
-		return "", nil, &httpStatusError{resp.StatusCode,
+		return ConvResult{Raw: capRaw(string(raw))}, &httpStatusError{resp.StatusCode,
 			truncate(strings.TrimSpace(string(raw)), 512)}
 	}
-	text, usage, finish, err := readChatStream(bodyReader)
+	res, err := readConvStream(bodyReader, ConvOptions{})
 	if err != nil {
-		// Keep the partial text: Chat returns it alongside the
-		// error after retries so callers can show/save what the
-		// model already produced instead of discarding it.
-		return text, usage, guard.wrapErr(err)
+		// Keep the partial response: Chat returns it alongside
+		// the error after retries so callers can show/save
+		// what the model already produced instead of
+		// discarding it.
+		return res, guard.wrapErr(err)
 	}
-	if finish == "length" && c.log != nil {
-		c.log.Warn("provider_chat_truncated", "model", s.Model, "reply_chars", len(text))
+	if res.FinishReason == "length" && c.log != nil {
+		c.log.Warn("provider_chat_truncated", "model", s.Model, "reply_chars", len(res.Text))
 	}
-	return text, usage, nil
+	if res.Model == "" {
+		res.Model = s.Model
+	}
+	return res, nil
 }
 
 type usageT = struct {
@@ -296,133 +284,11 @@ type usageT = struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
-// readChatStream consumes an SSE chat-completions stream, joining
-// delta.content (reasoning_content is thinking, not the answer, and
-// is dropped). Servers that ignore stream=true and return one JSON
-// body are handled too. Total content is capped at maxStreamBytes so
-// a runaway generation cannot exhaust memory; the cap is far above
-// any real node reply.
+// readChatStream was the single-turn stream reader; Phase 4
+// unified it into readConvStream (conversation.go) so both
+// surfaces adapt content/reasoning/tool calls/metadata/raw
+// identically and malformed chunks degrade the same way.
 const maxStreamBytes = 64 << 20
-
-func readChatStream(body io.Reader) (string, *usageT, string, error) {
-	br := bufio.NewReaderSize(body, 64<<10)
-	// Peek: SSE starts with "data:" (or a comment ":"); plain JSON
-	// starts with "{". Some servers send leading whitespace.
-	peek, _ := br.Peek(1)
-	if len(peek) == 1 && peek[0] == '{' {
-		raw, err := io.ReadAll(io.LimitReader(br, maxStreamBytes))
-		if err != nil {
-			return "", nil, "", fmt.Errorf("provider: read response: %w (%w)", err, errStreamInterrupted)
-		}
-		var cr chatResponse
-		if err := json.Unmarshal(raw, &cr); err != nil {
-			return "", nil, "", fmt.Errorf("provider: decode response: %w (%w)", err, errTransientServer)
-		}
-		if cr.Error != nil && cr.Error.Message != "" {
-			return "", cr.Usage, "", fmt.Errorf("provider: server error: %s (%w)", truncate(cr.Error.Message, 512), errTransientServer)
-		}
-		if len(cr.Choices) == 0 {
-			return "", cr.Usage, "", fmt.Errorf("provider: response has no choices (%w)", errEmptyContent)
-		}
-		text, err := decodeContent(cr.Choices[0].Message.Content)
-		return text, cr.Usage, cr.Choices[0].FinishReason, err
-	}
-	var out strings.Builder
-	var usage *usageT
-	finish := ""
-	sawDone := false
-	sc := bufio.NewScanner(br)
-	sc.Buffer(make([]byte, 64<<10), 8<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "[DONE]" {
-			sawDone = true
-			break
-		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content json.RawMessage `json:"content"`
-				} `json:"delta"`
-				FinishReason string `json:"finish_reason"`
-			} `json:"choices"`
-			Usage *usageT `json:"usage"`
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			continue // keep-alive / partial frames from some servers
-		}
-		if chunk.Error != nil && chunk.Error.Message != "" {
-			return out.String(), usage, finish, fmt.Errorf("provider: server error: %s (%w)", truncate(chunk.Error.Message, 512), errTransientServer)
-		}
-		if chunk.Usage != nil {
-			usage = chunk.Usage
-		}
-		for _, ch := range chunk.Choices {
-			if ch.FinishReason != "" {
-				finish = ch.FinishReason
-			}
-			if len(ch.Delta.Content) == 0 || string(ch.Delta.Content) == "null" {
-				continue
-			}
-			part, err := decodeContent(ch.Delta.Content)
-			if err != nil {
-				continue
-			}
-			if out.Len()+len(part) > maxStreamBytes {
-				return out.String(), usage, finish, errors.New("provider: streamed reply exceeds 64MiB cap")
-			}
-			out.WriteString(part)
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return out.String(), usage, finish, fmt.Errorf("provider: read stream: %w (%w)", err, errStreamInterrupted)
-	}
-	if !sawDone && finish == "" {
-		// Clean EOF with neither [DONE] nor finish_reason: the
-		// connection closed mid-generation (tunnel/proxy cut).
-		// Treating the partial text as a complete reply would
-		// feed a truncated conclusion downstream (R04-07);
-		// surface it as interrupted (retryable) with the
-		// partial preserved for the caller.
-		return out.String(), usage, finish, fmt.Errorf("provider: stream ended without [DONE]/finish_reason (%w)", errStreamInterrupted)
-	}
-	if out.Len() == 0 {
-		return "", usage, finish, fmt.Errorf("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited) (%w)", errEmptyContent)
-	}
-	return out.String(), usage, finish, nil
-}
-
-func decodeContent(raw json.RawMessage) (string, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return "", fmt.Errorf("provider: empty message content (%w)", errEmptyContent)
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		if s == "" {
-			return "", fmt.Errorf("provider: empty message content (%w)", errEmptyContent)
-		}
-		return s, nil
-	}
-	var parts []contentPart
-	if err := json.Unmarshal(raw, &parts); err == nil {
-		var b strings.Builder
-		for _, p := range parts {
-			b.WriteString(p.Text)
-		}
-		if b.Len() > 0 {
-			return b.String(), nil
-		}
-		return "", fmt.Errorf("provider: empty message content (%w)", errEmptyContent)
-	}
-	return "", fmt.Errorf("provider: unsupported message content shape: %s", truncate(string(raw), 200))
-}
 
 // Probe checks reachability via GET /models and reports what P0 can and
 // cannot know about the server (scheme 16.2: capability probing is P0,
@@ -482,7 +348,7 @@ func (c *Client) Probe(ctx context.Context) map[string]any {
 		return out
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		out["error"] = fmt.Sprintf("GET /models HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 256))
+		out["error"] = upstreamHTTPMessage("GET /models", resp.StatusCode, string(raw))
 		if c.metrics != nil {
 			c.metrics.Inc("provider_probe_total", map[string]string{"result": "error"})
 		}

@@ -43,7 +43,7 @@ function pickCategory(id,ev){
       selection beside it at capability-panel width; node cards are
       the canvas NodeCard itself in preview mode. -->
  <nav v-if="panels.isOpen('picker')" class="picker-l2 glass" :class="{closing:panels.closing('picker')}"
-  :style="l2Style" aria-label="节点类别"
+  :style="l2Style" :aria-label="t('节点类别')"
   @mouseenter="pickerEnter" @mouseleave="pickerLeave">
   <button v-for="c in NODE_CATEGORIES.filter(c=>c.id!=='custom')" :key="c.id"
    class="catcapsule" :class="{on:store.pickerCat===c.id}"
@@ -53,18 +53,18 @@ function pickCategory(id,ev){
   <button class="catcapsule catcustom u-cat-custom" :class="{on:store.pickerCat==='custom'}"
   
    @click="pickCategory('custom',$event)" @mouseenter="pickCategory('custom',$event)">
-   <i class="catdot"></i>自定义节点<span class="num">{{store.custom.defs.length}}</span></button>
+   <i class="catdot"></i>{{t('自定义节点')}}<span class="num">{{store.custom.defs.length}}</span></button>
  </nav>
  <section v-if="panels.isOpen('picker')&&store.pickerCat" class="picker-l3 glass"
   :class="{closing:panels.closing('picker-l3'),custom:store.pickerCat==='custom'}"
-  :style="l3Style" aria-label="节点选择"
+  :style="l3Style" :aria-label="t('节点选择')"
   @mouseenter="pickerEnter" @mouseleave="pickerLeave">
   <template v-if="store.pickerCat!=='custom'">
    <div class="pickerlist">
-    <div v-for="k in types" :key="k" class="pickwrap" :data-tip="NODE_TYPES[k].desc"
+    <div v-for="k in types" :key="k" class="pickwrap" :data-tip="t(NODE_TYPES[k].desc)"
      @click="store.actions.addNode(k)">
      <NodeCard preview :data="{id:'pick-'+k,type:k,name:t(NODE_TYPES[k].label),
-      objective:NODE_TYPES[k].desc,status:'queued',preset:'',config:{}}"/></div>
+      objective:t(NODE_TYPES[k].desc),status:'queued',preset:'',config:{}}"/></div>
     <div v-for="def in store.custom.defs.filter(d=>d.category===store.pickerCat)" :key="def.id"
      class="pickwrap" :data-tip="def.description||def.name" @click="store.custom.add(def)">
      <NodeCard preview :data="{id:'pick-'+def.id,type:'custom',name:def.name,

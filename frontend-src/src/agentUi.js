@@ -7,6 +7,7 @@
    actions only — the server rejects anything else, and this bridge
    never evals or clicks arbitrary selectors. */
 import {api,openEvents} from './api.js'
+import {t} from './i18n.js'
 import {SESSION_KEYS,sessionGet,sessionGetJSON,sessionSet,sessionSetJSON} from './storage.js'
 
 const VIEWS = ['chat', 'canvas', 'tasks', 'approvals', 'memory', 'knowledge',
@@ -88,10 +89,10 @@ async function executeInner(cmd) {
   if (!ack && cmd.action === 'open_view') {
     /* DOM fallback: nav buttons are in VIEWS order. */
     const btn = document.querySelectorAll('.navbtn')[VIEWS.indexOf(cmd.params?.view)]
-    if (btn) { btn.click(); ok = true; detail = '已打开页面 ' + cmd.params.view }
+    if (btn) { btn.click(); ok = true; detail = t('已打开页面 {0}',cmd.params.view) }
   }
-  if (!ack && cmd.action === 'snapshot') { ok = true; detail = '结构化快照已回报' }
-  if (!ok && !detail) detail = '页面未确认执行（可能未登录或画布未挂载）'
+  if (!ack && cmd.action === 'snapshot') { ok = true; detail = t('结构化快照已回报') }
+  if (!ok && !detail) detail = t('页面未确认执行（可能未登录或画布未挂载）')
   /* Mark executed only after real success (P1-6): a failed/timed-out
      command stays replayable via hello instead of being silently
      dropped while the agent believes it ran. */

@@ -23,9 +23,9 @@ const style=computed(()=>dockPanelStyle({wrap:store.wrapSize,
    <button class="dockpanel-x" :aria-label="t('关闭')" @click="panels.close('recipes')">×</button>
   </header>
   <div v-if="R.exportMode" class="exportbar">
-   <button class="btn sm primary" :disabled="R.exportBusy||!R.exportSel.size" @click="R.exportSelectedZip">导出所选 zip（{{R.exportSel.size}}）</button>
-   <button class="btn sm" @click="R.exportCurrent">导出当前画布</button>
-   <button class="btn sm" @click="R.cancelExport">取消</button>
+   <button class="btn sm primary" :disabled="R.exportBusy||!R.exportSel.size" @click="R.exportSelectedZip">{{t('导出所选 zip（{0}）',R.exportSel.size)}}</button>
+   <button class="btn sm" @click="R.exportCurrent">{{t('导出当前画布')}}</button>
+   <button class="btn sm" @click="R.cancelExport">{{t('取消')}}</button>
   </div>
   <div class="recipes-list" @scroll="R.menuFor=null">
    <p v-if="R.busy" class="recipes-note">{{t('载入中…')}}</p>
@@ -55,7 +55,7 @@ const style=computed(()=>dockPanelStyle({wrap:store.wrapSize,
      </template>
      <template v-else>
       <input v-if="R.exportMode" type="checkbox" class="exportchk" :checked="R.exportSel.has(r.id)"
-       :aria-label="'选择导出 '+r.name" @change="R.toggleExportSel(r.id)">
+       :aria-label="t('选择导出 {0}',r.name)" @change="R.toggleExportSel(r.id)">
       <button class="recipe-main" :title="t('点击载入画布（不自动运行）')" @click="R.exportMode?R.toggleExportSel(r.id):R.use(r)">
        <span class="recipe-name"><i v-if="R.currentRecipe?.id===r.id" class="recipe-dot"></i>{{r.name}}</span>
        <span class="recipe-meta num">{{r.node_count}} {{t('节点')}} · {{r.edge_count}} {{t('连线')}}<template v-if="r.updated_at"> · {{R.fmtWhen(r.updated_at)}}</template></span>

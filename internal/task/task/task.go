@@ -69,7 +69,12 @@ func (s Status) Terminal() bool {
 }
 
 // Envelope is the structured result every task returns (build
-// contract). Status is ok | failed | needs_approval.
+// contract). Status is ok | partial | failed |
+// needs_approval. Phase 4 adds the report body and the
+// structured result fields (findings / changed files / tests
+// / unresolved / errors) with the same JSON names as the
+// kernel/workflow envelopes; all optional, so legacy
+// result_json rows read unchanged.
 type Envelope struct {
 	Status    string         `json:"status"`
 	Summary   string         `json:"summary"`
@@ -77,6 +82,13 @@ type Envelope struct {
 	NextHint  string         `json:"next_hint,omitempty"`
 	TaskID    string         `json:"task_id,omitempty"`
 	Data      map[string]any `json:"data,omitempty"`
+	// Body is the sub-agent's natural-language report (正文).
+	Body         string   `json:"body,omitempty"`
+	Findings     []string `json:"findings,omitempty"`
+	ChangedFiles []string `json:"changed_files,omitempty"`
+	Tests        []string `json:"tests,omitempty"`
+	Unresolved   []string `json:"unresolved,omitempty"`
+	Errors       []string `json:"errors,omitempty"`
 }
 
 // Envelope status constants alias the kernel definitions (M12
@@ -84,9 +96,22 @@ type Envelope struct {
 // envelopes; the values are the historical wire strings.
 const (
 	EnvelopeOK            = kernel.EnvelopeOK
+	EnvelopePartial       = kernel.EnvelopePartial
 	EnvelopeFailed        = kernel.EnvelopeFailed
 	EnvelopeNeedsApproval = kernel.EnvelopeNeedsApproval
 )
+
+// Structured projects the envelope onto the shared result
+// protocol view the main agent reviews.
+func (e Envelope) Structured() kernel.StructuredResult {
+	// Legacy producers parked structured fields in Data; the
+	// kernel projection lifts them.
+	ke := &kernel.Envelope{Status: e.Status, Summary: e.Summary, Body: e.Body,
+		Findings: e.Findings, ChangedFiles: e.ChangedFiles, Tests: e.Tests,
+		Unresolved: e.Unresolved, Errors: e.Errors, Artifacts: e.Artifacts,
+		NextHint: e.NextHint, Data: e.Data}
+	return ke.Structured()
+}
 
 func OK(summary string) Envelope {
 	return Envelope{Status: EnvelopeOK, Summary: summary, Artifacts: []string{}}
@@ -98,27 +123,32 @@ func Failed(summary, hint string) Envelope {
 
 func NeedsApproval(summary string) Envelope {
 	return Envelope{Status: EnvelopeNeedsApproval, Summary: summary, Artifacts: []string{},
-		NextHint: "在审批中心批准或拒绝后任务继续"}
+		NextHint: "Approve or reject in the approval centre and the task continues"}
 }
 
 // Normalize repairs an envelope coming back from a model/executor:
 // unknown status becomes failed (fail-closed), nil artifacts
-// become [], summary is truncated.
+// become [], summary/body/lists are capped, and every
+// user-visible text field (including Data) is secret-redacted
+// before persistence or display (Phase 4).
 func (e Envelope) Normalize() Envelope {
+	e.Status = kernel.NormalizeEnvelopeStatus(e.Status)
 	switch e.Status {
-	case EnvelopeOK, EnvelopeFailed, EnvelopeNeedsApproval:
+	case EnvelopeOK, EnvelopePartial, EnvelopeFailed, EnvelopeNeedsApproval:
 	default:
 		e.Status = EnvelopeFailed
 		if e.Summary == "" {
-			e.Summary = "执行器返回了无法识别的结果状态"
+			e.Summary = "The executor returned an unrecognised result status"
 		}
 	}
+	r := e.Structured()
+	e.Summary, e.Body, e.NextHint = r.Summary, r.Body, r.NextHint
+	e.Findings, e.ChangedFiles, e.Tests = r.Findings, r.ChangedFiles, r.Tests
+	e.Unresolved, e.Errors, e.Artifacts = r.Unresolved, r.Errors, r.Artifacts
 	if e.Artifacts == nil {
 		e.Artifacts = []string{}
 	}
-	if r := []rune(e.Summary); len(r) > 2000 {
-		e.Summary = string(r[:2000])
-	}
+	e.Data = kernel.RedactData(e.Data)
 	return e
 }
 

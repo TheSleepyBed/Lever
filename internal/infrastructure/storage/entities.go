@@ -12,10 +12,14 @@ import (
 // internal/task; storage treats them as opaque strings except for
 // the claim/recovery queries below, which name them explicitly.
 type Task struct {
-	ID              string     `json:"id"`
-	Seq             int64      `json:"seq"`
-	ParentID        string     `json:"parent_id,omitempty"`
-	WorkflowID      string     `json:"workflow_id,omitempty"`
+	ID         string `json:"id"`
+	Seq        int64  `json:"seq"`
+	ParentID   string `json:"parent_id,omitempty"`
+	WorkflowID string `json:"workflow_id,omitempty"`
+	// ConversationID binds the task to the main-agent
+	// conversation that dispatched it (Phase 1; '' = legacy
+	// or unbound dispatch).
+	ConversationID  string     `json:"conversation_id,omitempty"`
 	Role            string     `json:"role,omitempty"`
 	Title           string     `json:"title,omitempty"`
 	Objective       string     `json:"objective"`
@@ -34,7 +38,7 @@ type Task struct {
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 }
 
-const taskCols = `id, seq, parent_id, workflow_id, role, title, objective, context,
+const taskCols = `id, seq, parent_id, workflow_id, conversation_id, role, title, objective, context,
 	status, approved, cancel_requested, idempotency_key, result_json, error_code,
 	usage_json, timeout_ms, created_at, updated_at, started_at, finished_at`
 
@@ -43,7 +47,7 @@ func scanTask(row interface{ Scan(...any) error }) (*Task, error) {
 	var approved, cancel int
 	var created, updated string
 	var started, finished sql.NullString
-	err := row.Scan(&t.ID, &t.Seq, &t.ParentID, &t.WorkflowID, &t.Role, &t.Title,
+	err := row.Scan(&t.ID, &t.Seq, &t.ParentID, &t.WorkflowID, &t.ConversationID, &t.Role, &t.Title,
 		&t.Objective, &t.Context, &t.Status, &approved, &cancel, &t.IdempotencyKey,
 		&t.ResultJSON, &t.ErrorCode, &t.UsageJSON, &t.TimeoutMs, &created, &updated,
 		&started, &finished)
@@ -76,11 +80,11 @@ func (d *DB) CreateTask(t *Task) (created bool, err error) {
 	defer d.mu.Unlock()
 	now := nowStr()
 	res, err := d.db.Exec(`INSERT INTO tasks
-		(id, seq, parent_id, workflow_id, role, title, objective, context, status,
+		(id, seq, parent_id, workflow_id, conversation_id, role, title, objective, context, status,
 		 approved, idempotency_key, timeout_ms, created_at, updated_at)
-		VALUES (?, (SELECT COALESCE(MAX(seq),0)+1 FROM tasks), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, (SELECT COALESCE(MAX(seq),0)+1 FROM tasks), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT DO NOTHING`,
-		t.ID, t.ParentID, t.WorkflowID, t.Role, t.Title, t.Objective, t.Context,
+		t.ID, t.ParentID, t.WorkflowID, t.ConversationID, t.Role, t.Title, t.Objective, t.Context,
 		t.Status, boolInt(t.Approved), t.IdempotencyKey, t.TimeoutMs, now, now)
 	if err != nil {
 		return false, fmt.Errorf("storage: create task: %w", err)

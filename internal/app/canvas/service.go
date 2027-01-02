@@ -85,7 +85,8 @@ func (s *Service) Put(in PutInput) (*Draft, int64, error) {
 	}
 	if in.Rev != nil && *in.Rev != d.Rev {
 		return nil, d.Rev, &Error{Code: errcode.CanvasRevConflict,
-			Msg: "画布已被更新（rev 不一致），请重新 GET /api/canvas 后再改"}
+			Msg:     "canvas was updated (rev mismatch); GET /api/canvas again before editing",
+			UserMsg: "画布已被更新（rev 不一致），请重新 GET /api/canvas 后再改"}
 	}
 	if in.Name != "" {
 		d.Name = in.Name
@@ -117,7 +118,8 @@ func (s *Service) AddNode(node map[string]any) (*Draft, map[string]any, error) {
 	typ, _ := node["type"].(string)
 	if !workflow.NodeType(typ).Valid() {
 		return nil, nil, &Error{Code: errcode.UnknownNodeType,
-			Msg: "type 不合法：" + typ + "（GET /api/node-types 看全部）"}
+			Msg:     "invalid type: " + typ + " (GET /api/node-types for all types)",
+			UserMsg: "type 不合法：" + typ + "（GET /api/node-types 看全部）"}
 	}
 	defer Lock(s.DataDir)()
 	d, err := load(s.DataDir)
@@ -131,7 +133,7 @@ func (s *Service) AddNode(node map[string]any) (*Draft, map[string]any, error) {
 	}
 	for _, n := range d.Nodes {
 		if n["id"] == id {
-			return nil, nil, &Error{Code: errcode.DuplicateNodeID, Msg: "节点 id 已存在：" + id}
+			return nil, nil, &Error{Code: errcode.DuplicateNodeID, Msg: "node id already exists: " + id, UserMsg: "节点 id 已存在：" + id}
 		}
 	}
 	if _, ok := node["name"]; !ok {
@@ -194,7 +196,8 @@ func (s *Service) PatchNode(id string, patch map[string]any) (*Draft, map[string
 		return d, n, nil
 	}
 	return nil, nil, &Error{Code: errcode.NodeNotFound,
-		Msg: "画布上没有节点 " + id + "（GET /api/canvas 看现有节点）"}
+		Msg:     "no node " + id + " on the canvas (GET /api/canvas for existing nodes)",
+		UserMsg: "画布上没有节点 " + id + "（GET /api/canvas 看现有节点）"}
 }
 
 // DeleteNode removes one node and its edges.
@@ -214,7 +217,7 @@ func (s *Service) DeleteNode(id string) (*Draft, error) {
 		kept = append(kept, n)
 	}
 	if !found {
-		return nil, &Error{Code: errcode.NodeNotFound, Msg: "画布上没有节点 " + id}
+		return nil, &Error{Code: errcode.NodeNotFound, Msg: "no node " + id + " on the canvas", UserMsg: "画布上没有节点 " + id}
 	}
 	d.Nodes = kept
 	edges := d.Edges[:0]
@@ -248,7 +251,8 @@ func (s *Service) AddEdge(from, to, kind string) (*Draft, error) {
 	}
 	if !ids[from] || !ids[to] {
 		return nil, &Error{Code: errcode.DanglingEdge,
-			Msg: "连线两端必须是现有节点：" + from + " -> " + to}
+			Msg:     "both edge ends must be existing nodes: " + from + " -> " + to,
+			UserMsg: "连线两端必须是现有节点：" + from + " -> " + to}
 	}
 	if kind == "" {
 		kind = "envelope"
@@ -443,7 +447,7 @@ func NodeTypes() []map[string]any {
 func (s *Service) WorkflowRun(id string) (*workflow.WorkflowRun, []*workflow.NodeRun, error) {
 	wf, err := s.Store.GetWorkflow(id)
 	if err != nil || wf == nil {
-		return nil, nil, &Error{Code: errcode.NotFound, Msg: "工作流不存在：" + id}
+		return nil, nil, &Error{Code: errcode.NotFound, Msg: "workflow not found: " + id, UserMsg: "工作流不存在：" + id}
 	}
 	runs, _ := s.Store.NodeRuns(id)
 	return wf, runs, nil

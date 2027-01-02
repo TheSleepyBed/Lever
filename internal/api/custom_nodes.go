@@ -62,7 +62,7 @@ func writeCustomNodeErr(w http.ResponseWriter, err error) {
 	var ve *customnodes.ValidationError
 	switch {
 	case errors.As(err, &ve):
-		writeErr(w, http.StatusBadRequest, ve.Code, ve.Msg)
+		writeErrUser(w, http.StatusBadRequest, ve.Code, ve.Msg, ve.UserMsg)
 	case errors.Is(err, customnodes.ErrNotFound):
 		writeErr(w, http.StatusNotFound, errcode.NotFound, "自定义节点不存在")
 	case errors.Is(err, customnodes.ErrConflict):

@@ -274,12 +274,12 @@ func normalizeCustomNode(config, inputs map[string]any, preset, role *string, ou
 			return "", fmt.Errorf("custom node: %w", err)
 		}
 		if *preset != "" && *preset != def.ID {
-			return "", fmt.Errorf("custom node: preset %q 与定义快照 id %q 不一致", *preset, def.ID)
+			return "", fmt.Errorf("custom node: preset %q does not match definition snapshot id %q", *preset, def.ID)
 		}
 		*preset = def.ID
 		computed := def.ComputeHash()
 		if claimed, ok := config["custom_hash"].(string); ok && claimed != "" && !def.HashMatches(claimed) {
-			return "", fmt.Errorf("custom node %s: 快照哈希不匹配（声明 %s，实际 %s），已拒绝", def.ID, claimed, computed)
+			return "", fmt.Errorf("custom node %s: snapshot hash mismatch (declared %s, actual %s); refused", def.ID, claimed, computed)
 		}
 		// Re-emit the normalized snapshot so unknown/secret fields
 		// smuggled into the raw map never reach persistence.
@@ -304,7 +304,7 @@ func normalizeCustomNode(config, inputs map[string]any, preset, role *string, ou
 		return def.Execution.Kind, nil
 	}
 	if *preset == "" {
-		return "", fmt.Errorf("custom node: preset/custom_node_id 须指向已注册的自定义节点定义")
+		return "", fmt.Errorf("custom node: preset/custom_node_id must point at a registered custom node definition")
 	}
 	config["custom_node_id"] = *preset
 	return "", nil
@@ -343,10 +343,10 @@ type Edge struct {
 func BuildWorkflow(title, templateID string, rawNodes []json.RawMessage,
 	edges []Edge) (*workflow.WorkflowRun, error) {
 	if strings.TrimSpace(title) == "" {
-		return nil, fmt.Errorf("title 不能为空")
+		return nil, fmt.Errorf("title must not be empty")
 	}
 	if len(rawNodes) == 0 || len(rawNodes) > workflow.MaxNodesPerWorkflow {
-		return nil, fmt.Errorf("nodes 数量须在 1..%d 之间", workflow.MaxNodesPerWorkflow)
+		return nil, fmt.Errorf("nodes count must be within 1..%d", workflow.MaxNodesPerWorkflow)
 	}
 	nodes := make([]workflow.Node, 0, len(rawNodes))
 	ids := map[string]bool{}

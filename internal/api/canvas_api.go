@@ -51,7 +51,7 @@ func writeCanvasErr(w http.ResponseWriter, err error) {
 		case errcode.NodeNotFound, errcode.NotFound:
 			status = http.StatusNotFound
 		}
-		writeErr(w, status, ce.Code, ce.Msg)
+		writeErrUser(w, status, ce.Code, ce.Msg, ce.UserMsg)
 		return
 	}
 	writeErr(w, http.StatusInternalServerError, errcode.CanvasError, err.Error())
@@ -95,7 +95,7 @@ func (s *Server) handlePutCanvas(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &ce) && ce.Code == errcode.CanvasRevConflict {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error": map[string]any{"code": errcode.CanvasRevConflict,
-					"message": ce.Msg},
+					"message": ce.Msg, "user_message": ce.UserMsg},
 				"rev": rev,
 			})
 			return
@@ -220,7 +220,8 @@ func (s *Server) handleRunCanvas(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"ok": false, "problems": blocking,
 			"error": map[string]any{"code": errcode.CanvasNotRunnable,
-				"message": "画布还不能运行，先按 problems[].fix 修"},
+				"message":      "canvas is not runnable yet; fix per problems[].fix first",
+				"user_message": "画布还不能运行，先按 problems[].fix 修"},
 		})
 		return
 	}

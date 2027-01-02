@@ -12,10 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"lever/internal/kernel"
 	"log/slog"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -94,6 +94,14 @@ func (h *Hub) logger() *slog.Logger {
 		return h.Logger
 	}
 	return slog.Default()
+}
+
+// SetSenders swaps the sender set (settings-page hot apply:
+// telegram token/chat/enabled changed without a restart).
+func (h *Hub) SetSenders(senders ...Sender) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.senders = append([]Sender(nil), senders...)
 }
 
 // SetEnabled turns notifications off/on (rollback switch).
@@ -203,19 +211,10 @@ func (h *Hub) Dropped() int {
 	return h.dropped
 }
 
-var secretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(api[_-]?key|token|password|secret|authorization)\s*[:=]\s*\S+`),
-	regexp.MustCompile(`\b\d{6,}:[A-Za-z0-9_-]{30,}\b`), // telegram bot token shape
-	regexp.MustCompile(`(?i)bearer\s+\S+`),
-}
-
-// Redact strips credential-shaped substrings from notification text.
-func Redact(s string) string {
-	for _, re := range secretPatterns {
-		s = re.ReplaceAllString(s, "[redacted]")
-	}
-	return s
-}
+// Redact strips credential-shaped substrings from
+// notification text. Phase 4: one shared redaction net
+// (kernel.RedactSecrets) instead of a weaker local copy.
+func Redact(s string) string { return kernel.RedactSecrets(s) }
 
 // --- Telegram sender ---
 

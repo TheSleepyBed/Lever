@@ -40,9 +40,9 @@ function onDraft(f,text){
  else if(f.kind==='list')v=text.split('\n').map(x=>x.trim()).filter(Boolean)
  else if(f.kind==='tags')v=text.split(/[,;，、\n]/).map(x=>x.trim()).filter(Boolean)
  else{try{v=text.trim()?JSON.parse(text):{}}catch(_){
-   draftErrs[f.k]='JSON 解析失败，未保存（仍是上次的值）';return}
+   draftErrs[f.k]=t('JSON 解析失败，未保存（仍是上次的值）');return}
   if(!v||typeof v!=='object'||Array.isArray(v)){
-   draftErrs[f.k]='须是 JSON 对象，未保存';return}}
+   draftErrs[f.k]=t('须是 JSON 对象，未保存');return}}
  delete draftErrs[f.k]
  setFieldValue(props.node,f,v);emit('change',props.node)}
 function onValue(f,v){setFieldValue(props.node,f,v)
@@ -105,74 +105,74 @@ const runtime=computed(()=>{const n=props.node
   <div class="row u-justify-between u-items-center">
    <b class="small">{{t('运行状态')}}</b>
    <span class="chip" :class="runtime.chip">{{t(runtime.label)}}</span></div>
-  <div class="runtime-dur num">{{runtime.ms==null?'尚未运行':(runtime.running?'已运行 ':'耗时 ')+fmtDur(runtime.ms)}}</div>
-  <div v-if="runtime.started" class="muted small num">开始 {{runtime.started}}<template v-if="runtime.finished"> · 结束 {{runtime.finished}}</template></div>
+  <div class="runtime-dur num">{{runtime.ms==null?t('尚未运行'):t(runtime.running?'已运行 {0}':'耗时 {0}',fmtDur(runtime.ms))}}</div>
+  <div v-if="runtime.started" class="muted small num">{{t('开始')}} {{runtime.started}}<template v-if="runtime.finished"> · {{t('结束')}} {{runtime.finished}}</template></div>
  </div>
  <div v-if="failure" class="failbox" role="alert">
-  <div class="failhead"><b>失败原因</b>
-   <span v-if="failure.code" class="chip err num failcode" title="错误码">{{failure.code}}</span>
-   <span v-if="failure.attempt" class="muted small">第 {{failure.attempt}} 次尝试</span></div>
+  <div class="failhead"><b>{{t('失败原因')}}</b>
+   <span v-if="failure.code" class="chip err num failcode" :title="t('错误码')">{{failure.code}}</span>
+   <span v-if="failure.attempt" class="muted small">{{t('第 {0} 次尝试',failure.attempt)}}</span></div>
   <p v-if="failure.message" class="failmsg">{{failure.message}}</p>
-  <p v-else class="failmsg muted">后端未返回失败原因（error_code / error_message 为空），请查看任务中心或服务日志。</p>
-  <p v-if="failure.hint" class="small failhint">建议：{{failure.hint}}</p>
-  <p v-if="failure.sideEffect" class="muted small num">副作用状态 side_effect_state：{{failure.sideEffect}}</p>
+  <p v-else class="failmsg muted">{{t('后端未返回失败原因（error_code / error_message 为空），请查看任务中心或服务日志。')}}</p>
+  <p v-if="failure.hint" class="small failhint">{{t('建议：')}}{{failure.hint}}</p>
+  <p v-if="failure.sideEffect" class="muted small num">{{t('副作用状态 side_effect_state：')}}{{failure.sideEffect}}</p>
  </div>
  <div v-for="m in (node.missingParams||[])" :key="'mp-'+m.name" class="field missing-param">
-  <label>{{m.label||m.name}}<span class="req"> *</span></label>
-  <input class="inp" :placeholder="'填写'+(m.label||m.name)+'，将同步到所有引用节点'"
+  <label>{{t(m.label||m.name)}}<span class="req"> *</span></label>
+  <input class="inp" :placeholder="t('填写{0}，将同步到所有引用节点',t(m.label||m.name))"
    @change="$event.target.value.trim()&&emit('fill-param',{name:m.name,value:$event.target.value.trim()})"></div>
  <div v-if="!compact" class="field"><label>{{t('名称')}}</label>
   <input class="inp" v-model="node.name"></div>
  <div v-for="f in fields" :key="f.k+f.label" class="field">
-  <label>{{f.label}}<span v-if="f.req" class="req"> *</span></label>
+  <label>{{t(f.label)}}<span v-if="f.req" class="req"> *</span></label>
   <select v-if="f.kind==='select'" class="inp" :value="getFieldValue(node,f)"
    @change="onValue(f,$event.target.value)">
-   <option v-for="[v,label] in f.options" :key="v" :value="v">{{label}}</option></select>
+   <option v-for="[v,label] in f.options" :key="v" :value="v">{{t(label)}}</option></select>
   <label v-else-if="f.kind==='switch'" class="row small switchrow">
    <span class="switch"><input type="checkbox" :checked="!!getFieldValue(node,f)"
     @change="onValue(f,$event.target.checked)"><i></i></span>
-   <span class="muted">{{getFieldValue(node,f)?'开':'关'}}</span></label>
+   <span class="muted">{{t(getFieldValue(node,f)?'开':'关')}}</span></label>
   <input v-else-if="f.kind==='number'" class="inp num" type="number"
    :min="f.min" :max="f.max" :step="f.step||1" :value="getFieldValue(node,f)"
    @input="onValue(f,$event.target.value===''?undefined:+$event.target.value)">
   <div v-else-if="f.kind==='path'" class="row pathrow">
    <input class="inp num u-flex-1 u-minw-0" :value="getFieldValue(node,f)||''"
-    :placeholder="f.ph" @input="onValue(f,$event.target.value)">
+    :placeholder="t(f.ph||'')" @input="onValue(f,$event.target.value)">
    <label class="btn sm pathpick">{{t('选择…')}}
     <input type="file" hidden @change="pickPath(f,$event)"></label></div>
   <textarea v-else-if="isDraft(f)" class="inp" :class="{num:f.mono||f.kind!=='list'}"
-   :rows="f.rows||3" :placeholder="f.ph" :value="draftText(f)"
+   :rows="f.rows||3" :placeholder="t(f.ph||'')" :value="draftText(f)"
    @input="onDraft(f,$event.target.value)"></textarea>
   <p v-if="isDraft(f)&&draftErrs[f.k]" class="small err">{{draftErrs[f.k]}}</p>
   <textarea v-else-if="f.kind==='textarea'" class="inp" :class="{num:f.mono}"
-   :rows="f.rows||4" :placeholder="f.ph" :value="getFieldValue(node,f)||''"
+   :rows="f.rows||4" :placeholder="t(f.ph||'')" :value="getFieldValue(node,f)||''"
    @input="onValue(f,$event.target.value)"></textarea>
   <input v-else class="inp" :class="{num:f.mono||f.kind==='url'}"
-   :type="f.kind==='url'?'url':'text'" :placeholder="f.ph"
+   :type="f.kind==='url'?'url':'text'" :placeholder="t(f.ph||'')"
    :value="getFieldValue(node,f)||''" @input="onValue(f,$event.target.value)">
-  <p v-if="f.help" class="muted small help">{{f.help}}</p>
+  <p v-if="f.help" class="muted small help">{{t(f.help)}}</p>
  </div>
- <div v-if="isPackage" class="field"><label>Package 内部</label>
-  <div class="row"><button class="btn sm" @click="emit('enter-subgraph',node)">进入二级工作流（双击节点也可）</button></div>
-  <p class="muted small help">内部 {{node.config.custom_definition.execution.workflow?.nodes?.length||0}} 个节点 · 对外只露端口与参数表，内部细节隐藏</p></div>
+ <div v-if="isPackage" class="field"><label>{{t('Package 内部')}}</label>
+  <div class="row"><button class="btn sm" @click="emit('enter-subgraph',node)">{{t('进入二级工作流（双击节点也可）')}}</button></div>
+  <p class="muted small help">{{t('内部 {0} 个节点 · 对外只露端口与参数表，内部细节隐藏',node.config.custom_definition.execution.workflow?.nodes?.length||0)}}</p></div>
  <div v-if="isLoop" class="field"><label>{{t('子图')}}</label>
-  <div class="row"><button class="btn sm" @click="emit('enter-subgraph',node)">进入子图编辑（双击节点也可）</button>
-  <button class="btn sm" @click="emit('export-subgraph',node)">导出子图配方</button></div>
-  <p class="muted small help">子图 {{node.config?.subgraph?.nodes?.length||0}} 个节点 · 每轮串行执行 · _iteration/_item 注入</p></div>
+  <div class="row"><button class="btn sm" @click="emit('enter-subgraph',node)">{{t('进入子图编辑（双击节点也可）')}}</button>
+  <button class="btn sm" @click="emit('export-subgraph',node)">{{t('导出子图配方')}}</button></div>
+  <p class="muted small help">{{t('子图 {0} 个节点 · 每轮串行执行 · _iteration/_item 注入',node.config?.subgraph?.nodes?.length||0)}}</p></div>
  <div v-if="!compact" class="ports">
   <span v-for="p in ports.inputs" :key="'i'+p.id" class="chip">
-   <i class="pdot" :style="{background:PORT_COLOR[p.kind]}"></i>入 · {{portText(p)}}</span>
+   <i class="pdot" :style="{background:PORT_COLOR[p.kind]}"></i>{{t('入')}} · {{portText(p)}}</span>
   <span v-for="p in ports.outputs" :key="'o'+p.id" class="chip">
-   <i class="pdot" :style="{background:PORT_COLOR[p.kind]}"></i>出 · {{portText(p)}}</span>
-  <span v-if="gate" class="chip warn">分支闸门：{{gate}} 才运行</span>
+   <i class="pdot" :style="{background:PORT_COLOR[p.kind]}"></i>{{t('出')}} · {{portText(p)}}</span>
+  <span v-if="gate" class="chip warn">{{t('分支闸门：{0} 才运行',gate)}}</span>
  </div>
  <p v-for="e in errors" :key="e" class="small err">{{e}}</p>
  <template v-if="!compact">
   <label class="exposerow small">
    <span class="switch"><input type="checkbox" v-model="node.exposed"><i></i></span>
-   <span class="exposetext">在表单运行中暴露此节点参数
-    <span class="muted">{{node.exposed?'（开：表单里可改）':'（关：表单里不显示）'}}</span></span></label>
-  <div class="u-mt-14"><button class="btn sm" @click="emit('delete',node)">删除节点</button></div>
+   <span class="exposetext">{{t('在表单运行中暴露此节点参数')}}
+    <span class="muted">{{t(node.exposed?'（开：表单里可改）':'（关：表单里不显示）')}}</span></span></label>
+  <div class="u-mt-14"><button class="btn sm" @click="emit('delete',node)">{{t('删除节点')}}</button></div>
  </template>
 </div>
 </template>
@@ -187,14 +187,12 @@ const runtime=computed(()=>{const n=props.node
 .nodeparams .ports{display:flex;flex-wrap:wrap;gap:var(--sp-6);margin:var(--sp-4) var(--sp-0) var(--sp-8)}
 .nodeparams .pdot{width:8px;height:8px;border-radius:var(--radius-round);display:inline-block;margin-right:var(--sp-5)}
 .nodeparams .err{color:var(--err);margin:var(--sp-3) var(--sp-0)}
-.runtime{border:1px solid var(--line);border-radius:var(--radius-12);padding:var(--sp-10) var(--sp-12);margin-bottom:var(--sp-14);
- background:color-mix(in srgb,var(--surface) 82%,transparent)}
-.runtime.live{border-color:color-mix(in srgb,var(--accent) 45%,var(--white));
- box-shadow:var(--shadow-runtime-live)}
+.runtime{border-left:2px solid color-mix(in srgb,var(--line) 90%,transparent);
+ padding:var(--sp-2) var(--sp-0) var(--sp-2) var(--sp-12);margin-bottom:var(--sp-14)}
+.runtime.live{border-left-color:var(--accent)}
 .runtime-dur{font-size:var(--text-19);font-weight:750;margin:var(--sp-5) var(--sp-0) var(--sp-2);letter-spacing:.01em}
-.failbox{border:1px solid color-mix(in srgb,var(--err) 55%,var(--white));border-radius:var(--radius-12);
- padding:var(--sp-10) var(--sp-12);margin-bottom:var(--sp-14);
- background:color-mix(in srgb,var(--err) 7%,var(--surface))}
+.failbox{border-left:3px solid var(--err);
+ padding:var(--sp-2) var(--sp-0) var(--sp-2) var(--sp-12);margin-bottom:var(--sp-14)}
 .failhead{display:flex;align-items:center;gap:var(--sp-8);flex-wrap:wrap;color:var(--err)}
 .failcode{user-select:all;word-break:break-all}
 .failmsg{margin:var(--sp-7) var(--sp-0) var(--sp-0);font-size:var(--text-13);line-height:1.55;white-space:pre-wrap;word-break:break-word}

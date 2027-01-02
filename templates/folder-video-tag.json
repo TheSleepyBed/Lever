@@ -11,7 +11,7 @@
  "name": "文件夹视频打标签（每子 agent 4 个）",
  "nodes": [
   {
-   "goal": "遍历文件夹，列出全部文件",
+   "goal": "Walk the folder and list all files",
    "id": "list_videos",
    "inputs": {
     "path": "{{param.folder}}"
@@ -43,12 +43,12 @@
      "nodes": [
       {
        "config": {
-        "objective": "你是主 agent 派来的一次性子 agent，只负责这一批视频（最多 4 个），不要处理其他文件：{{_item}}（第 {{iteration}} 批，路径相对工作区根目录，你的会话 cwd 就是工作区）。逐个用 video-understanding 技能看（抽帧+转写，选一个预设跑完，清理缓存）；没有技能时用 ffprobe/ffmpeg 只读抽帧代替；打不开就该条 description 写明失败原因，不要凭文件名编造。只读：不修改/移动/删除文件，不联网，不再派发子任务。最终答复按系统信封格式，结构化结果放进 data.items 数组：{\"status\":\"ok\",\"summary\":\"本批完成\",\"artifacts\":[],\"data\":{\"items\":[{\"file\":\"相对路径\",\"tags\":[\"标签1\",\"标签2\"],\"description\":\"一句话简短描述\"}]}}，每个视频一条，tags 3-6 个中文短标签，description 不超过 60 字，不要 markdown 代码块。",
+        "objective": "You are a disposable sub-agent dispatched by the main agent, responsible only for this batch of videos (at most 4); do not process any other file: {{_item}} (batch {{iteration}}; paths are relative to the workspace root and your session cwd is the workspace). Watch each one with the video-understanding skill (frame extraction + transcription, pick one preset and run it through, clean the cache); without the skill, use ffprobe/ffmpeg read-only frame extraction instead; if a file will not open, state the failure reason in that item's description — never fabricate from the file name. Read-only: do not modify/move/delete files, no network, no further subtasks. Final reply in the system envelope format with the structured result in the data.items array: {\"status\":\"ok\",\"summary\":\"batch complete\",\"artifacts\":[],\"data\":{\"items\":[{\"file\":\"relative path\",\"tags\":[\"tag1\",\"tag2\"],\"description\":\"one-sentence short description\"}]}} — one item per video, 3-6 short Chinese tags per video, description at most 60 characters, no markdown code block.",
         "role": "analyst"
        },
-       "goal": "看完这一批视频（≤4）打标签返回 JSON",
+       "goal": "Watch this batch of videos (<=4), tag them and return JSON",
        "id": "watch_batch",
-       "objective": "你是主 agent 派来的一次性子 agent，只负责这一批视频（最多 4 个），不要处理其他文件：{{_item}}（第 {{iteration}} 批，路径相对工作区根目录，你的会话 cwd 就是工作区）。逐个用 video-understanding 技能看（抽帧+转写，选一个预设跑完，清理缓存）；没有技能时用 ffprobe/ffmpeg 只读抽帧代替；打不开就该条 description 写明失败原因，不要凭文件名编造。只读：不修改/移动/删除文件，不联网，不再派发子任务。最终答复按系统信封格式，结构化结果放进 data.items 数组：{\"status\":\"ok\",\"summary\":\"本批完成\",\"artifacts\":[],\"data\":{\"items\":[{\"file\":\"相对路径\",\"tags\":[\"标签1\",\"标签2\"],\"description\":\"一句话简短描述\"}]}}，每个视频一条，tags 3-6 个中文短标签，description 不超过 60 字，不要 markdown 代码块。",
+       "objective": "You are a disposable sub-agent dispatched by the main agent, responsible only for this batch of videos (at most 4); do not process any other file: {{_item}} (batch {{iteration}}; paths are relative to the workspace root and your session cwd is the workspace). Watch each one with the video-understanding skill (frame extraction + transcription, pick one preset and run it through, clean the cache); without the skill, use ffprobe/ffmpeg read-only frame extraction instead; if a file will not open, state the failure reason in that item's description — never fabricate from the file name. Read-only: do not modify/move/delete files, no network, no further subtasks. Final reply in the system envelope format with the structured result in the data.items array: {\"status\":\"ok\",\"summary\":\"batch complete\",\"artifacts\":[],\"data\":{\"items\":[{\"file\":\"relative path\",\"tags\":[\"tag1\",\"tag2\"],\"description\":\"one-sentence short description\"}]}} — one item per video, 3-6 short Chinese tags per video, description at most 60 characters, no markdown code block.",
        "preset": "dispatch",
        "role": "analyst",
        "side_effect": "read_only",
@@ -61,7 +61,7 @@
    "depends_on": [
     "list_videos"
    ],
-   "goal": "每批≤4个视频派一个一次性子 agent 打标签（串行）",
+   "goal": "Dispatch one disposable sub-agent per batch of <=4 videos to tag them (serial)",
    "id": "each_batch",
    "inputs": {
     "items": "{{list_videos.data.entries}}"
@@ -78,7 +78,7 @@
    "depends_on": [
     "each_batch"
    ],
-   "goal": "确定性代码合并各批 data.items 成一个 JSON 数组（不用 LLM）",
+   "goal": "Deterministic code merges each batch's data.items into one JSON array (no LLM)",
    "id": "merge_json",
    "inputs": {
     "items": "{{each_batch.data.items}}"
@@ -91,7 +91,7 @@
    "depends_on": [
     "merge_json"
    ],
-   "goal": "确认合并后的 JSON 后保存",
+   "goal": "Confirm the merged JSON, then save",
    "id": "approve_save",
    "preset": "approve",
    "type": "approval"
@@ -100,7 +100,7 @@
    "depends_on": [
     "approve_save"
    ],
-   "goal": "保存视频标签 JSON",
+   "goal": "Save the video tag JSON",
    "id": "save_report",
    "inputs": {
     "content": "{{merge_json.output}}",

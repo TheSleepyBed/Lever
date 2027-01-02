@@ -1,12 +1,15 @@
-// Package settings is the application layer for model settings
-// (migration M7): GET/PUT/test model settings and the dsh
-// config import. The api handlers decode and write only.
+// Package settings is the application layer for settings
+// (migration M7 + settings unification A1): the unified
+// config.toml settings page (config.go/catalog.go), the legacy
+// model-settings endpoints (now thin adapters over the same
+// config write path), and the dsh config import. The api
+// handlers decode and write only.
 //
-// The API key is write-only over HTTP: DTO returns api_key_set
-// only, PUT with empty api_key keeps the existing key,
-// clear_api_key=true removes it. Saving hot-swaps the provider
-// client (atomic) and persists to dataDir/model-settings.json
-// (0600) — effective immediately, no restart.
+// config.toml is the single source of truth for non-secret
+// settings; secret values live in data/secrets.json (0600) and
+// are write-only over HTTP (DTOs carry set/source only, empty
+// keeps, clear removes). Saving model settings hot-swaps the
+// provider client — effective immediately, no restart.
 //
 // The connection test goes through the Model Gateway read-only
 // probe (no lease, counted; ADR-0002). There is no gateway-nil
@@ -23,6 +26,7 @@ import (
 	"lever/internal/agent/runtime"
 	"lever/internal/infrastructure/env"
 	"lever/internal/infrastructure/errcode"
+	"lever/internal/infrastructure/secrets"
 	"lever/internal/model/gateway"
 	"lever/internal/model/provider"
 	"lever/internal/observability/obs"
@@ -44,6 +48,17 @@ type Service struct {
 	FallbackProvider string
 	FallbackBaseURL  string
 	FallbackModel    string
+	// Config is the config.toml store (compose-wired adapter
+	// over infrastructure/config.FileStore).
+	Config ConfigStore
+	// Secrets is the 0600 secret-value store (leaf package).
+	Secrets *secrets.Store
+	// OnConfigChanged hot-applies non-model config in compose
+	// (browser/search/notify/dsh auto-start/approval timeout).
+	OnConfigChanged func(values map[string]any, changed, secretChanged []string)
+	// BrowserDetect reports the actual browser kernel/path for
+	// a kernel+executable choice (compose wires tools/browser).
+	BrowserDetect func(kernel, executable string) map[string]any
 }
 
 // Error carries the exact HTTP status, error code and message
@@ -132,11 +147,16 @@ func (s *Service) DTO() map[string]any {
 		return map[string]any{"configured": false}
 	}
 	cur := s.LLM.Settings()
+	_, keySource := s.ResolveSecret("model_api_key", nil)
+	if cur.APIKey != "" && keySource == "" {
+		keySource = "stored"
+	}
 	return map[string]any{
 		"configured":         cur.BaseURL != "" && cur.Model != "",
 		"base_url":           cur.BaseURL,
 		"model_name":         cur.Model,
 		"api_key_set":        cur.APIKey != "",
+		"api_key_source":     keySource,
 		"temperature":        cur.Temperature,
 		"max_input_tokens":   cur.MaxInputTokens,
 		"max_output_tokens":  cur.MaxOutputTokens,
@@ -196,12 +216,58 @@ func (s *Service) apply(req Request, viaTest bool) (string, *Error) {
 	if err := next.Validate(); err != nil {
 		return "", &Error{400, errcode.BadModelSettings, err.Error()}
 	}
-	if err := provider.SaveSettings(s.DataDir, next); err != nil {
-		if !viaTest {
-			s.logWarn("model_settings_save_failed", "err", err.Error())
+	// Persist through the unified path: non-secret fields to
+	// config.toml, the key to secrets.json. No model-settings
+	// .json double-write remains.
+	if s.Config != nil {
+		// Only fields the request actually carried: writing
+		// zero-valued untouched fields would fail config
+		// validation (e.g. max_input_tokens=0) or clobber.
+		values := map[string]any{}
+		if req.BaseURL != nil {
+			values["model.base_url"] = next.BaseURL
 		}
-		return "", &Error{500, errcode.SaveFailed, "保存模型设置失败：" + err.Error()}
+		if req.ModelName != nil {
+			values["model.name"] = next.Model
+		}
+		if req.Temperature != nil {
+			values["model.temperature"] = next.Temperature
+		}
+		if req.MaxInputTokens != nil {
+			values["model.max_input_tokens"] = next.MaxInputTokens
+		}
+		if req.MaxOutputTokens != nil {
+			values["model.max_output_tokens"] = next.MaxOutputTokens
+		}
+		if req.RequestTimeoutMs != nil {
+			values["model.request_timeout_ms"] = next.RequestTimeoutMs
+		}
+		secretReq := map[string]SecretUpdate{}
+		curKey, _ := s.ResolveSecret("model_api_key", nil)
+		if next.APIKey != curKey {
+			if next.APIKey == "" {
+				secretReq["model_api_key"] = SecretUpdate{Clear: true}
+			} else {
+				secretReq["model_api_key"] = SecretUpdate{Value: next.APIKey}
+			}
+		}
+		if _, aerr := s.PutConfig(ConfigRequest{
+			Values: values, Secrets: secretReq, KeepModelKey: true,
+		}); aerr != nil {
+			if !viaTest {
+				s.logWarn("model_settings_save_failed", "err", aerr.Msg)
+			}
+			return "", aerr
+		}
+		// PutConfig already hot-swapped + synced dsh.
+		if viaTest {
+			s.logInfo("model_settings_updated", "base_url", next.BaseURL,
+				"model", next.Model, "api_key_set", next.APIKey != "", "via", "test")
+		}
+		return "", nil
 	}
+	// Partial assembly without a config store (unit tests):
+	// hot-swap only, nothing persisted.
 	s.LLM.Update(next)
 	syncWarning := ""
 	if s.OnChanged != nil {
@@ -344,8 +410,26 @@ func (s *Service) Import(source string) (map[string]any, *Error) {
 	if err := next.Validate(); err != nil {
 		return nil, &Error{400, errcode.BadDSHConfig, err.Error()}
 	}
-	if err := provider.SaveSettings(s.DataDir, next); err != nil {
-		return nil, &Error{500, errcode.SaveFailed, err.Error()}
+	if s.Config != nil {
+		secretReq := map[string]SecretUpdate{}
+		curKey, _ := s.ResolveSecret("model_api_key", nil)
+		if next.APIKey != curKey {
+			if next.APIKey == "" {
+				secretReq["model_api_key"] = SecretUpdate{Clear: true}
+			} else {
+				secretReq["model_api_key"] = SecretUpdate{Value: next.APIKey}
+			}
+		}
+		if _, aerr := s.PutConfig(ConfigRequest{
+			Values: map[string]any{
+				"model.base_url": next.BaseURL, "model.name": next.Model,
+			},
+			Secrets: secretReq, KeepModelKey: true,
+		}); aerr != nil {
+			return nil, aerr
+		}
+		s.logInfo("dsh_config_imported", "source_path", imp.SourcePath, "base_url", next.BaseURL, "model", next.Model, "api_key_set", next.APIKey != "")
+		return map[string]any{"ok": true, "applied": "dsh", "preview": s.ImportPreview()}, nil
 	}
 	s.LLM.Update(next)
 	if s.OnChanged != nil {

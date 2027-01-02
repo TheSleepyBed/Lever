@@ -45,9 +45,17 @@ type Metrics struct {
 	ProcessRSSBytes  int64     `json:"process_rss_bytes"` // working set on Windows
 	PrivateBytes     int64     `json:"private_bytes"`     // -1 unknown
 	CompressedBytes  int64     `json:"compressed_bytes"`  // -1 unknown
-	DiskFreeBytes    int64     `json:"disk_free_bytes"`   // for DiskPath, -1 unknown
-	DiskTotalBytes   int64     `json:"disk_total_bytes"`
-	DiskPath         string    `json:"disk_path,omitempty"`
+	// Cgroup v2 (Linux): working set = memory.current -
+	// inactive_file (Docker/K8s口径) at the ancestor level whose
+	// memory.max binds tightest; -1 when no finite limit or the
+	// memory controller is absent. Global available answers
+	// "whole machine", cgroup answers "my quota" — neither
+	// substitutes for the other.
+	CgroupWorkingSetBytes int64  `json:"cgroup_working_set_bytes"`
+	CgroupLimitBytes      int64  `json:"cgroup_limit_bytes"`
+	DiskFreeBytes         int64  `json:"disk_free_bytes"` // for DiskPath, -1 unknown
+	DiskTotalBytes        int64  `json:"disk_total_bytes"`
+	DiskPath              string `json:"disk_path,omitempty"`
 }
 
 // Thresholds are configurable; zero fields fall back to defaults in
@@ -57,18 +65,37 @@ type Thresholds struct {
 	DangerAvailPct   float64 `json:"danger_avail_pct"`    // avail below -> danger (default 7)
 	WarningAvailByte int64   `json:"warning_avail_bytes"` // absolute floor, 0 = pct only
 	DangerAvailBytes int64   `json:"danger_avail_bytes"`
-	WarningCommitPct float64 `json:"warning_commit_pct"`  // commit used above -> warning (default 85)
-	DangerCommitPct  float64 `json:"danger_commit_pct"`   // default 95
+	WarningCommitPct float64 `json:"warning_commit_pct"` // commit used above -> warning (default 85)
+	DangerCommitPct  float64 `json:"danger_commit_pct"`  // default 95
+	// CommitMode: "" / "corroborate" (default) = commit danger
+	// only pauses when available memory is also low (or cgroup
+	// pressure is high); commit alone is a reference warning.
+	// "strict" = legacy one-vote veto. "off" = ignore commit.
+	// Commit is a virtual-memory promise ledger, weakly related
+	// to physical shortage: a VM/host can sit at 99% commit with
+	// healthy available RAM, which must not pause dispatch.
+	CommitMode       string  `json:"commit_mode"`
+	CgroupWarnPct    float64 `json:"cgroup_warn_pct"`     // working set/limit above -> warning (default 85)
+	CgroupDangerPct  float64 `json:"cgroup_danger_pct"`   // default 95
 	ProcessRSSWarnMB int64   `json:"process_rss_warn_mb"` // 0 = off
 	ProcessRSSDangMB int64   `json:"process_rss_danger_mb"`
 	DiskWarnFreePct  float64 `json:"disk_warn_free_pct"`   // default 10
 	DiskDangFreePct  float64 `json:"disk_danger_free_pct"` // default 3
 }
 
+// Commit gate modes (Thresholds.CommitMode).
+const (
+	CommitCorroborate = "corroborate"
+	CommitStrict      = "strict"
+	CommitOff         = "off"
+)
+
 func DefaultThresholds() Thresholds {
 	return Thresholds{
 		WarningAvailPct: 15, DangerAvailPct: 7,
 		WarningCommitPct: 85, DangerCommitPct: 95,
+		CommitMode:    CommitCorroborate,
+		CgroupWarnPct: 85, CgroupDangerPct: 95,
 		DiskWarnFreePct: 10, DiskDangFreePct: 3,
 	}
 }
@@ -89,6 +116,15 @@ func (t Thresholds) WithDefaults() Thresholds {
 	if t.DangerCommitPct == 0 {
 		t.DangerCommitPct = d.DangerCommitPct
 	}
+	if t.CommitMode == "" {
+		t.CommitMode = d.CommitMode
+	}
+	if t.CgroupWarnPct == 0 {
+		t.CgroupWarnPct = d.CgroupWarnPct
+	}
+	if t.CgroupDangerPct == 0 {
+		t.CgroupDangerPct = d.CgroupDangerPct
+	}
 	if t.DiskWarnFreePct == 0 {
 		t.DiskWarnFreePct = d.DiskWarnFreePct
 	}
@@ -104,6 +140,7 @@ func (t Thresholds) Validate() error {
 		"warning_avail_pct": t.WarningAvailPct, "danger_avail_pct": t.DangerAvailPct,
 		"warning_commit_pct": t.WarningCommitPct, "danger_commit_pct": t.DangerCommitPct,
 		"disk_warn_free_pct": t.DiskWarnFreePct, "disk_danger_free_pct": t.DiskDangFreePct,
+		"cgroup_warn_pct": t.CgroupWarnPct, "cgroup_danger_pct": t.CgroupDangerPct,
 	} {
 		if v < 0 || v > 100 {
 			return fmt.Errorf("resource: %s %v out of [0,100]", name, v)
@@ -114,6 +151,14 @@ func (t Thresholds) Validate() error {
 	}
 	if t.DangerCommitPct < t.WarningCommitPct {
 		return errors.New("resource: danger_commit_pct must be >= warning_commit_pct")
+	}
+	switch t.CommitMode {
+	case CommitCorroborate, CommitStrict, CommitOff:
+	default:
+		return fmt.Errorf("resource: commit_mode %q unknown (want corroborate|strict|off)", t.CommitMode)
+	}
+	if t.CgroupDangerPct < t.CgroupWarnPct {
+		return errors.New("resource: cgroup_danger_pct must be >= cgroup_warn_pct")
 	}
 	if t.DiskDangFreePct > t.DiskWarnFreePct {
 		return errors.New("resource: disk_danger_free_pct must be <= disk_warn_free_pct")
@@ -149,28 +194,60 @@ func Evaluate(m Metrics, t Thresholds) Decision {
 		}
 		reasons = append(reasons, why)
 	}
+	// availLow is the physical-shortage corroboration commit
+	// needs before it may pause dispatch: available already in
+	// the warning zone (pct or absolute floor). Unknown
+	// available never corroborates.
+	availLow := false
 	if m.TotalBytes > 0 && m.AvailableBytes >= 0 {
 		pct := float64(m.AvailableBytes) / float64(m.TotalBytes) * 100
 		switch {
 		case pct < t.DangerAvailPct:
+			availLow = true
 			raise(Danger, fmt.Sprintf("available memory %.1f%% < danger %.1f%%", pct, t.DangerAvailPct))
 		case pct < t.WarningAvailPct:
+			availLow = true
 			raise(Warning, fmt.Sprintf("available memory %.1f%% < warning %.1f%%", pct, t.WarningAvailPct))
 		}
 	}
 	if m.AvailableBytes >= 0 {
 		switch {
 		case t.DangerAvailBytes > 0 && m.AvailableBytes < t.DangerAvailBytes:
+			availLow = true
 			raise(Danger, "available bytes below danger floor")
 		case t.WarningAvailByte > 0 && m.AvailableBytes < t.WarningAvailByte:
+			availLow = true
 			raise(Warning, "available bytes below warning floor")
 		}
 	}
-	if m.CommitLimitBytes > 0 && m.CommitUsedBytes >= 0 {
+	// Cgroup quota pressure: working set against the binding
+	// ancestor memory.max. This is the process's own OOM risk,
+	// independent of whole-machine available.
+	cgroupPressure := false
+	if m.CgroupLimitBytes > 0 && m.CgroupWorkingSetBytes >= 0 {
+		pct := float64(m.CgroupWorkingSetBytes) / float64(m.CgroupLimitBytes) * 100
+		switch {
+		case pct >= t.CgroupDangerPct:
+			cgroupPressure = true
+			raise(Danger, fmt.Sprintf("cgroup working set %.1f%% of limit >= danger %.1f%%", pct, t.CgroupDangerPct))
+		case pct >= t.CgroupWarnPct:
+			cgroupPressure = true
+			raise(Warning, fmt.Sprintf("cgroup working set %.1f%% of limit >= warning %.1f%%", pct, t.CgroupWarnPct))
+		}
+	}
+	if t.CommitMode != CommitOff && m.CommitLimitBytes > 0 && m.CommitUsedBytes >= 0 {
 		pct := float64(m.CommitUsedBytes) / float64(m.CommitLimitBytes) * 100
 		switch {
+		case pct >= t.DangerCommitPct && (t.CommitMode == CommitStrict || availLow || cgroupPressure):
+			why := "corroborated by low available/cgroup pressure"
+			if t.CommitMode == CommitStrict {
+				why = "strict commit gate"
+			}
+			raise(Danger, fmt.Sprintf("commit %.1f%% >= danger %.1f%% (%s)", pct, t.DangerCommitPct, why))
 		case pct >= t.DangerCommitPct:
-			raise(Danger, fmt.Sprintf("commit %.1f%% >= danger %.1f%%", pct, t.DangerCommitPct))
+			// Reference only: the host/VM commit ledger is full
+			// but physical memory is healthy — warn, never pause.
+			raise(Warning, fmt.Sprintf("commit %.1f%% >= danger %.1f%% but available memory healthy; reference only, not pausing", pct, t.DangerCommitPct))
 		case pct >= t.WarningCommitPct:
 			raise(Warning, fmt.Sprintf("commit %.1f%% >= warning %.1f%%", pct, t.WarningCommitPct))
 		}
@@ -274,7 +351,10 @@ func (g *Gate) Last() Decision {
 // PC (M10: the overrides live here, not as hard-coded edits in
 // compose). The local model intentionally occupies ~30/31.8GB,
 // so available RAM sits near 5% by design: danger must protect
-// only the last ~1GB, not pause dispatch forever.
+// only the last ~1GB, not pause dispatch forever. Commit
+// stays corroborate-mode: on the PC the model also drives
+// commit up, but pausing requires available to be low too
+// (danger 1% still pauses on its own when truly exhausted).
 func LeverThresholds(daemonRSSHardMB int64) Thresholds {
 	t := DefaultThresholds()
 	t.WarningAvailPct = 8

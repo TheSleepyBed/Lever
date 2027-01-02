@@ -148,8 +148,8 @@ func PolicyForNode(n Node) ExecutionPolicy {
 				p.TimeoutCode = ErrCodeCustomNodeTimeout
 				name, _ := def["name"].(string)
 				p.TimeoutSummary = fmt.Sprintf(
-					"自定义节点「%s」执行超过 timeout_ms=%d", name, ms)
-				p.TimeoutHint = "调大定义里的 timeout_ms，或优化内层执行"
+					"custom node %q ran past timeout_ms=%d", name, ms)
+				p.TimeoutHint = "raise timeout_ms in the definition, or make the inner execution faster"
 			}
 			if p.Retries > 0 {
 				p.AttemptsKey = "custom_attempts"
@@ -252,7 +252,7 @@ func RunHandler(ctx context.Context, handler NodeHandler, node Node,
 			}
 			summary := policy.TimeoutSummary
 			if summary == "" {
-				summary = fmt.Sprintf("节点执行超过 timeout_ms=%d", policy.AttemptTimeoutMs)
+				summary = fmt.Sprintf("node execution exceeded timeout_ms=%d", policy.AttemptTimeoutMs)
 			}
 			env = failedWithCode(code, summary, policy.TimeoutHint)
 			for k, v := range policy.TimeoutData {

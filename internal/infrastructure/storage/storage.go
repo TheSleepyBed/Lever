@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"lever/internal/infrastructure/approvalstore"
+	"lever/internal/infrastructure/conversationstore"
 	"lever/internal/infrastructure/database"
 	"lever/internal/observability/obs"
 )
@@ -76,6 +77,12 @@ func New(handle *database.DB) *DB {
 // over the same shared handle (M12 step 5).
 func (d *DB) ApprovalCards(log obs.Logger) *approvalstore.Store {
 	return approvalstore.New(d.handle, log)
+}
+
+// Conversations returns the canonical conversation-history
+// repository over the same shared handle (Phase 1).
+func (d *DB) Conversations(log obs.Logger) *conversationstore.Store {
+	return conversationstore.New(d.handle, log)
 }
 
 // Close releases the handle only when this DB opened it (Open);

@@ -14,9 +14,11 @@ package collaboration
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -43,6 +45,12 @@ type Server struct {
 	// hands to sub-agent tooling where possible; AGENTS.md states
 	// the rule for the model as well.
 	Depth int
+	// IdentityFile, when set, is the daemon-published live-task
+	// identity (dataDir/agent-identity.json). While a sub-agent
+	// task is dispatched, dispatch calls are nested and refused
+	// even though this resident process's own depth env never
+	// changes. Empty = depth env only.
+	IdentityFile string
 	// Browser, when set, exposes the built-in minimal-browser
 	// browser_* tools to main and sub-agents alike (same dsh
 	// profile mount). Nil hides them (partial assemblies).
@@ -112,13 +120,81 @@ func Tools() []toolDef {
 	}
 }
 
-// tools is the full tool list for this server instance.
+// tools is the full tool list for this server instance. The
+// browser module registers only while enabled in settings
+// (config browser.enabled, default on).
 func (s *Server) tools() []toolDef {
 	out := Tools()
-	if s.Browser != nil {
+	if s.Browser != nil && s.browserEnabled(context.Background()) {
 		out = append(out, browserTools()...)
 	}
 	return out
+}
+
+func (s *Server) browserEnabled(ctx context.Context) bool {
+	if s.Browser == nil {
+		return false
+	}
+	if en, ok := s.Browser.(BrowserEnabler); ok {
+		return en.Enabled(ctx)
+	}
+	return true
+}
+
+// browserResult converts a proxied browser tool result into an
+// MCP tool result. A screenshot frame (snapshot.image_base64)
+// becomes a real image content block {type:image,data,mimeType}
+// so vision models actually receive it; the base64 is stripped
+// from both the text channel and structuredContent so it never
+// pollutes the context as text. An invalid/oversize image is
+// reported as an explicit diagnostic, never silently dropped.
+func browserResult(raw json.RawMessage) map[string]any {
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return map[string]any{
+			"content": []map[string]any{{"type": "text", "text": string(raw)}},
+			"isError": false,
+		}
+	}
+	var imageBlock map[string]any
+	var diagnostic string
+	if snap, ok := root["snapshot"].(map[string]any); ok {
+		if data, ok := snap["image_base64"].(string); ok && data != "" {
+			mime, _ := snap["image_mime"].(string)
+			delete(snap, "image_base64")
+			delete(snap, "image_mime")
+			switch {
+			case mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" && mime != "image/gif":
+				diagnostic = fmt.Sprintf("[image unavailable: unsupported mime %q; snapshot text follows]", mime)
+			default:
+				decoded, err := base64.StdEncoding.DecodeString(data)
+				switch {
+				case err != nil || base64.StdEncoding.EncodeToString(decoded) != data:
+					diagnostic = "[image unavailable: screenshot data is not canonical base64; snapshot text follows]"
+				case len(decoded) > 3<<20:
+					diagnostic = fmt.Sprintf("[image unavailable: screenshot is %d bytes, over the %d model limit; snapshot text follows]", len(decoded), 3<<20)
+				default:
+					imageBlock = map[string]any{"type": "image", "data": data, "mimeType": mime}
+					snap["image_bytes"] = len(decoded)
+					snap["image_mime"] = mime
+				}
+			}
+		}
+	}
+	textRaw, _ := json.Marshal(root)
+	text := string(textRaw)
+	if diagnostic != "" {
+		text = diagnostic + "\n" + text
+	}
+	content := []map[string]any{{"type": "text", "text": text}}
+	if imageBlock != nil {
+		content = append(content, imageBlock)
+	}
+	return map[string]any{
+		"content":           content,
+		"structuredContent": json.RawMessage(textRaw),
+		"isError":           false,
+	}
 }
 
 // Serve runs the stdio MCP loop until EOF or ctx ends.
@@ -280,6 +356,12 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 		if s.Browser == nil {
 			return nil, &rpcError{Code: -32602, Message: "browser tools unavailable (main process browser not wired)"}
 		}
+		if !s.browserEnabled(ctx) {
+			return map[string]any{
+				"content": []map[string]any{{"type": "text", "text": "browser_disabled: the agent browser module is off (Settings -> Mini browser -> enable agent browser); browser_* tools register again once enabled"}},
+				"isError": true,
+			}, nil
+		}
 		var args map[string]any
 		_ = json.Unmarshal(call.Arguments, &args)
 		raw, err := s.Browser.Execute(ctx, call.Name, args)
@@ -289,11 +371,7 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 				"isError": true,
 			}, nil
 		}
-		return map[string]any{
-			"content":           []map[string]any{{"type": "text", "text": string(raw)}},
-			"structuredContent": json.RawMessage(raw),
-			"isError":           false,
-		}, nil
+		return browserResult(raw), nil
 	}
 	return nil, &rpcError{Code: -32602, Message: "unknown tool " + call.Name}
 }
@@ -303,7 +381,7 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *rp
 // agent sleeps inside this call while the sub-agent holds the
 // model lease.
 func (s *Server) Dispatch(ctx context.Context, args dispatchArgs) apptasks.Envelope {
-	if s.Depth > 0 {
+	if s.Depth > 0 || s.taskRunning() {
 		return apptasks.Failed("nested dispatch rejected: sub-agents cannot dispatch further sub-tasks (depth is always 1)", "complete the dispatched sub-task directly")
 	}
 	id, err := s.Svc.SubmitID(apptasks.SubmitRequest{
@@ -318,7 +396,7 @@ func (s *Server) Dispatch(ctx context.Context, args dispatchArgs) apptasks.Envel
 		env = apptasks.Failed("waiting for sub-task failed: "+err.Error(), "check task "+id+" with status/wait")
 	}
 	env.TaskID = id
-	if args.role() == "planner" && env.Status == apptasks.EnvelopeOK {
+	if args.role() == "planner" && (env.Status == apptasks.EnvelopeOK || env.Status == apptasks.EnvelopePartial) {
 		// planner is plan-only by design (prompt/subagent-planner.md:
 		// plan-only, never executes). Make that unmissable so a completed plan is never
 		// read as executed work.
@@ -327,24 +405,61 @@ func (s *Server) Dispatch(ctx context.Context, args dispatchArgs) apptasks.Envel
 	return env.Normalize()
 }
 
+// taskRunning reports whether the daemon currently has a
+// sub-agent task dispatched (identity file present). The main
+// agent's own dispatch happens before the file is written and
+// blocks until it is cleared, so a dispatch call that observes
+// the file can only come from inside the running sub-agent.
+func (s *Server) taskRunning() bool {
+	if s.IdentityFile == "" {
+		return false
+	}
+	_, ok := env.ReadAgentIdentity(filepath.Dir(s.IdentityFile))
+	return ok
+}
+
 // RunCollaboration dispatches tasks one at a time, in order,
-// stopping at the first non-ok envelope.
+// stopping at the first non-ok envelope. Structured result
+// fields aggregate across steps (Phase 4); a partial step
+// stops the chain as partial — never rounded up to ok or
+// down to failed — and an ok step with unresolved items
+// makes the aggregate partial.
 func (s *Server) RunCollaboration(ctx context.Context, tasks []dispatchArgs) apptasks.Envelope {
 	if len(tasks) == 0 {
 		return apptasks.Failed("tasks is empty", "provide at least one sub-task")
 	}
-	var summaries []string
-	var artifacts []string
+	var summaries, bodies []string
+	agg := apptasks.Envelope{}
+	partial := false
 	for i, args := range tasks {
 		env := s.Dispatch(ctx, args)
 		summaries = append(summaries, fmt.Sprintf("[%d/%d %s] %s", i+1, len(tasks), env.Status, env.Summary))
-		artifacts = append(artifacts, env.Artifacts...)
+		if strings.TrimSpace(env.Body) != "" {
+			bodies = append(bodies, env.Body)
+		}
+		agg.Artifacts = append(agg.Artifacts, env.Artifacts...)
+		agg.Findings = append(agg.Findings, env.Findings...)
+		agg.ChangedFiles = append(agg.ChangedFiles, env.ChangedFiles...)
+		agg.Tests = append(agg.Tests, env.Tests...)
+		agg.Unresolved = append(agg.Unresolved, env.Unresolved...)
+		agg.Errors = append(agg.Errors, env.Errors...)
+		if env.Status == apptasks.EnvelopeOK && len(env.Unresolved) > 0 {
+			partial = true
+		}
 		if env.Status != apptasks.EnvelopeOK {
-			out := apptasks.Envelope{Status: env.Status, Artifacts: artifacts,
-				Summary: strings.Join(summaries, "\n"), NextHint: env.NextHint, TaskID: env.TaskID}
-			return out.Normalize()
+			agg.Status = env.Status
+			agg.Summary = strings.Join(summaries, "\n")
+			agg.Body = strings.Join(bodies, "\n\n")
+			agg.NextHint = env.NextHint
+			agg.TaskID = env.TaskID
+			return agg.Normalize()
 		}
 	}
-	return apptasks.Envelope{Status: apptasks.EnvelopeOK, Artifacts: artifacts,
-		Summary: strings.Join(summaries, "\n")}.Normalize()
+	agg.Status = apptasks.EnvelopeOK
+	if partial {
+		agg.Status = apptasks.EnvelopePartial
+	}
+	agg.Summary = strings.Join(summaries, "\n")
+	agg.Body = strings.Join(bodies, "\n\n")
+	return agg.Normalize()
 }

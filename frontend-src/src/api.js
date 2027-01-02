@@ -34,13 +34,18 @@
  * knowledge imports — their server-side deadlines (or the
  * user's configured request_timeout_ms) govern instead. */
 
+import {t,lang} from './i18n.js'
+
 export const DEFAULT_TIMEOUT_MS=120000
 
 export function normalizeApiError(data){
  const e=data?.error
  if(typeof e==='string'&&e)return{code:'',message:e}
  if(e&&typeof e==='object'&&(e.message||e.code))
-  return{code:e.code||'',message:e.message||''}
+  /* user_message is the Chinese UI wording; message is the
+     English text. Render by interface language. */
+  return{code:e.code||'',message:(lang.value==='en'
+   ?(e.message||e.user_message):(e.user_message||e.message))||''}
  if(typeof data?.message==='string'&&data.message)
   return{code:'',message:data.message}
  return null}
@@ -48,7 +53,7 @@ export function normalizeApiError(data){
 /* Human text for a failed api() result, with the caller's
    fallback when the payload carried no message. */
 export const apiErrorText=(r,fallback)=>
- r?.error?.message||fallback||('HTTP '+(r?.status??'?'))
+ r?.error?.message||(fallback?t(fallback):'')||('HTTP '+(r?.status??'?'))
 
 const isFormBody=b=>
  (typeof FormData!=='undefined'&&b instanceof FormData)||
@@ -80,7 +85,7 @@ export function createApiClient(deps={}){
    else caller.addEventListener('abort',onCallerAbort,{once:true})}
   if(timeoutMs>0)timer=setTimeout(()=>{
    timedOut=true
-   const err=new Error('请求超时（'+Math.round(timeoutMs/1000)+' 秒无响应）')
+   const err=new Error(t('请求超时（{0} 秒无响应）',Math.round(timeoutMs/1000)))
    err.name='TimeoutError';err.code='timeout';err.timeoutMs=timeoutMs
    ctl.abort(err)},timeoutMs)
   return{signal:ctl.signal,timedOut:()=>timedOut,
@@ -144,7 +149,7 @@ export function createApiClient(deps={}){
     let data=null;try{data=JSON.parse(xhr.responseText)}catch(e){}
     resolve({ok:xhr.status>=200&&xhr.status<300,
      status:xhr.status,data,error:normalizeApiError(data)})}
-   xhr.onerror=()=>reject(new Error('上传失败（网络）'))
+   xhr.onerror=()=>reject(new Error(t('上传失败（网络）')))
    xhr.send(body)})}
 
  /* Server-sent events (task/approval stream, agent-ui bridge):

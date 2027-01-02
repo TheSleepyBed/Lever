@@ -244,3 +244,13 @@ func (a *Deps) ModelReady() bool {
 	cur := a.LLM.Settings()
 	return cur.BaseURL != "" && cur.Model != ""
 }
+
+// ChatWithLeaseResponse is ChatWithLease returning the
+// layered ModelResponse (Phase 4): reasoning/tool calls/
+// metadata stay separate from content.
+func (a *Deps) ChatWithLeaseResponse(ctx context.Context, label, system, user string, maxOut int) (kernel.ModelResponse, error) {
+	if a == nil || a.Gateway == nil {
+		return kernel.ModelResponse{}, fmt.Errorf("model gateway unavailable")
+	}
+	return a.Gateway.ChatResponse(ctx, label, system, user, maxOut)
+}

@@ -23,7 +23,7 @@ func New(deps *nodekit.Deps) *Handlers { return &Handlers{deps: deps} }
 func (h *Handlers) Memory(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
 	a := h.deps
 	if a.Memory == nil {
-		return nodekit.FailedWF(errcode.MemoryUnavailable, "记忆存储未就绪", ""), nil
+		return nodekit.FailedWF(errcode.MemoryUnavailable, "Memory store is not ready", ""), nil
 	}
 	switch node.Preset {
 	case "memory_read":
@@ -33,7 +33,7 @@ func (h *Handlers) Memory(ctx context.Context, node workflow.Node, inputs map[st
 			if err != nil {
 				return nodekit.FailedWF(errcode.MemoryReadFailed, err.Error(), ""), nil
 			}
-			return workflow.OKEnvelope("已读取记忆 "+path,
+			return workflow.OKEnvelope("Read memory "+path,
 				map[string]any{"path": path, "content": nodekit.TruncateStr(content, 32768)}, nil), nil
 		}
 		frags, tokens, err := a.Memory.Inject(nodekit.FirstNonEmpty(query, node.Goal), 1200)
@@ -44,12 +44,12 @@ func (h *Handlers) Memory(ctx context.Context, node workflow.Node, inputs map[st
 		for _, f := range frags {
 			items = append(items, map[string]any{"path": f.Path, "text": f.Text, "tokens": f.Tokens})
 		}
-		return workflow.OKEnvelope(fmt.Sprintf("记忆片段 %d 条（约 %d token）", len(frags), tokens),
+		return workflow.OKEnvelope(fmt.Sprintf("%d memory fragments (about %d tokens)", len(frags), tokens),
 			map[string]any{"fragments": items, "content": nodekit.RenderMemoryInjection(frags)}, nil), nil
 	case "memory_propose":
 		text := nodekit.StrIn(inputs, "value", "content", "text")
 		if text == "" {
-			return nodekit.FailedWF(errcode.EmptyContent, "memory_propose 缺少 value/content", ""), nil
+			return nodekit.FailedWF(errcode.EmptyContent, "memory_propose is missing value/content", ""), nil
 		}
 		if key := nodekit.StrIn(inputs, "key"); key != "" {
 			text = key + "：" + text
@@ -62,10 +62,10 @@ func (h *Handlers) Memory(ctx context.Context, node workflow.Node, inputs map[st
 		for _, c := range cands {
 			ids = append(ids, map[string]any{"id": c.ID, "status": string(c.Status), "category": c.Category})
 		}
-		return workflow.OKEnvelope(fmt.Sprintf("已生成 %d 条记忆候选，待确认", len(cands)),
+		return workflow.OKEnvelope(fmt.Sprintf("Generated %d memory candidates, pending confirmation", len(cands)),
 			map[string]any{"candidates": ids}, nil), nil
 	default:
-		return nodekit.FailedWF(errcode.UnknownPreset, "未知 memory preset："+node.Preset, ""), nil
+		return nodekit.FailedWF(errcode.UnknownPreset, "Unknown memory preset: "+node.Preset, ""), nil
 	}
 }
 
@@ -79,7 +79,7 @@ func (h *Handlers) Memory(ctx context.Context, node workflow.Node, inputs map[st
 func (h *Handlers) Knowledge(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
 	if h.deps == nil || h.deps.Knowledge == nil || h.deps.Wiki == nil {
 		return nodekit.FailedWF(errcode.KnowledgeUnavailable,
-			"知识库未就绪（未接线或打开失败），知识节点不可用", ""), nil
+			"Knowledge base is not ready (not wired or failed to open); knowledge nodes are unavailable", ""), nil
 	}
 	store := h.deps.Knowledge
 	wikiStore := h.deps.Wiki
@@ -89,7 +89,7 @@ func (h *Handlers) Knowledge(ctx context.Context, node workflow.Node, inputs map
 			nodekit.StrIn(inputs, "query", "objective", "goal", "question", "text"),
 			nodekit.StrIn(node.Config, "query"), node.Goal)
 		if strings.TrimSpace(query) == "" {
-			return nodekit.FailedWF(errcode.MissingQuery, "知识检索节点缺少 query", "把问题绑定到 query"), nil
+			return nodekit.FailedWF(errcode.MissingQuery, "Knowledge search node is missing query", "Bind the question to query"), nil
 		}
 		topK := nodekit.IntIn(node.Config, "top_k")
 		if topK <= 0 {
@@ -109,16 +109,16 @@ func (h *Handlers) Knowledge(ctx context.Context, node workflow.Node, inputs map
 			if i > 0 {
 				ctxBuilder.WriteString("\n\n")
 			}
-			fmt.Fprintf(&ctxBuilder, "[来源：%s（%s）]\n%s", hit.Title, hit.Source, hit.Text)
+			fmt.Fprintf(&ctxBuilder, "[Source: %s (%s)]\n%s", hit.Title, hit.Source, hit.Text)
 		}
 		contextText := ctxBuilder.String()
 		data := map[string]any{
 			"hits": hitList, "context": contextText,
 			"output": contextText, "text": contextText, "query": query,
 		}
-		summary := fmt.Sprintf("知识检索命中 %d 条", len(hits))
+		summary := fmt.Sprintf("Knowledge search hit %d entries", len(hits))
 		if len(hits) == 0 {
-			summary = "知识检索未命中：" + nodekit.TruncRunes(query, 60)
+			summary = "Knowledge search found nothing: " + nodekit.TruncRunes(query, 60)
 		}
 		return workflow.OKEnvelope(nodekit.Summary(summary), data, nil), nil
 	case "read":
@@ -126,12 +126,12 @@ func (h *Handlers) Knowledge(ctx context.Context, node workflow.Node, inputs map
 			nodekit.StrIn(inputs, "id", "doc_id", "wiki_id", "entry_id"),
 			nodekit.StrIn(node.Config, "id", "doc_id", "wiki_id"))
 		if id == "" {
-			return nodekit.FailedWF(errcode.MissingID, "知识读取节点缺少 id（wiki 条目 id）", ""), nil
+			return nodekit.FailedWF(errcode.MissingID, "Knowledge read node is missing id (wiki entry id)", ""), nil
 		}
 		entry, ok := wikiStore.Get(id)
 		if !ok {
 			return nodekit.FailedWF(errcode.KnowledgeNotFound,
-				"未找到 wiki 条目："+id+"（read 仅按 id 取 wiki 条目）", ""), nil
+				"Wiki entry not found: "+id+" (read fetches wiki entries by id only)", ""), nil
 		}
 		tags := make([]any, 0, len(entry.Tags))
 		for _, t := range entry.Tags {
@@ -143,7 +143,7 @@ func (h *Handlers) Knowledge(ctx context.Context, node workflow.Node, inputs map
 			"text": entry.Content, "output": entry.Content,
 		}
 		return workflow.OKEnvelope(
-			nodekit.Summary("已读取知识条目："+entry.Title), data, nil), nil
+			nodekit.Summary("Read knowledge entry: "+entry.Title), data, nil), nil
 	case "write_candidate":
 		title := nodekit.CfgStr(node, inputs, "title")
 		content := nodekit.FirstNonEmpty(
@@ -151,12 +151,12 @@ func (h *Handlers) Knowledge(ctx context.Context, node workflow.Node, inputs map
 			nodekit.StrIn(node.Config, "content"))
 		if strings.TrimSpace(title) == "" || strings.TrimSpace(content) == "" {
 			return nodekit.FailedWF(errcode.MissingCandidate,
-				"知识写入候选缺少 title/content", "在节点参数或上游绑定里提供"), nil
+				"Knowledge-write candidate is missing title/content", "Provide them in node parameters or upstream bindings"), nil
 		}
 		if !nodekit.ApprovedAttempt(node, inputs) {
 			return nodekit.NeedsApprovalEnv(
-				"知识写入候选需要审批："+nodekit.TruncRunes(title, 80),
-				"批准后只生成候选，仍需在知识库里人工确认才成为条目"), nil
+				"Knowledge-write candidate needs approval: "+nodekit.TruncRunes(title, 80),
+				"Approval only creates a candidate; it still needs manual confirmation in the knowledge base to become an entry"), nil
 		}
 		category := nodekit.CfgStr(node, inputs, "category")
 		tags := nodekit.StrList(node.Config["tags"])
@@ -168,7 +168,7 @@ func (h *Handlers) Knowledge(ctx context.Context, node workflow.Node, inputs map
 			Source: "workflow:" + nodekit.StrIn(inputs, "_workflow_id") + "/" + node.ID,
 		})
 		if err != nil {
-			return nodekit.FailedWF(errcode.KnowledgeProposeFailed, "知识候选提交失败："+err.Error(), ""), nil
+			return nodekit.FailedWF(errcode.KnowledgeProposeFailed, "Submitting the knowledge candidate failed: "+err.Error(), ""), nil
 		}
 		data := map[string]any{
 			"candidate_id": cand.ID, "id": cand.ID, "title": cand.Title,
@@ -176,9 +176,9 @@ func (h *Handlers) Knowledge(ctx context.Context, node workflow.Node, inputs map
 			"output": cand.ID,
 		}
 		return workflow.OKEnvelope(
-			nodekit.Summary("知识候选已提交待确认："+cand.Title), data, nil), nil
+			nodekit.Summary("Knowledge candidate submitted, pending confirmation: "+cand.Title), data, nil), nil
 	default:
-		return nodekit.FailedWF(errcode.UnknownPreset, "未知 knowledge preset："+node.Preset, ""), nil
+		return nodekit.FailedWF(errcode.UnknownPreset, "Unknown knowledge preset: "+node.Preset, ""), nil
 	}
 }
 

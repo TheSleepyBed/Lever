@@ -28,23 +28,33 @@ type cdpError struct {
 
 type cdpClient struct {
 	ws *wsConn
+	// worker: Playwright runtime transport; when set, call()
+	// routes through the Lifecycle Manager worker instead of
+	// the raw CDP websocket (worker.go).
+	worker *workerClient
 
 	mu      sync.Mutex
 	nextID  int
 	pending map[int]chan cdpResponse
 	closed  bool
 
-	onEvent func(method string, params json.RawMessage)
+	// onEvent receives (cdpSessionID, method, params); set at
+	// construction, before readLoop starts, so no event is lost
+	// and the field is never written concurrently.
+	onEvent func(sessionID, method string, params json.RawMessage)
 }
 
 func (c *cdpClient) isClosed() bool {
+	if c.worker != nil {
+		return c.worker.isClosed()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closed
 }
 
-func newCDPClient(ws *wsConn) *cdpClient {
-	c := &cdpClient{ws: ws, pending: map[int]chan cdpResponse{}}
+func newCDPClient(ws *wsConn, onEvent func(sessionID, method string, params json.RawMessage)) *cdpClient {
+	c := &cdpClient{ws: ws, pending: map[int]chan cdpResponse{}, onEvent: onEvent}
 	go c.readLoop()
 	return c
 }
@@ -63,18 +73,19 @@ func (c *cdpClient) readLoop() {
 			return
 		}
 		var envelope struct {
-			ID     *int            `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-			Result json.RawMessage `json:"result"`
-			Error  *cdpError       `json:"error"`
+			ID        *int            `json:"id"`
+			SessionID string          `json:"sessionId"`
+			Method    string          `json:"method"`
+			Params    json.RawMessage `json:"params"`
+			Result    json.RawMessage `json:"result"`
+			Error     *cdpError       `json:"error"`
 		}
 		if err := json.Unmarshal(msg, &envelope); err != nil {
 			continue
 		}
 		if envelope.ID == nil {
 			if c.onEvent != nil && envelope.Method != "" {
-				c.onEvent(envelope.Method, envelope.Params)
+				c.onEvent(envelope.SessionID, envelope.Method, envelope.Params)
 			}
 			continue
 		}
@@ -92,6 +103,9 @@ func (c *cdpClient) readLoop() {
 
 // call sends one CDP command. sessionID "" = browser-level target.
 func (c *cdpClient) call(ctx context.Context, sessionID, method string, params any) (json.RawMessage, error) {
+	if c.worker != nil {
+		return c.worker.cdpCall(ctx, sessionID, method, params)
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
@@ -133,16 +147,37 @@ func (c *cdpClient) call(ctx context.Context, sessionID, method string, params a
 		return nil, &Error{Code: errcode.BrowserTimeout, Message: fmt.Sprintf("browser command %s timed out", method), Retryable: true}
 	case resp := <-ch:
 		if resp.Err != nil {
+			if resp.Err.Code == -1 {
+				// Local sentinel from readLoop: the socket died
+				// with this call in flight (connection loss,
+				// not a page error). Recovery governance keys
+				// off this code.
+				return nil, &Error{
+					Code:      errcode.BrowserCDPClosed,
+					Message:   fmt.Sprintf("%s: %s", method, resp.Err.Message),
+					Retryable: true,
+					CDPCode:   resp.Err.Code,
+				}
+			}
 			return nil, &Error{
-				Code:    errcode.BrowserCDPError,
-				Message: fmt.Sprintf("%s: %s", method, resp.Err.Message),
+				Code:      errcode.BrowserCDPError,
+				Message:   fmt.Sprintf("%s: %s", method, resp.Err.Message),
+				Retryable: resp.Err.Code == -32001, // session gone: recoverable by reopening
+				CDPCode:   resp.Err.Code,
 			}
 		}
 		return resp.Result, nil
 	}
 }
 
-func (c *cdpClient) close() { c.ws.close() }
+func (c *cdpClient) close() {
+	if c.worker != nil {
+		// Ordered teardown is killProcessLocked's job (worker
+		// shutdown -> supervisor); close() only unblocks calls.
+		return
+	}
+	c.ws.close()
+}
 
 // evaluate runs JS in the page and returns the JSON value. The
 // expression is always our own constant script with JSON-encoded

@@ -102,6 +102,10 @@ type Result struct {
 	ErrorCode    string
 	ErrorMessage string
 	Retryable    bool
+	// NeedsApproval mirrors the structured error flag so the
+	// model/workflow side stops and waits instead of parsing
+	// the message text.
+	NeedsApproval bool
 	// Err is the tool's original error, when one exists. It is not
 	// serialized; it exists for callers that must preserve error
 	// identity (chat search surfaces it, the code node branches on
@@ -172,11 +176,11 @@ func (r *Registry) Invoke(ctx context.Context, req Request) (res Result) {
 	start := time.Now()
 	defer func() { r.observe(ctx, req, res, time.Since(start)) }()
 	if r == nil {
-		return failed(errcode.ToolUnavailable, "工具层未就绪", "")
+		return failed(errcode.ToolUnavailable, "Tool layer is not ready", "")
 	}
 	tool, ok := r.tools[req.Kind]
 	if !ok {
-		return failed(errcode.UnknownTool, "未知工具类型："+string(req.Kind), "")
+		return failed(errcode.UnknownTool, "Unknown tool kind: "+string(req.Kind), "")
 	}
 	if req.Timeout < 0 {
 		req.Timeout = 0 // executor default, as a negative node timeout behaved before
@@ -196,7 +200,7 @@ func (r *Registry) Invoke(ctx context.Context, req Request) (res Result) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			res = failed(errcode.ToolPanic,
-				fmt.Sprintf("工具 %s/%s 内部错误：%v", req.Kind, req.Operation, rec), "")
+				fmt.Sprintf("Tool %s/%s internal error: %v", req.Kind, req.Operation, rec), "")
 		}
 	}()
 	return normalize(tool.Invoke(ctx, req))
@@ -236,6 +240,21 @@ func normalize(r Result) Result {
 	if r.Data == nil {
 		r.Data = map[string]any{}
 	}
+	// Error normalization boundary: whatever a tool put in its
+	// summary/error/hint/data (upstream bodies, page text, URLs
+	// with query tokens), the user/model-visible fields leave
+	// this layer secret-redacted. Structured flags
+	// (Retryable/NeedsApproval/ErrorCode) are untouched.
+	r.Summary = kernel.RedactSecrets(r.Summary)
+	r.ErrorMessage = kernel.RedactSecrets(r.ErrorMessage)
+	r.NextHint = kernel.RedactSecrets(r.NextHint)
+	for i := range r.Artifacts {
+		r.Artifacts[i] = kernel.RedactSecrets(r.Artifacts[i])
+	}
+	r.Data = kernel.RedactData(r.Data)
+	if r.Status == kernel.EnvelopeNeedsApproval {
+		r.NeedsApproval = true
+	}
 	return r
 }
 
@@ -261,6 +280,8 @@ func fromStateEnvelope(e *kernel.Envelope) Result {
 	if e.Error != nil {
 		r.ErrorCode = e.Error.Code
 		r.ErrorMessage = e.Error.Message
+		r.Retryable = e.Error.Retryable
+		r.NeedsApproval = e.Error.NeedsApproval
 	}
 	return r
 }

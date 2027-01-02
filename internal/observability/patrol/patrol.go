@@ -38,15 +38,21 @@ type Deps struct {
 	DataDir     string
 	HealEnabled bool
 
-	DSHPath          func() string
-	ModelSettings    func() (baseURL, model string)
-	ACPState         func() (hasCore, running, hasDSH bool, dshState any)
-	SearchState      func() (present, circuitOpen bool, until time.Time, mode string)
-	BrowserState     func() (present, running bool, currentURL string)
-	StopBrowser      func(ctx context.Context) error // nil = no browser manager
-	CloseACP         func() error                    // nil/absent core = no-op
-	QueueDepth       func() int
-	PendingApprovals func() []map[string]any
+	DSHPath       func() string
+	ModelSettings func() (baseURL, model string)
+	ACPState      func() (hasCore, running, hasDSH bool, dshState any)
+	SearchState   func() (present, circuitOpen bool, until time.Time, mode string)
+	BrowserState  func() (present, running bool, currentURL string)
+	StopBrowser   func(ctx context.Context) error // nil = no browser manager
+	// BrowserRecycleBlock reports why an automatic browser
+	// recycle must be skipped right now (active session /
+	// handoff / pending browser approval), "" = safe. Nil =
+	// no browser manager. The heal path also checks the
+	// general PendingApprovals queue before recycling.
+	BrowserRecycleBlock func() string
+	CloseACP            func() error // nil/absent core = no-op
+	QueueDepth          func() int
+	PendingApprovals    func() []map[string]any
 	// LogGateSampleError is the throttled resource-sample failure
 	// log, shared with the dispatch gate in the composition root.
 	LogGateSampleError func(err error)
@@ -224,6 +230,26 @@ func (s *Service) Heal(ctx context.Context, component string, action watchdog.Ac
 	s.deps.Log.Warn("watchdog_heal", "component", component, "action", string(action))
 	switch action {
 	case watchdog.ActionTerminateBrowser, watchdog.ActionRecycleBrowser:
+		// Automatic reclamation must never kill a browser that
+		// is in use: an active session, a handoff the user is
+		// in the middle of, or a pending approval (browser or
+		// general queue) all skip the recycle, with the reason
+		// recorded. The next patrol re-evaluates.
+		if s.deps.BrowserRecycleBlock != nil {
+			if reason := s.deps.BrowserRecycleBlock(); reason != "" {
+				s.deps.Log.Warn("watchdog_heal_skipped", "component", component,
+					"action", string(action), "reason", reason)
+				return nil
+			}
+		}
+		if s.deps.PendingApprovals != nil {
+			if n := len(s.deps.PendingApprovals()); n > 0 {
+				s.deps.Log.Warn("watchdog_heal_skipped", "component", component,
+					"action", string(action),
+					"reason", fmt.Sprintf("%d approval(s) pending in the general queue", n))
+				return nil
+			}
+		}
 		if s.deps.StopBrowser != nil {
 			return s.deps.StopBrowser(ctx)
 		}

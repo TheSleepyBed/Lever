@@ -113,13 +113,16 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 	if dshPath == "" {
 		dsh.Status = "missing"
 		dsh.Detail = "未找到 dsh，子 agent / dispatch 不可用"
+		dsh.DetailEN = "dsh not found; sub-agents / dispatch unavailable"
 		dsh.Fixable = true
 		dsh.FixLabel = "下载固定版 " + config.PinnedDSHVersion + " 到 data/tools/dsh"
-		dsh.Action, dsh.ActionLabel = "download", "下载 dsh 固定版"
+		dsh.FixLabelEN = "Download pinned " + config.PinnedDSHVersion + " to data/tools/dsh"
+		dsh.Action, dsh.ActionLabel, dsh.ActionLabelEN = "download", "下载 dsh 固定版", "Download pinned dsh"
 		dsh.Hint = acp.InstallHint()
 		if c.DSH.Declined() {
 			dsh.Status = "warn"
 			dsh.Detail = "已拒绝下载，降级直连模式（llm 直连，子 agent 不可用）"
+			dsh.DetailEN = "Download declined; direct mode (LLM direct, no sub-agents)"
 		}
 	} else {
 		dsh.Path = dshPath
@@ -130,13 +133,15 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 		switch {
 		case err != nil:
 			dsh.Status, dsh.Detail = "error", "dsh 存在但 --version 失败："+err.Error()
+			dsh.DetailEN = "dsh exists but --version failed: " + err.Error()
 		case ver != config.PinnedDSHVersion:
 			dsh.Status = "warn"
 			dsh.Detail = fmt.Sprintf("版本 %s 与固定验证版 %s 不一致", ver, config.PinnedDSHVersion)
+			dsh.DetailEN = fmt.Sprintf("Version %s does not match pinned %s", ver, config.PinnedDSHVersion)
 		case c.DSH.proc.Running():
-			dsh.Status, dsh.Detail = "ok", "运行中（ACP 已初始化）"
+			dsh.Status, dsh.Detail, dsh.DetailEN = "ok", "运行中（ACP 已初始化）", "Running (ACP initialised)"
 		default:
-			dsh.Status, dsh.Detail = "ok", "已安装，自动拉起后可用"
+			dsh.Status, dsh.Detail, dsh.DetailEN = "ok", "已安装，自动拉起后可用", "Installed; available after auto-start"
 		}
 	}
 	items = append(items, dsh)
@@ -147,38 +152,46 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 	switch {
 	case nodePath == "":
 		node.Status, node.Detail = "missing", "未找到 Node.js，dsh 无法运行/下载"
-		node.Action, node.ActionLabel, node.ActionTarget = "link", "去 nodejs.org 安装", "https://nodejs.org/"
+		node.DetailEN = "Node.js not found; dsh cannot run or download"
+		node.Action, node.ActionLabel, node.ActionLabelEN, node.ActionTarget = "link", "去 nodejs.org 安装", "Install from nodejs.org", "https://nodejs.org/"
 		node.Hint = "安装 Node.js（dsh 要求 " + NodeRequirement + "）：https://nodejs.org/ ，装完重启本程序"
+		node.HintEN = "Install Node.js (dsh needs " + NodeRequirement + "): https://nodejs.org/ , then restart Lever"
 	case npmPath == "":
 		node.Status, node.Detail = "warn", "有 Node 但没找到 npm，无法下载 dsh"
-		node.Action, node.ActionLabel, node.ActionTarget = "link", "重装 Node.js（自带 npm）", "https://nodejs.org/"
+		node.DetailEN = "Node present but npm not found; cannot download dsh"
+		node.Action, node.ActionLabel, node.ActionLabelEN, node.ActionTarget = "link", "重装 Node.js（自带 npm）", "Reinstall Node.js (includes npm)", "https://nodejs.org/"
 		node.Path, node.Version = nodePath, nodeVer
 		node.Hint = "重装 Node.js 官方包（自带 npm）"
+		node.HintEN = "Reinstall the official Node.js package (includes npm)"
 	case !nodeVersionOK(nodeVer):
 		node.Status = "warn"
-		node.Action, node.ActionLabel, node.ActionTarget = "link", "升级 Node.js", "https://nodejs.org/"
+		node.Action, node.ActionLabel, node.ActionLabelEN, node.ActionTarget = "link", "升级 Node.js", "Upgrade Node.js", "https://nodejs.org/"
 		node.Detail = fmt.Sprintf("Node %s 不在 dsh 要求范围 %s 内，可能不兼容", nodeVer, NodeRequirement)
+		node.DetailEN = fmt.Sprintf("Node %s is outside the dsh requirement %s; may be incompatible", nodeVer, NodeRequirement)
 		node.Path, node.Version = nodePath, nodeVer
 		node.Hint = "升级 Node.js 到 24.22.3+ 或 26.13.1+"
+		node.HintEN = "Upgrade Node.js to 24.22.3+ or 26.13.1+"
 	default:
-		node.Status, node.Detail = "ok", "满足 dsh 运行要求"
+		node.Status, node.Detail, node.DetailEN = "ok", "满足 dsh 运行要求", "Meets the dsh runtime requirement"
 		node.Path, node.Version = nodePath, nodeVer
 	}
 	items = append(items, node)
 
 	// Browser (Edge/Chromium for the mini browser)
-	br := EnvItem{ID: "browser", Name: "极简浏览器（Edge/Chromium）"}
+	br := EnvItem{ID: "browser", Name: "极简浏览器（Edge/Chromium）", NameEN: "Mini browser (Edge/Chromium)"}
 	if p, _, err := browser.FindBrowser(c.Cfg.Browser.Executable); err == nil {
-		br.Status, br.Detail, br.Path = "ok", "已找到", p
+		br.Status, br.Detail, br.DetailEN, br.Path = "ok", "已找到", "Found", p
 	} else {
 		br.Status, br.Detail = "missing", "未找到 Edge/Chromium，浏览器节点不可用"
-		br.Action, br.ActionLabel, br.ActionTarget = "link", "安装 Microsoft Edge", "https://www.microsoft.com/edge"
+		br.DetailEN = "Edge/Chromium not found; browser nodes unavailable"
+		br.Action, br.ActionLabel, br.ActionLabelEN, br.ActionTarget = "link", "安装 Microsoft Edge", "Install Microsoft Edge", "https://www.microsoft.com/edge"
 		br.Hint = "安装 Microsoft Edge 或 Chromium，或在 config.toml 设置 browser.executable"
+		br.HintEN = "Install Microsoft Edge or Chromium, or set browser.executable in config.toml"
 	}
 	items = append(items, br)
 
 	// Directories / permissions
-	dirs := EnvItem{ID: "dirs", Name: "数据/工作区目录权限"}
+	dirs := EnvItem{ID: "dirs", Name: "数据/工作区目录权限", NameEN: "Data/workspace directory permissions"}
 	var bad []string
 	for _, d := range []string{c.DataDir, c.Workspace,
 		filepath.Join(c.DataDir, "logs"), filepath.Join(c.DataDir, "tools"),
@@ -188,26 +201,27 @@ func (c *Core) EnvReport(ctx context.Context) []EnvItem {
 		}
 	}
 	if len(bad) == 0 {
-		dirs.Status, dirs.Detail = "ok", "data/workspace/logs/tools/knowledge 均可写"
+		dirs.Status, dirs.Detail, dirs.DetailEN = "ok", "data/workspace/logs/tools/knowledge 均可写", "data/workspace/logs/tools/knowledge are writable"
 	} else {
 		dirs.Status, dirs.Detail = "error", strings.Join(bad, "；")
-		dirs.Fixable, dirs.FixLabel = true, "尝试创建/修复目录"
-		dirs.Action, dirs.ActionLabel = "fix", dirs.FixLabel
+		dirs.Fixable, dirs.FixLabel, dirs.FixLabelEN = true, "尝试创建/修复目录", "Try creating/fixing directories"
+		dirs.Action, dirs.ActionLabel, dirs.ActionLabelEN = "fix", dirs.FixLabel, dirs.FixLabelEN
 		dirs.Hint = "检查目录权限或把 data_dir/workspace_dir 改到可写位置"
+		dirs.HintEN = "Check directory permissions or move data_dir/workspace_dir somewhere writable"
 	}
 	items = append(items, dirs)
 
 	// dsh profile (auto-generated config)
-	prof := EnvItem{ID: "dsh_profile", Name: "dsh profile 配置"}
+	prof := EnvItem{ID: "dsh_profile", Name: "dsh profile 配置", NameEN: "dsh profile config"}
 	if c.DSHPatch != "" {
 		if _, err := os.Stat(c.DSHPatch); err == nil {
-			prof.Status, prof.Detail, prof.Path = "ok", "已生成（provider/串行/协作 MCP）", c.DSHPatch
+			prof.Status, prof.Detail, prof.DetailEN, prof.Path = "ok", "已生成（provider/串行/协作 MCP）", "Generated (provider/serial/collaboration MCP)", c.DSHPatch
 		}
 	}
 	if prof.Status == "" {
-		prof.Status, prof.Detail = "missing", "profile 未生成"
-		prof.Fixable, prof.FixLabel = true, "重新生成 profile"
-		prof.Action, prof.ActionLabel = "fix", prof.FixLabel
+		prof.Status, prof.Detail, prof.DetailEN = "missing", "profile 未生成", "Profile not generated"
+		prof.Fixable, prof.FixLabel, prof.FixLabelEN = true, "重新生成 profile", "Regenerate profile"
+		prof.Action, prof.ActionLabel, prof.ActionLabelEN = "fix", prof.FixLabel, prof.FixLabelEN
 	}
 	items = append(items, prof)
 	return items

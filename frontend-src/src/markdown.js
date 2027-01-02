@@ -4,6 +4,7 @@
 // Links only allow http/https/mailto and open with noopener.
 // LaTeX via locally bundled KaTeX (trust:false), $..$ inline, $$..$$ block.
 import katex from 'katex'
+import {t,lang} from './i18n.js'
 function esc(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;')
  .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 function inline(s){
@@ -38,13 +39,13 @@ export function humanizeText(src){
   if(obj.text&&obj.text!==obj.summary)parts.push(String(obj.text))
   if(obj.next_hint)parts.push(String(obj.next_hint))
   if(Array.isArray(obj.artifacts)&&obj.artifacts.length)
-   parts.push('**产物**\n'+obj.artifacts.map(a=>'- '+(typeof a==='string'?a:(a.path||a.name||JSON.stringify(a)))).join('\n'))
+   parts.push('**'+t('产物')+'**\n'+obj.artifacts.map(a=>'- '+(typeof a==='string'?a:(a.path||a.name||JSON.stringify(a)))).join('\n'))
   parts.push('```json\n'+pretty+'\n```')
   return parts.join('\n\n')}
  return '```json\n'+pretty+'\n```'}
 const mdCache=new Map()
 export function renderMd(src){
- const key=String(src??'')
+ const key=lang.value+'\u0000'+String(src??'')
  const hit=mdCache.get(key);if(hit!==undefined)return hit
  const html=renderMdUncached(key)
  if(mdCache.size>300)mdCache.clear()
@@ -62,7 +63,7 @@ function renderMdUncached(src){
   /^\s|\s$/.test(t)?m:p+stash(t,false))
  const lines=esc(text).split(/\r?\n/),out=[]
  let list=null,code=null,codeLang='',quote=[]
- const codeBlock=(lines,lang)=>{if((lang||'').toLowerCase()==='json'){const p=prettyJsonText(lines.join('\n'));if(p!==null)lines=p.split('\n')}return `<div class="codeblock"><div class="codehead"><span>${lang||'code'}</span><button type="button" class="codecopy" title="复制代码">复制</button></div><pre><code>${lines.join('\n')}</code></pre></div>`}
+ const codeBlock=(lines,lang)=>{if((lang||'').toLowerCase()==='json'){const p=prettyJsonText(lines.join('\n'));if(p!==null)lines=p.split('\n')}return `<div class="codeblock"><div class="codehead"><span>${lang||'code'}</span><button type="button" class="codecopy" title="${t('复制代码')}">${t('复制')}</button></div><pre><code>${lines.join('\n')}</code></pre></div>`}
  const closeList=()=>{if(list){out.push(`</${list}>`);list=null}}
  const closeQuote=()=>{if(quote.length){out.push(`<blockquote>${quote.map(inline).join('<br>')}</blockquote>`);quote=[]}}
  // GFM table: header row, |---| separator (optional : alignment), body rows.

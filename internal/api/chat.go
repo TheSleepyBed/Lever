@@ -23,8 +23,10 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req) {
 		return
 	}
-	if req.IsTaskMode() {
-		out, aerr := s.chatSvc().CreateTask(req)
+	if req.IsTaskMode() && req.ConversationID == "" {
+		// Legacy stateless dispatch (no conversation to bind
+		// a proposal to).
+		out, aerr := s.chatSvc().CreateTask(r.Context(), req)
 		if aerr != nil {
 			writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 			return
@@ -32,6 +34,9 @@ func (s *Server) handleChatDispatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, out)
 		return
 	}
+	// Canonical discuss/work both run one main-agent round
+	// (Phase 3: natural plan + structured proposal, no task
+	// until the user confirms).
 	s.chatDiscuss(w, r, req)
 }
 
@@ -92,7 +97,13 @@ func (s *Server) chatDiscuss(w http.ResponseWriter, r *http.Request, req appchat
 	if stream {
 		emitFn = emit
 	}
-	payload, aerr := s.chatSvc().Discuss(r.Context(), req, emitFn)
+	var payload map[string]any
+	var aerr *appchat.Error
+	if req.IsTaskMode() {
+		payload, aerr = s.chatSvc().ProposeTask(r.Context(), req, emitFn)
+	} else {
+		payload, aerr = s.chatSvc().Discuss(r.Context(), req, emitFn)
+	}
 	if aerr != nil {
 		if stream {
 			emit(map[string]any{"type": "error",
@@ -172,4 +183,154 @@ func (s *Server) handleChatFile(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+safeName+`"`)
 	}
 	http.ServeContent(w, r, name, st.ModTime(), f)
+}
+
+// ---- canonical conversation history (Phase 1) ----
+// HTTP framing only; use cases live in internal/app/chat.
+
+func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
+	out, aerr := s.chatSvc().ListConversations(r.Context())
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
+	var req appchat.ConversationRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	out, aerr := s.chatSvc().CreateConversation(r.Context(), req)
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusCreated, out)
+}
+
+func (s *Server) handleImportConversations(w http.ResponseWriter, r *http.Request) {
+	var req appchat.ImportRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	out, aerr := s.chatSvc().ImportLegacy(r.Context(), req)
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
+	out, aerr := s.chatSvc().GetConversation(r.Context(), r.PathValue("id"))
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handlePatchConversation(w http.ResponseWriter, r *http.Request) {
+	var req appchat.ConversationPatch
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	out, aerr := s.chatSvc().PatchConversation(r.Context(), r.PathValue("id"), req)
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	out, aerr := s.chatSvc().DeleteConversation(r.Context(), r.PathValue("id"))
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// Phase state machine handlers (Phase 2): decode + delegate;
+// all guards live in app/chat + the conversation domain.
+func (s *Server) handleConversationPhase(w http.ResponseWriter, r *http.Request) {
+	var req appchat.PhaseTransitionRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	out, aerr := s.chatSvc().TransitionPhase(r.Context(), r.PathValue("id"), req)
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCancelProposal(w http.ResponseWriter, r *http.Request) {
+	out, aerr := s.chatSvc().CancelProposal(r.Context(), r.PathValue("id"))
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCancelConversationTask(w http.ResponseWriter, r *http.Request) {
+	out, aerr := s.chatSvc().CancelActiveTask(r.Context(), r.PathValue("id"))
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// Execution proposal handlers (Phase 3): decode + delegate.
+// All validation (id/conversation/version/status/expiry/
+// binding, idempotency, one-winner claim) lives in app/chat
+// + the conversation domain/store. Owner session only: the
+// agent-token allowlist does not include /api/chat, so a
+// sub-agent can never confirm its own proposal.
+func (s *Server) handleConfirmProposal(w http.ResponseWriter, r *http.Request) {
+	var req appchat.ConfirmProposalRequest
+	if r.ContentLength > 0 && !decodeBody(w, r, &req) {
+		return
+	}
+	out, aerr := s.chatSvc().ConfirmProposal(r.Context(),
+		r.PathValue("id"), r.PathValue("proposalId"), req)
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
+	var req appchat.ConfirmProposalRequest
+	if r.ContentLength > 0 && !decodeBody(w, r, &req) {
+		return
+	}
+	out, aerr := s.chatSvc().RejectProposal(r.Context(),
+		r.PathValue("id"), r.PathValue("proposalId"), req)
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCancelProposalVersion(w http.ResponseWriter, r *http.Request) {
+	var req appchat.ConfirmProposalRequest
+	if r.ContentLength > 0 && !decodeBody(w, r, &req) {
+		return
+	}
+	out, aerr := s.chatSvc().CancelProposalVersion(r.Context(),
+		r.PathValue("id"), r.PathValue("proposalId"), req)
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }

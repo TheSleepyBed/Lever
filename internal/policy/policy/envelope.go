@@ -23,6 +23,7 @@ var statusAliases = map[string]string{
 	"error": "failed", "fail": "failed", "failed": "failed",
 	"failure": "failed", "err": "failed",
 	"partial": "partial", "partially_done": "partial", "incomplete": "partial",
+	"partial_success": "partial", "partially_completed": "partial",
 	"awaiting_approval": "needs_approval", "need_approval": "needs_approval",
 	"needs_approval": "needs_approval", "pending_approval": "needs_approval",
 	"approval_required": "needs_approval",
@@ -70,6 +71,22 @@ func ParseEnvelope(raw string) (*kernel.Envelope, error) {
 		Data:      map[string]any{},
 	}
 	env.Summary = truncateRunes(asString(lower["summary"]), MaxSummaryRunes)
+	// Phase 4 structured result fields (aliases included).
+	env.Body = asString(lower["body"])
+	if env.Body == "" {
+		env.Body = asString(lower["report"])
+	}
+	env.Findings = asStringSlice(lower["findings"])
+	env.ChangedFiles = asStringSlice(lower["changed_files"])
+	if len(env.ChangedFiles) == 0 {
+		env.ChangedFiles = asStringSlice(lower["files_changed"])
+	}
+	env.Tests = asStringSlice(lower["tests"])
+	if len(env.Tests) == 0 {
+		env.Tests = asStringSlice(lower["test_results"])
+	}
+	env.Unresolved = asStringSlice(lower["unresolved"])
+	env.Errors = asStringSlice(lower["errors"])
 	env.NextHint = asString(lower["next_hint"])
 	if env.NextHint == "" {
 		env.NextHint = asString(lower["nexthint"])
@@ -91,7 +108,9 @@ func ParseEnvelope(raw string) (*kernel.Envelope, error) {
 	// fields into Data so bindings like {{node.data.moves}} work.
 	for k, raw := range lower {
 		switch k {
-		case "status", "summary", "data", "artifacts", "next_hint", "nexthint", "error":
+		case "status", "summary", "data", "artifacts", "next_hint", "nexthint", "error",
+			"body", "report", "findings", "changed_files", "files_changed",
+			"tests", "test_results", "unresolved", "errors":
 			continue
 		}
 		if _, exists := env.Data[k]; exists {
@@ -137,6 +156,12 @@ func ParseEnvelope(raw string) (*kernel.Envelope, error) {
 	}
 	if env.Status == "ok" {
 		env.Error = nil // an ok envelope carrying a stale error is normalized
+	}
+	// Redact + cap structured fields before anyone persists
+	// or renders them (Phase 4).
+	env.Normalize()
+	if len([]rune(env.Summary)) > MaxSummaryRunes {
+		env.Summary = truncateRunes(env.Summary, MaxSummaryRunes)
 	}
 	return env, nil
 }

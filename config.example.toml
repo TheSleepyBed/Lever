@@ -1,5 +1,8 @@
 # Lever 配置示例：复制为 config.toml 后修改。所有默认值与代码
 # internal/config 的 Default() 一致（唯一真相源）；未知键/段会报错（fail-closed）。
+# config.toml 是全部非密钥设置的唯一事实源：设置页直接读写本文件
+# （保留注释、原子写、保存前校验）。密钥本身不在本文件：设置页密码框
+# 填入后存 data/secrets.json（0600）；*_env 键只写环境变量名作兜底来源。
 # 顶层键必须写在任何 [section] 之前
 data_dir = "data"
 workspace_dir = "workspace"
@@ -11,6 +14,7 @@ name = ""
 request_timeout_ms = 0 # 0 = no deadline, generate until done
 max_input_tokens = 8192
 max_output_tokens = 0 # 0 = unlimited (omit max_tokens); set >0 only to cap
+temperature = -1.0 # -1 = 服务端默认，0~2
 
 [dsh]
 # DeepSeek Harness（子 agent 执行体，固定版 0.3.0-rc.5）
@@ -19,11 +23,20 @@ version = "0.3.0-rc.5" # 固定验证版，改成其他版本会拒绝启动
 home = "" # DSH_HOME，空=<data_dir>/dsh-home
 profile = "acp"
 provider = "strata" # 写入 cordis.patch.yml 的 provider id
-api_key_env = "STRATA_API_KEY" # 只写环境变量名，绝不写 key 本身
+api_key_env = "STRATA_API_KEY" # 只写环境变量名；key 本身在设置页密码框填（模型 API Key，同步给 dsh）
 context_window = 131072
 collab_command = "" # 协作 MCP 命令，空=本二进制 collab-mcp 模式
 auto_start = true # 启动时自动拉起（设置页开关可改，持久化）
 max_restarts = 3 # 崩溃有限重启次数（退避 2/4/8…秒）
+declined_download = false # 已拒绝下载 dsh（直连模式）
+# 上下文压缩（dsh compaction-basic + tool-result-pruner，写入 cordis.patch.yml）
+compaction_threshold_ratio = 0.75 # 上下文用到窗口此比例时压缩
+compaction_headroom_tokens = 16384 # 131072 窗口下的预留，随 context_window 缩放
+compaction_retain_ratio = 0.16 # 压缩后原文保留的最近对话比例
+compaction_max_tokens = 4096 # 摘要上限（131072 窗口下的值，随窗口缩放）
+pruner_threshold_chars = 8192 # 工具结果裁剪阈值（字符）
+pruner_head_chars = 4096
+pruner_tail_chars = 1024
 # 缺失时首跑向导会询问是否下载固定版到 data/tools/dsh（校验 sha512）；
 # 拒绝则降级直连模式。环境检测页可随时检测/补全/再装。
 
@@ -40,7 +53,7 @@ vps_url = ""
 timeout_ms = 10000
 retries = 1
 max_results = 10
-# env var NAMES only (never the secret itself)
+# *_env 只写环境变量名；key/密码本身在设置页密码框填
 api_key_env = "SEARXNG_API_KEY"
 username = ""
 password_env = "SEARXNG_PASSWORD"
@@ -52,20 +65,33 @@ shell_kind = "none"
 shell_enabled = false
 
 [browser]
+# agent 浏览器是独立 MCP 模块，默认内置开启；关后 browser_* 工具不注册
+enabled = true
+# playwright = Lifecycle Manager（推荐）；cdp = 旧手写 CDP 回退。Worker 随包内嵌，首次启动解压到 data/browser-worker
+runtime = "playwright"
+node_path = "" # 空 = 自动查找 Node.js（Worker 需要）
+kernel = "auto" # auto|edge|chrome|chromium；executable 非空时以路径为准
 executable = ""
-headless = false
+# 默认 true：agent 无头运行不开窗口；人工接管（handoff）确认时自动切有头窗口。改 false = 每次都开真窗口
+headless = true
 idle_timeout_ms = 300000
 profile_dir = ""
 download_dir = ""
 # 允许解析到私网地址的精确 host[:port]（逗号分隔，空=全部拦截）
 # 也可在 Web UI「设置 → 极简浏览器」改（持久化、立即生效，保存后以 UI 为准）
+# fetch 节点与浏览器共用这组网络设置（allow_private_hosts/allow_fake_ip/proxy_url）
 allow_private_hosts = ""
-# 放行 Clash/Surge fake-IP DNS（198.18.0.0/15，默认 true；真私网仍拦截）
+# 放行 Clash/Surge fake-IP DNS 解析的公网域名（198.18.0.0/15，默认 true；
+# 真私网、hosts 把域名钉到 127.0.0.1 仍拦截，需精确加入上面的放行名单）
 allow_fake_ip = true
 # 容器/root 环境才开（Chrome 沙箱起不来时）
 no_sandbox = false
-# 浏览器代理（空=直连），如 http://127.0.0.1:7890
+# 代理（空=直连），如 http://127.0.0.1:7890；带认证 http://user:pass@host:port
+# （支持 http/https/socks4/socks5；凭据经 CDP 应答，不进浏览器进程参数）；浏览器与 fetch 共用
 proxy_url = ""
+# fetch 的 TLS 校验默认开启（系统证书池）。本地代理/加速器做 TLS 拦截时，
+# 优先把其 CA 装入系统池；或启动前设环境变量 LEVER_FETCH_EXTRA_CA=<CA PEM 路径>。
+# LEVER_FETCH_INSECURE_TLS=1 可关校验（显式开启、启动日志警告，中间人可篡改内容，不推荐）。
 # 额外 Chromium 启动参数（分号分隔），一般留空
 extra_args = ""
 
@@ -74,7 +100,7 @@ extra_args = ""
 # OpenAI 兼容 /embeddings 向量召回并与 BM25 融合。只填一个会报错（fail-closed）。
 embedding_base_url = ""
 embedding_model = ""
-# env var NAME only (never the secret itself)
+# *_env 只写环境变量名；key 本身在设置页密码框填
 embedding_api_key_env = "EMBEDDING_API_KEY"
 
 [notify]
@@ -109,8 +135,22 @@ heartbeat_ms = 10000
 task_timeout_ms = 0 # 0=不限
 max_queue_depth = 256
 tool_call_timeout_ms = 600000 # 协作 MCP toolCallTimeoutMs
+commit_gate = "corroborate" # corroborate=commit高且可用内存也低才暂停(默认) strict=commit高即暂停 off=不看commit
+warning_avail_pct = 8.0 # 可用内存警告线%（只警告）
+danger_avail_pct = 1.0 # 可用内存危险线%（低于则暂停派发）
 
 [security]
 default_deny = true
 allow_lan = false
 allow_remote = false
+
+[permissions]
+mode = "approval" # readonly|approval|full（与 approval 等级是两套机制）
+whitelist = "" # 始终允许规则 action|path 以 ; 分隔（设置页维护）
+
+[interface]
+language = "zh" # zh|en
+theme = "light" # light|dark
+font = "default" # default|pixel
+font_size = 14 # 12~18
+dock_scale = 1.3 # 0.7~2.0

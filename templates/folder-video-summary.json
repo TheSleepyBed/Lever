@@ -14,7 +14,7 @@
  "name": "文件夹视频逐个总结",
  "nodes": [
   {
-   "goal": "遍历文件夹，列出全部文件",
+   "goal": "Walk the folder and list all files",
    "id": "list_videos",
    "inputs": {
     "path": "{{param.folder}}"
@@ -45,12 +45,12 @@
      "nodes": [
       {
        "config": {
-        "objective": "只看这一个视频，不要处理其他文件：{{_item}}（本轮第 {{iteration}} 个，路径相对工作区根目录，你的会话 cwd 就是工作区）。用 video-understanding 技能看它（抽帧+转写，选一个预设跑完，清理缓存）；会话里没有这个技能时，用 ffprobe/ffmpeg 做只读抽帧与音轨转写代替；两者都不可用、或文件打不开，就在信封里明确失败并说明缺什么，不要凭文件名编造内容。只读操作：不修改、不移动、不删除任何文件，不联网，不再派发子任务。回答用户的问题：{{param.question}}。summary 控制在 800 字以内，按这个结构写：文件名与时长 / 一句话总结 / 内容要点（带时间点）/ 关键画面与原话 / 不确定或没看清的地方。",
+        "objective": "Watch only this one video; do not process any other file: {{_item}} (item {{iteration}} this round; the path is relative to the workspace root and your session cwd is the workspace). Watch it with the video-understanding skill (frame extraction + transcription, pick one preset and run it through, clean the cache); if that skill is not in the session, use ffprobe/ffmpeg for read-only frame extraction and audio transcription instead; if neither is available or the file will not open, fail explicitly in the envelope and say what is missing — never fabricate content from the file name. Read-only: do not modify, move or delete any file, no network, no further subtasks. Answer the user's question: {{param.question}}. Keep summary within 800 characters, structured as: file name and duration / one-sentence summary / content points (with timestamps) / key frames and verbatim quotes / anything uncertain or unclear. Write the summary in the language of the user's question.",
         "role": "analyst"
        },
-       "goal": "看完这一个视频并总结：{{_item}}",
+       "goal": "Watch this one video and summarise it: {{_item}}",
        "id": "watch_one",
-       "objective": "只看这一个视频，不要处理其他文件：{{_item}}（本轮第 {{iteration}} 个，路径相对工作区根目录，你的会话 cwd 就是工作区）。用 video-understanding 技能看它（抽帧+转写，选一个预设跑完，清理缓存）；会话里没有这个技能时，用 ffprobe/ffmpeg 做只读抽帧与音轨转写代替；两者都不可用、或文件打不开，就在信封里明确失败并说明缺什么，不要凭文件名编造内容。只读操作：不修改、不移动、不删除任何文件，不联网，不再派发子任务。回答用户的问题：{{param.question}}。summary 控制在 800 字以内，按这个结构写：文件名与时长 / 一句话总结 / 内容要点（带时间点）/ 关键画面与原话 / 不确定或没看清的地方。",
+       "objective": "Watch only this one video; do not process any other file: {{_item}} (item {{iteration}} this round; the path is relative to the workspace root and your session cwd is the workspace). Watch it with the video-understanding skill (frame extraction + transcription, pick one preset and run it through, clean the cache); if that skill is not in the session, use ffprobe/ffmpeg for read-only frame extraction and audio transcription instead; if neither is available or the file will not open, fail explicitly in the envelope and say what is missing — never fabricate content from the file name. Read-only: do not modify, move or delete any file, no network, no further subtasks. Answer the user's question: {{param.question}}. Keep summary within 800 characters, structured as: file name and duration / one-sentence summary / content points (with timestamps) / key frames and verbatim quotes / anything uncertain or unclear. Write the summary in the language of the user's question.",
        "preset": "dispatch",
        "role": "analyst",
        "side_effect": "read_only",
@@ -63,7 +63,7 @@
    "depends_on": [
     "list_videos"
    ],
-   "goal": "每个视频派一个一次性子 agent 看完并总结（串行，互不知情）",
+   "goal": "Dispatch one disposable sub-agent per video to watch and summarise it (serial, mutually unaware)",
    "id": "each_video",
    "inputs": {
     "items": "{{list_videos.data.entries}}"
@@ -77,7 +77,7 @@
    "depends_on": [
     "each_video"
    ],
-   "goal": "汇总每个视频的子 agent 总结，写成一份报告（保留每个视频的小节与时间点，失败的视频单列并说明原因，不要补编）",
+   "goal": "Combine every video's sub-agent summary into one report (keep each video's section and timestamps; list failed videos separately with the reason; do not invent content)",
    "id": "summarize_all",
    "inputs": {
     "per_video": "{{each_video.data.summaries}}",
@@ -92,7 +92,7 @@
    "depends_on": [
     "summarize_all"
    ],
-   "goal": "确认汇总报告后保存",
+   "goal": "Confirm the summary report, then save",
    "id": "approve_save",
    "preset": "approve",
    "type": "approval"
@@ -101,7 +101,7 @@
    "depends_on": [
     "approve_save"
    ],
-   "goal": "保存视频汇总报告",
+   "goal": "Save the video summary report",
    "id": "save_report",
    "inputs": {
     "content": "{{summarize_all.output}}",

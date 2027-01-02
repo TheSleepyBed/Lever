@@ -10,6 +10,7 @@ import (
 	"context"
 
 	"lever/internal/infrastructure/errcode"
+	"lever/internal/kernel"
 )
 
 // Capabilities declares what a kernel can do, so callers degrade
@@ -47,6 +48,28 @@ type Result struct {
 	Reasoning  string
 	StopReason string
 	Usage      Usage
+	// ToolCalls is the structured tool-activity record
+	// (names only; arguments stay inside the kernel session),
+	// kept apart from Text/Reasoning (Phase 4).
+	ToolCalls []kernel.ToolCall
+}
+
+// Response projects the kernel result onto the unified
+// layered ModelResponse: content / reasoning / tool calls /
+// metadata separate, raw never synthesised.
+func (r *Result) Response() kernel.ModelResponse {
+	if r == nil {
+		return kernel.ModelResponse{Status: kernel.EnvelopeFailed}
+	}
+	resp := kernel.ModelResponse{
+		Content: r.Text, Reasoning: r.Reasoning, ToolCalls: r.ToolCalls,
+		Metadata: kernel.ResponseMetadata{
+			FinishReason: r.StopReason, SessionID: r.SessionID,
+			PromptTokens:     int(r.Usage.InputTokens),
+			CompletionTokens: int(r.Usage.OutputTokens),
+		},
+	}
+	return *resp.Normalize()
 }
 
 // Error is the kernel-neutral failure shape. Code is stable and
@@ -129,16 +152,21 @@ type RuntimeStatus struct {
 
 // EnvItem is one environment-check row (kernel-neutral shape).
 type EnvItem struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Status       string `json:"status"` // ok | warn | missing | error
-	Detail       string `json:"detail"`
-	Path         string `json:"path,omitempty"`
-	Version      string `json:"version,omitempty"`
-	Fixable      bool   `json:"fixable"`
-	FixLabel     string `json:"fix_label,omitempty"`
-	Hint         string `json:"hint,omitempty"`
-	Action       string `json:"action,omitempty"`
-	ActionLabel  string `json:"action_label,omitempty"`
-	ActionTarget string `json:"action_target,omitempty"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	NameEN        string `json:"name_en,omitempty"`
+	Status        string `json:"status"` // ok | warn | missing | error
+	Detail        string `json:"detail"`
+	DetailEN      string `json:"detail_en,omitempty"`
+	Path          string `json:"path,omitempty"`
+	Version       string `json:"version,omitempty"`
+	Fixable       bool   `json:"fixable"`
+	FixLabel      string `json:"fix_label,omitempty"`
+	FixLabelEN    string `json:"fix_label_en,omitempty"`
+	Hint          string `json:"hint,omitempty"`
+	HintEN        string `json:"hint_en,omitempty"`
+	Action        string `json:"action,omitempty"`
+	ActionLabel   string `json:"action_label,omitempty"`
+	ActionLabelEN string `json:"action_label_en,omitempty"`
+	ActionTarget  string `json:"action_target,omitempty"`
 }

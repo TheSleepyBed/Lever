@@ -98,7 +98,7 @@ func Open(dir string, indexer Indexer) (*Store, error) {
 		var de *jsonstore.DecodeError
 		if errors.As(err, &de) {
 			kept := atomicfile.PreserveCorrupt(filepath.Join(dir, "candidates.json"))
-			return nil, fmt.Errorf("knowledge: candidates.json 损坏（%v），已保留为 %s，未清空；修复或删除该文件后重试", de.Err, kept)
+			return nil, fmt.Errorf("knowledge: candidates.json is corrupted (%v); kept as %s, not cleared — fix or delete that file and retry", de.Err, kept)
 		}
 		return nil, fmt.Errorf("knowledge: read candidates.json: %w", err)
 	}

@@ -101,6 +101,11 @@ func Gate(dec PolicyDecision, opts GateOptions) (policy.Verdict, string) {
 	return policy.Gate(dec, opts)
 }
 
+// GateModel is Gate with the English model-facing reason.
+func GateModel(dec PolicyDecision, opts GateOptions) (policy.Verdict, string) {
+	return policy.GateModel(dec, opts)
+}
+
 // ParseModelEnvelope extracts the result envelope from model text.
 func ParseModelEnvelope(raw string) (*kernel.Envelope, error) {
 	return policy.ParseEnvelope(raw)

@@ -175,8 +175,18 @@ func IsContextTooLong(err error) bool {
 		return false
 	}
 	var he *httpStatusError
-	if errors.As(err, &he) && he.code == http.StatusRequestEntityTooLarge {
-		return true
+	if errors.As(err, &he) {
+		if he.code == http.StatusRequestEntityTooLarge {
+			return true
+		}
+		// The upstream body is internal classification input
+		// only; it no longer appears in Error() text.
+		body := strings.ToLower(he.body)
+		for _, frag := range contextTooLongFragments {
+			if strings.Contains(body, frag) {
+				return true
+			}
+		}
 	}
 	msg := strings.ToLower(err.Error())
 	for _, frag := range contextTooLongFragments {

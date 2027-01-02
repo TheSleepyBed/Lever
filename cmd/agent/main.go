@@ -33,6 +33,7 @@ import (
 
 	"lever/internal/agent/daemon"
 	appauth "lever/internal/app/auth"
+	appsettings "lever/internal/app/settings"
 	apptasks "lever/internal/app/tasks"
 	"lever/internal/compose"
 	"lever/internal/infrastructure/approvalstore"
@@ -40,6 +41,7 @@ import (
 	"lever/internal/infrastructure/database"
 	"lever/internal/infrastructure/env"
 	"lever/internal/infrastructure/instancelock"
+	"lever/internal/infrastructure/secrets"
 	"lever/internal/infrastructure/state"
 	"lever/internal/infrastructure/storage"
 	"lever/internal/infrastructure/version"
@@ -114,6 +116,9 @@ func run() error {
 	if cfg == nil {
 		cfg = config.Default()
 	}
+	if abs, aerr := absDir(*configPath); aerr == nil {
+		cfg.SourcePath = abs
+	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
@@ -156,6 +161,35 @@ func run() error {
 		return consoleSetPassword(dataDir)
 	}
 
+	// Settings unification (A1) migration: fold legacy
+	// model/browser/permissions/dsh JSON stores into
+	// config.toml + secrets.json once, then delete them.
+	// Runs before any consumer reads settings; failure is
+	// fatal rather than silently dropping user settings.
+	absConfigEarly, err := absDir(*configPath)
+	if err != nil {
+		return err
+	}
+	migrator := &appsettings.Service{
+		DataDir: dataDir,
+		Config:  compose.SettingsConfigStore{Path: absConfigEarly},
+		Secrets: secrets.New(dataDir),
+	}
+	if migrated, merr := migrator.MigrateLegacy(dataDir); merr != nil {
+		return fmt.Errorf("migrate legacy settings: %w", merr)
+	} else if len(migrated) > 0 {
+		fmt.Fprintf(os.Stderr, "旧设置已迁移到 config.toml（%s），旧 JSON 文件已删除。\n",
+			strings.Join(migrated, ", "))
+		// Reload so migrated values drive this very startup.
+		if cfg, err = config.Load(*configPath); err != nil {
+			return fmt.Errorf("reload config after migration: %w", err)
+		}
+		cfg.SourcePath = absConfigEarly
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("invalid config after migration: %w", err)
+		}
+	}
+
 	log, err := obs.NewLogger(filepath.Join(dataDir, "agent.log"), 5<<20, 3)
 	if err != nil {
 		return fmt.Errorf("open log: %w", err)
@@ -186,35 +220,35 @@ func run() error {
 		fmt.Fprintf(os.Stderr, "警告：%d 个节点在上次退出时处于 running，已转为 unknown，需人工核对后处理。\n", n)
 	}
 
-	// Model settings: config.toml is the seed, Web-UI-saved settings
-	// (dataDir/model-settings.json, 0600) override it and hot-swap
-	// thereafter without restart.
-	seed := provider.Settings{
+	// Model settings: config.toml [model] is the single source
+	// of truth; the API key resolves stored-secret-first
+	// (data/secrets.json, settings-page password box),
+	// OPENAI_API_KEY env as fallback.
+	secretStore := secrets.New(dataDir)
+	modelKey := ""
+	if v, set, serr := secretStore.Get("model_api_key"); serr == nil && set {
+		modelKey = v
+	} else if serr != nil {
+		return fmt.Errorf("load secrets: %w", serr)
+	}
+	if modelKey == "" {
+		modelKey = env.Get(env.OpenAIAPIKey)
+	}
+	// dsh reads its key from the env var named by
+	// dsh.api_key_env; inject the stored key so sub-agents use
+	// the same credential the settings page saved.
+	if modelKey != "" && cfg.DSH.APIKeyEnv != "" {
+		_ = os.Setenv(cfg.DSH.APIKeyEnv, modelKey)
+	}
+	modelSettings := provider.Settings{
 		BaseURL:          cfg.Model.BaseURL,
 		Model:            cfg.Model.Name,
-		APIKey:           env.Get(env.OpenAIAPIKey),
-		Temperature:      -1,
+		APIKey:           modelKey,
+		Temperature:      cfg.Model.Temperature,
 		MaxInputTokens:   cfg.Model.MaxInputTokens,
 		MaxOutputTokens:  cfg.Model.MaxOutputTokens,
 		RequestTimeoutMs: cfg.Model.RequestTimeoutMs,
 	}
-	// RequestTimeoutMs 0 = no deadline (generate until done).
-	modelSettings, persisted, err := provider.LoadSettings(dataDir, seed)
-	if err != nil {
-		return fmt.Errorf("load model settings: %w", err)
-	}
-	if persisted {
-		log.Info("model_settings_loaded", "source", provider.SettingsFileName,
-			"base_url", modelSettings.BaseURL, "model", modelSettings.Model,
-			"api_key_set", modelSettings.APIKey != "")
-	}
-	// Persisted Web-UI settings must also drive the dsh profile +
-	// ACP model selection. Without this, cfg.Model.Name stayed at
-	// the config.toml seed (often empty), ACP skipped
-	// set_config_option, and dsh fell back to its builtin
-	// deepseek-official route ("llm-deepseek: no API key").
-	cfg.Model.BaseURL = modelSettings.BaseURL
-	cfg.Model.Name = modelSettings.Model
 	llm := provider.NewWithSettings(modelSettings, log, metrics)
 	// P0 core: storage (all tables), global FIFO queue + unique
 	// model lease, task state machine, dsh ACP executor. The
@@ -263,6 +297,10 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Clear any per-task identity file a crashed predecessor
+	// left behind (daemon entry only: the collab-mcp child may
+	// start mid-task and must not erase the live identity).
+	env.ClearAgentIdentity(dataDir, "")
 	go app.Run(ctx)
 	// Auto-launch DeepSeek Harness (supervisor: health check,
 	// bounded crash restart, graceful stop on shutdown).
@@ -418,6 +456,7 @@ func runCollabMCP(args []string) error {
 	defer stop()
 	go core.Run(ctx)
 	srv := collaboration.New(&apptasks.Service{Tasks: core.Tasks})
+	srv.IdentityFile = filepath.Join(dataDir, env.AgentIdentityFile)
 	srv.Browser = collaboration.NewBrowserClient(cfg.UI.Listen, dataDir)
 	return srv.Serve(ctx, os.Stdin, os.Stdout)
 }

@@ -69,7 +69,7 @@ func (e *NodeExecutor) Execute(ctx context.Context, wf *workflow.WorkflowRun, n 
 	}
 	resolvedInputs, unresolved := nodekit.ResolveBindingsChecked(n.Inputs, upstream)
 	if len(unresolved) > 0 {
-		msg := "输入绑定无法解析（上游节点未产出或字段不存在）：" + strings.Join(unresolved, ", ")
+		msg := "Input bindings cannot be resolved (upstream node produced nothing or the field does not exist): " + strings.Join(unresolved, ", ")
 		return &kernel.Envelope{Status: kernel.EnvelopeFailed, Summary: msg,
 			Artifacts: []string{}, Data: map[string]any{},
 			Error: &kernel.ErrInfo{Code: errcode.BindingUnresolved, Message: msg}}, nil
@@ -99,11 +99,12 @@ func (e *NodeExecutor) Execute(ctx context.Context, wf *workflow.WorkflowRun, n 
 		}
 	}
 	verdict, gateReason := nodekit.Gate(dec, gateOpts)
+	_, gateReasonModel := nodekit.GateModel(dec, gateOpts)
 	if verdict == nodekit.VerdictDeny {
 		return &kernel.Envelope{Status: kernel.EnvelopeFailed,
-			Summary:   "权限拒绝：" + dec.Reason,
+			Summary:   "Permission denied: " + dec.ModelReason(),
 			Artifacts: []string{}, Data: map[string]any{},
-			Error: &kernel.ErrInfo{Code: errcode.PolicyDenied, Message: dec.Reason}}, nil
+			Error: &kernel.ErrInfo{Code: errcode.PolicyDenied, Message: dec.ModelReason()}}, nil
 	}
 	if verdict == nodekit.VerdictNeedApproval {
 		if a.Approvals != nil {
@@ -154,14 +155,14 @@ func (e *NodeExecutor) Execute(ctx context.Context, wf *workflow.WorkflowRun, n 
 		}
 		a.NotifyApprovalCard(gateReason, wf.ID)
 		return &kernel.Envelope{Status: kernel.EnvelopeNeedsApproval,
-			Summary: "等待人工审批：" + gateReason, Artifacts: []string{},
+			Summary: "Waiting for human approval: " + gateReasonModel, Artifacts: []string{},
 			Data:     map[string]any{"level": dec.Level.String()},
-			NextHint: "在审批中心批准或拒绝"}, nil
+			NextHint: "Approve or reject in the approval centre"}, nil
 	}
 	handler, ok := a.InnerExecutor().Handlers[workflow.NodeType(n.Type)]
 	if !ok {
 		return &kernel.Envelope{Status: kernel.EnvelopeFailed,
-			Summary: "无 handler 的节点类型：" + string(n.Type), Artifacts: []string{},
+			Summary: "Node type has no handler: " + string(n.Type), Artifacts: []string{},
 			Data: map[string]any{}, Error: &kernel.ErrInfo{Code: errcode.NoHandler, Message: string(n.Type)}}, nil
 	}
 	inputs := resolvedInputs

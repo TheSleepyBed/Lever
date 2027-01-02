@@ -3,8 +3,8 @@
 #
 # Usage:
 #   scripts/package.sh <version> [output-dir] [platform]
-#   scripts/package.sh v0.40                 # both packages into ./dist
-#   scripts/package.sh v0.40 /tmp/out linux  # one package, for testing
+#   scripts/package.sh v0.41                 # both packages into ./dist
+#   scripts/package.sh v0.41 /tmp/out linux  # one package, for testing
 #
 # Produces lever-windows-<version>.zip and/or lever-linux-<version>.zip,
 # each with a single top-level Lever/ folder containing the full source
@@ -13,7 +13,8 @@
 # Hard exclusions (never ship): data/ (setup-code, state.db, logs),
 # frontend-src/node_modules/, screenshots*/, .git/, .gocache/, .gopath/,
 # workspace/, config.toml, .env files, *.log, *.zip, the other
-# platform's binary. After staging, the script asserts none of these
+# platform's binary, docs/fixes/ and docs/reviews/ (process records),
+# tests/ and test files (*_test.go, *.test.*). After staging, the script asserts none of these
 # slipped in and aborts (deleting the partial zip) if any did. It then
 # lists the finished zip and re-checks the entry list the same way.
 # LEVER_EXCLUDE_HANDOVER=1 additionally drops HANDOVER.md (personal
@@ -27,7 +28,7 @@ PLATFORM="${3:-all}"
 
 case "$VERSION" in
   v[0-9]*.[0-9]*|v[0-9]*.[0-9]*.[0-9]*) ;;
-  *) echo "usage: $0 <version like v0.40> [output-dir] [all|windows|linux]" >&2; exit 2 ;;
+  *) echo "usage: $0 <version like v0.41> [output-dir] [all|windows|linux]" >&2; exit 2 ;;
 esac
 case "$PLATFORM" in
   all|windows|linux) ;;
@@ -104,10 +105,16 @@ assert_clean() {
       -o -name .gocache -o -name .gopath -o -name workspace \
       -o -name setup-code.txt -o -name 'state.db*' -o -name config.toml \
       -o -name .env -o -name '*.log' -o -name '*.zip' \
+      -o -name '*_test.go' -o -name '*.test.*' \
     \) -print)
   # data/ is forbidden at the package root (runtime secrets live there).
   if [ -e "$dir/data" ]; then bad="$bad
 $dir/data"; fi
+  # Process records and tests never ship.
+  for d in docs/fixes docs/reviews tests; do
+    if [ -e "$dir/$d" ]; then bad="$bad
+$dir/$d"; fi
+  done
   if [ "${LEVER_EXCLUDE_HANDOVER:-}" = "1" ] && [ -e "$dir/HANDOVER.md" ]; then
     bad="$bad
 $dir/HANDOVER.md"
@@ -139,6 +146,10 @@ package_one() {
       --exclude='./frontend-src/node_modules/*' \
       --exclude='./screenshots*' --exclude='./screenshots*/*' \
       --exclude='./docs/screenshots*' --exclude='./docs/screenshots*/*' \
+      --exclude='./docs/fixes' --exclude='./docs/fixes/*' \
+      --exclude='./docs/reviews' --exclude='./docs/reviews/*' \
+      --exclude='./tests' --exclude='./tests/*' \
+      --exclude='*_test.go' --exclude='*.test.*' \
       --exclude='./.git' --exclude='./.git/*' \
       --exclude='./.gocache' --exclude='./.gocache/*' \
       --exclude='./.gopath' --exclude='./.gopath/*' \
@@ -184,7 +195,7 @@ PYEOF
   fi
   count=$(printf '%s\n' "$listing" | grep -c .)
   bad=$(printf '%s\n' "$listing" | grep -E \
-    '(^|/)(node_modules|screenshots[^/]*|\.git|\.gocache|\.gopath|workspace)/|(^|/)(setup-code\.txt|state\.db[^/]*|config\.toml|\.env)$|\.(log|zip)$|^Lever/data/|^Lever/'"$other"'$' \
+    '(^|/)(node_modules|screenshots[^/]*|\.git|\.gocache|\.gopath|workspace)/|(^|/)(setup-code\.txt|state\.db[^/]*|config\.toml|\.env)$|\.(log|zip)$|_test\.go$|\.test\.[^/]*$|^Lever/(data|tests)/|^Lever/docs/(fixes|reviews)/|^Lever/'"$other"'$' \
     || true)
   if [ -n "$bad" ]; then
     echo "ASSERT FAIL: forbidden entries in $zipname:" >&2

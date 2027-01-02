@@ -11,7 +11,8 @@
 # Hard exclusions (never ship): data/ (setup-code, state.db, logs),
 # frontend-src/node_modules/, screenshots*/, .git/, .gocache/, .gopath/,
 # workspace/, config.toml, .env files, *.log, *.zip, the other
-# platform's binary. The script asserts none of these slipped in and
+# platform's binary, docs/fixes/ and docs/reviews/ (process records),
+# tests/ and test files (*_test.go, *.test.*). The script asserts none of these slipped in and
 # aborts (deleting the partial zip) if any did, then lists the finished
 # zip and re-checks the entry list the same way.
 param(
@@ -72,7 +73,10 @@ foreach ($t in $targets) {
 function Test-Excluded([string]$rel, [string]$otherBin) {
     if ($rel -eq $otherBin) { return $true }
     if ($ExcludeHandover -and $rel -eq "HANDOVER.md") { return $true }
-    if ($rel -match '^(data|screenshots[^/]*|\.git|\.gocache|\.gopath|workspace|dist|dist-packages|tmp)/') { return $true }
+    if ($rel -match '^(data|tests|screenshots[^/]*|\.git|\.gocache|\.gopath|workspace|dist|dist-packages|tmp)/') { return $true }
+    if ($rel -match '^docs/(fixes|reviews)/') { return $true }
+    if ($rel -match '_test\.go$') { return $true }
+    if ($rel -match '\.test\.[^/]*$') { return $true }
     if ($rel -match '(^|/)node_modules/') { return $true }
     if ($rel -match '(^|/)screenshots[^/]*/') { return $true }
     if ($rel -match '(^|/)(setup-code\.txt|state\.db[^/]*|config\.toml|\.env)$') { return $true }
@@ -130,7 +134,11 @@ foreach ($t in $targets) {
             ($_ -match '(^|/)(node_modules|screenshots[^/]*|\.git|\.gocache|\.gopath|workspace)/') -or
             ($_ -match '(^|/)(setup-code\.txt|state\.db[^/]*|config\.toml|\.env)$') -or
             ($_ -match '\.(log|zip)$') -or
+            ($_ -match '_test\.go$') -or
+            ($_ -match '\.test\.[^/]*$') -or
             ($_ -like "Lever/data/*") -or
+            ($_ -like "Lever/tests/*") -or
+            ($_ -match '^Lever/docs/(fixes|reviews)/') -or
             ($_ -eq "Lever/$($t.Other)")
         }
         if ($badEntries) {

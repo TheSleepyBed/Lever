@@ -65,7 +65,7 @@ func (h *Handlers) llmViaTask(ctx context.Context, node workflow.Node, inputs ma
 	role, objective, contextText string) (*workflow.Envelope, error) {
 	svc := nodekit.TaskService(h.deps, h.tasks)
 	if svc == nil {
-		return nodekit.FailedWF(errcode.TaskSubmitFailed, "任务服务未就绪", ""), nil
+		return nodekit.FailedWF(errcode.TaskSubmitFailed, "Task service is not ready", ""), nil
 	}
 	wfID := nodekit.StrIn(inputs, "_workflow_id")
 	idem := node.IdempotencyKey
@@ -90,7 +90,7 @@ func (h *Handlers) llmViaTask(ctx context.Context, node workflow.Node, inputs ma
 		t, err = svc.Submit(req)
 	}
 	if err != nil {
-		return nodekit.FailedWF(errcode.TaskSubmitFailed, "派发子任务失败："+err.Error(), ""), nil
+		return nodekit.FailedWF(errcode.TaskSubmitFailed, "Dispatching the sub-task failed: "+err.Error(), ""), nil
 	}
 	// Re-run after approval: the same idempotent task is waiting;
 	// approving the node approves the task, then we wait for it.
@@ -110,6 +110,8 @@ func (h *Handlers) llmViaTask(ctx context.Context, node workflow.Node, inputs ma
 	}
 	out := &workflow.Envelope{Status: kernel.NormalizeEnvelopeStatus(env.Status),
 		Summary: env.Summary, Artifacts: env.Artifacts, NextHint: env.NextHint,
+		Body: env.Body, Findings: env.Findings, ChangedFiles: env.ChangedFiles,
+		Tests: env.Tests, Unresolved: env.Unresolved, Errors: env.Errors,
 		Data: map[string]any{"task_id": t.ID, "role": role}}
 	if env.Data != nil {
 		for k, v := range env.Data {
@@ -161,6 +163,16 @@ func (h *Handlers) llmViaTask(ctx context.Context, node workflow.Node, inputs ma
 	if out.Summary == "" {
 		out.Summary = out.Status
 	}
+	out.Summary = nodekit.TruncateStr(out.Summary, workflow.MaxSummaryRunes)
+	// Display output is the readable body/summary; raw stays
+	// in data.raw for the task centre.
+	if _, ok := out.Data["output"]; !ok {
+		if out.Body != "" {
+			out.Data["output"] = out.Body
+		} else {
+			out.Data["output"] = out.Summary
+		}
+	}
 	return out, nil
 }
 
@@ -170,8 +182,8 @@ func (h *Handlers) llmViaProvider(ctx context.Context, node workflow.Node,
 	cur := a.LLM.Settings()
 	if cur.BaseURL == "" || cur.Model == "" {
 		return nodekit.FailedWF(errcode.ModelNotConfigured,
-			"dsh 未找到且模型 API 未配置完整：请在设置页填 base_url/model_name，或安装 dsh",
-			"设置页保存后立即生效"), nil
+			"dsh not found and the model API is not fully configured: fill in base_url/model_name on the settings page, or install dsh",
+			"Saving on the settings page takes effect immediately"), nil
 	}
 	system := prompt.Render("node-llm.md", map[string]string{"role": role})
 	user := objective
@@ -182,37 +194,90 @@ func (h *Handlers) llmViaProvider(ctx context.Context, node workflow.Node,
 	// reasoning + answer run until the work is done. A positive
 	// max_output_tokens in settings is honoured as-is.
 	maxOut := cur.MaxOutputTokens
-	raw, err := h.deps.ChatWithLease(ctx, "workflow-"+node.ID, system, user, maxOut)
+	resp, err := h.deps.ChatWithLeaseResponse(ctx, "workflow-"+node.ID, system, user, maxOut)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nodekit.FailedWF(errcode.ProviderError, "模型调用失败："+err.Error(), ""), nil
+		return nodekit.FailedWF(errcode.ProviderError, "Model call failed: "+err.Error(), ""), nil
 	}
-	env, err := nodekit.ParseModelEnvelope(raw)
-	if err != nil || env == nil {
-		summary := strings.TrimSpace(raw)
-		if r := []rune(summary); len(r) > 200 {
-			summary = string(r[:200])
+	resp.Normalize()
+	raw := resp.Content
+	data := map[string]any{
+		"raw_output": kernel.RedactSecrets(nodekit.TruncateStr(raw, 120000)),
+	}
+	if resp.Reasoning != "" {
+		data["reasoning"] = resp.Reasoning
+	}
+	if len(resp.ToolCalls) > 0 {
+		names := make([]any, 0, len(resp.ToolCalls))
+		for _, tc := range resp.ToolCalls {
+			names = append(names, tc.Name)
 		}
-		out := nodekit.FailedWF(errcode.ParseError, "模型输出无法解析为结果信封", "查看 data.raw_output 人工核对")
-		out.Data["raw_output"] = nodekit.TruncateStr(raw, 8192)
-		out.Data["content"] = nodekit.TruncateStr(raw, 60000)
-		out.Data["output"] = nodekit.TruncateStr(raw, 60000)
-		out.Data["summary_raw"] = summary
-		return out, nil
+		data["tool_calls"] = names
 	}
-	out := nodekit.ToWorkflowEnv(env)
-	if out.Data == nil {
-		out.Data = map[string]any{}
+	if resp.Metadata.Degraded {
+		data["degraded"] = true
+		data["degrade_note"] = resp.Metadata.DegradeNote
 	}
-	if _, ok := out.Data["content"]; !ok {
-		out.Data["content"] = nodekit.TruncateStr(raw, 60000)
+	parsed, perr := nodekit.ParseModelEnvelope(raw)
+	if perr != nil {
+		// Phase 4 safe degradation: readable prose is a
+		// partial node result (body preserved), not a hard
+		// failure that throws the model's answer away; a
+		// broken envelope yields its readable text the same
+		// way. Only unrecoverable output fails, with the
+		// raw kept in data.raw_output for the task centre.
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			if readable, ok := kernel.ExtractReadableText(raw); ok {
+				text = readable
+			}
+		}
+		if text == "" {
+			out := nodekit.FailedWF(errcode.InvalidEnvelope,
+				"Model output cannot be parsed as a result envelope and has no readable body (see the raw record in the task detail)",
+				"Check the model and prompt, or run it as a sub-agent task instead")
+			for k, v := range data {
+				out.Data[k] = v
+			}
+			return out, nil
+		}
+		data["output"] = text
+		data["content"] = text
+		data["degraded"] = true
+		return &workflow.Envelope{
+			Status:  workflow.StatusPartial,
+			Summary: nodekit.TruncateStr(nodekit.Summary(text), workflow.MaxSummaryRunes),
+			Body:    text, Data: data,
+			Unresolved: []string{"structured result fields missing (model returned no structured envelope; body kept verbatim)"},
+			NextHint:   "The model did not reply in envelope format; check the model and prompt if structured fields are needed",
+		}, nil
 	}
-	if _, ok := out.Data["output"]; !ok {
-		out.Data["output"] = nodekit.TruncateStr(raw, 60000)
+	// Merge the envelope's data payload (bindings) under the
+	// node's own keys; display output is body/summary.
+	if parsed.Data != nil {
+		for k, v := range parsed.Data {
+			if _, exists := data[k]; !exists {
+				data[k] = v
+			}
+		}
 	}
-	return out, nil
+	output := parsed.Body
+	if output == "" {
+		output = parsed.Summary
+	}
+	data["output"] = output
+	data["content"] = output
+	return &workflow.Envelope{
+		Status:    kernel.NormalizeEnvelopeStatus(parsed.Status),
+		Summary:   nodekit.TruncateStr(parsed.Summary, workflow.MaxSummaryRunes),
+		Artifacts: parsed.Artifacts,
+		Data:      data,
+		NextHint:  parsed.NextHint,
+		Body:      parsed.Body, Findings: parsed.Findings, ChangedFiles: parsed.ChangedFiles,
+		Tests: parsed.Tests, Unresolved: parsed.Unresolved, Errors: parsed.Errors,
+	}, nil
 }
 
 func (h *Handlers) Skill(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {

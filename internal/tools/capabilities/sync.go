@@ -108,6 +108,7 @@ func (s *Syncer) Sync() map[string]any {
 	}
 	type skillEntry struct {
 		ID, Name, Version, Hash string
+		Description             string
 		Permissions             []string
 	}
 	var entries []skillEntry
@@ -138,7 +139,7 @@ func (s *Syncer) Sync() map[string]any {
 				skillIDs = append(skillIDs, sk.Manifest.ID)
 				entries = append(entries, skillEntry{
 					sk.Manifest.ID, sk.Manifest.Name, sk.Manifest.Version,
-					"sha256:" + sk.Hash, sk.Manifest.Permissions,
+					"sha256:" + sk.Hash, sk.Manifest.Description, sk.Manifest.Permissions,
 				})
 			}
 		}
@@ -165,7 +166,7 @@ func (s *Syncer) Sync() map[string]any {
 				ID: e.ID, Name: e.Name, Version: e.Version, Hash: e.Hash,
 				Permissions: e.Permissions,
 				Materialize: func(dir string) error {
-					return s.materializeSkill(dir, e.ID, e.Name, e.Version, e.Hash, e.Permissions)
+					return s.materializeSkill(dir, e.ID, e.Name, e.Version, e.Hash, e.Description, e.Permissions)
 				},
 			}
 		}
@@ -209,7 +210,7 @@ func (s *Syncer) Sync() map[string]any {
 // managed package dir when the skill came from a zip (scripts/
 // references included), else a synthesized SKILL.md. Callers must
 // have verified content/package hashes first (Sync).
-func (s *Syncer) materializeSkill(dir, id, name, version, hash string, perms []string) error {
+func (s *Syncer) materializeSkill(dir, id, name, version, hash, description string, perms []string) error {
 	pkgDir := filepath.Join(s.DataDir, "capabilities", "skill-"+id)
 	if _, err := os.Stat(filepath.Join(pkgDir, ".lever-package.json")); err == nil {
 		if err := os.RemoveAll(dir); err != nil {
@@ -244,7 +245,11 @@ func (s *Syncer) materializeSkill(dir, id, name, version, hash string, perms []s
 			return err
 		}
 		content, _ := s.Toggles.SkillContent(id)
-		header := "---\nname: " + name + "\nversion: " + version +
+		// description rides in the header: it is what skill
+		// discovery (dsh) matches triggers against.
+		desc := strings.NewReplacer("\n", " ", "\r", " ").Replace(description)
+		header := "---\nname: " + name + "\ndescription: " + desc +
+			"\nversion: " + version +
 			"\nhash: " + hash + "\npermissions: " +
 			strings.Join(perms, ",") + "\n---\n\n"
 		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"),

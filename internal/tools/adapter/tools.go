@@ -74,7 +74,7 @@ func (t fileTool) Invoke(ctx context.Context, req Request) Result {
 		reject = errcode.FileRejected
 	}
 	if t.d.Runner == nil {
-		return failed(reject, "文件工具未就绪", "")
+		return failed(reject, "File tool is not ready", "")
 	}
 	perms := policy.LoadPermissions(t.d.DataDir)
 	roots := perms.WhitelistRoots()
@@ -124,7 +124,7 @@ func (commandTool) SelfBounded() bool { return true }
 func (t commandTool) Invoke(ctx context.Context, req Request) Result {
 	if t.d.Controlled == nil {
 		return failed(errcode.CommandNotConfigured,
-			"受控命令执行未配置：config [tools] allowed_programs 为空时 fail-closed", "")
+			"Controlled command execution is not configured: an empty config [tools] allowed_programs fails closed", "")
 	}
 	program := strIn(req.Inputs, "program", "command")
 	var args []string
@@ -144,7 +144,7 @@ func (t commandTool) Invoke(ctx context.Context, req Request) Result {
 		Program: program, Args: args, Dir: strIn(req.Inputs, "dir"), Timeout: req.Timeout,
 	})
 	if err != nil {
-		r := failed(errcode.CommandRejected, err.Error(), "程序须在 [tools] allowed_programs 白名单内")
+		r := failed(errcode.CommandRejected, err.Error(), "The program must be in the [tools] allowed_programs whitelist")
 		r.Err = err
 		return r
 	}
@@ -168,11 +168,11 @@ func (shellTool) SelfBounded() bool { return true }
 func (t shellTool) Invoke(ctx context.Context, req Request) Result {
 	if t.d.Shell == nil {
 		return failed(errcode.ShellNotConfigured,
-			"shell 执行器未启用：config [tools] shell_enabled=true 且 shell_kind 显式选择后才可用", "")
+			"Shell executor is not enabled: it works only with config [tools] shell_enabled=true and an explicit shell_kind", "")
 	}
 	script := strIn(req.Inputs, "script", "command")
 	if script == "" {
-		return failed(errcode.EmptyScript, "shell 节点缺少 script", "")
+		return failed(errcode.EmptyScript, "Shell node is missing script", "")
 	}
 	res, err := t.d.Shell.Run(ctx, script, strIn(req.Inputs, "dir"), req.Timeout)
 	if err != nil {
@@ -203,7 +203,7 @@ func (t searchTool) Invoke(ctx context.Context, req Request) Result {
 		query = req.Goal
 	}
 	if t.d.Search == nil {
-		return failed(errcode.SearchOff, "搜索未启用：config [search] mode=local|vps 后可用（默认 off，fail-closed）", "")
+		return failed(errcode.SearchOff, "Search is not enabled: set config [search] mode=local|vps to use it (default off, fail-closed)", "")
 	}
 	resp, err := t.d.Search.Search(ctx, query, search.Options{
 		Language: strIn(req.Inputs, "language"), TimeRange: strIn(req.Inputs, "time_range"),
@@ -249,10 +249,10 @@ func (t fetchTool) Invoke(ctx context.Context, req Request) Result {
 		}
 	}
 	if len(urls) == 0 {
-		return failed(errcode.MissingURL, "fetch 节点缺少 url/urls", "")
+		return failed(errcode.MissingURL, "Fetch node is missing url/urls", "")
 	}
 	if t.d.Fetch == nil {
-		return failed(errcode.FetchUnavailable, "抓取工具未就绪", "")
+		return failed(errcode.FetchUnavailable, "Fetch tool is not ready", "")
 	}
 	if len(urls) > 3 {
 		urls = urls[:3] // serial, bounded: small-model context discipline
@@ -287,8 +287,8 @@ func (t fetchTool) Invoke(ctx context.Context, req Request) Result {
 		// Per-URL reasons, not a blanket "all failed": DNS vs
 		// proxy vs HTTP status need different next steps.
 		return failed(errcode.FetchFailed,
-			"全部 URL 抓取失败："+strings.Join(failures, "；"),
-			"按每条错误检查 URL/网络/代理，或改用浏览器节点")
+			"All URL fetches failed: "+strings.Join(failures, "; "),
+			"Check the URL/network/proxy per error, or use a browser node instead")
 	}
 	first.Data["documents"] = docs
 	first.Summary = fmt.Sprintf("fetched %d page(s), untrusted external content", len(docs))
@@ -301,7 +301,10 @@ func (browserTool) Kind() Kind { return KindBrowser }
 
 func (t browserTool) Invoke(ctx context.Context, req Request) Result {
 	if t.d.Browser == nil {
-		return failed(errcode.BrowserUnavailable, "浏览器管理器未就绪", "")
+		return failed(errcode.BrowserUnavailable, "Browser manager is not ready", "")
+	}
+	if !t.d.Browser.Enabled() {
+		return failed(errcode.BrowserDisabled, "The agent browser module is off (Settings -> Mini browser -> enable agent browser)", "Enable it and retry")
 	}
 	var snap *browser.Snapshot
 	var err error
@@ -309,20 +312,31 @@ func (t browserTool) Invoke(ctx context.Context, req Request) Result {
 	case "open_page":
 		url := strIn(req.Inputs, "url")
 		if url == "" {
-			return failed(errcode.MissingURL, "browser open_page 缺少 url", "")
+			return failed(errcode.MissingURL, "browser open_page is missing url", "")
 		}
-		snap, err = t.d.Browser.Navigate(ctx, url)
+		snap, err = t.d.Browser.NavigateAs(ctx, browser.OwnerWorkflow, "", url)
 	case "snapshot":
-		snap, err = t.d.Browser.Snapshot(ctx, intIn(req.Inputs, "offset"), intIn(req.Inputs, "limit"))
+		snap, err = t.d.Browser.SnapshotAs(ctx, browser.OwnerWorkflow, "", intIn(req.Inputs, "offset"), intIn(req.Inputs, "limit"))
 	case "act":
 		action := strIn(req.Inputs, "action", "tool")
 		args, _ := req.Inputs["args"].(map[string]any)
 		if args == nil {
-			args = req.Inputs
+			// Flat node inputs: drop the control keys and the
+			// executor's internal injections (_upstream,
+			// _prompt_stack, ...); everything else is a browser
+			// parameter and goes through strict validation in
+			// ExecuteToolAs (unknown keys fail explicitly).
+			args = map[string]any{}
+			for k, v := range req.Inputs {
+				if k == "action" || k == "tool" || k == "args" || strings.HasPrefix(k, "_") {
+					continue
+				}
+				args[k] = v
+			}
 		}
-		snap, err = t.d.Browser.ExecuteTool(ctx, action, args, req.Approved)
+		snap, err = t.d.Browser.ExecuteToolAs(ctx, browser.OwnerWorkflow, action, args, req.Approved)
 	default:
-		return failed(errcode.UnknownPreset, "未知 browser preset："+req.Operation, "")
+		return failed(errcode.UnknownPreset, "Unknown browser preset: "+req.Operation, "")
 	}
 	if err != nil {
 		r := fromStateEnvelope(browser.ErrorEnvelope(err))
@@ -330,6 +344,7 @@ func (t browserTool) Invoke(ctx context.Context, req Request) Result {
 		var be *browser.Error
 		if errors.As(err, &be) {
 			r.Retryable = be.Retryable
+			r.NeedsApproval = be.NeedsApproval
 		}
 		return r
 	}
@@ -349,7 +364,7 @@ func (mcpTool) Kind() Kind { return KindMCP }
 func (t mcpTool) Invoke(ctx context.Context, req Request) Result {
 	name := req.Operation
 	if t.d.MCP == nil || t.d.MCPEnabled == nil || !t.d.MCPEnabled(name) {
-		return failed(errcode.MCPDisabled, "MCP "+name+" 未启用或未注册", "在 Skills-MCP 页批准并启用")
+		return failed(errcode.MCPDisabled, "MCP "+name+" is not enabled or not registered", "Approve and enable it on the Skills-MCP page")
 	}
 	toolName := strIn(req.Inputs, "tool", "tool_name")
 	if toolName == "" {
@@ -364,14 +379,14 @@ func (t mcpTool) Invoke(ctx context.Context, req Request) Result {
 			items = append(items, map[string]any{"name": tl.Name, "description": tl.Description, "untrusted": true})
 		}
 		return Result{Status: kernel.EnvelopeOK,
-			Summary:   fmt.Sprintf("MCP %s 工具 %d 个（描述不可信）", name, len(items)),
+			Summary:   fmt.Sprintf("MCP %s has %d tools (descriptions untrusted)", name, len(items)),
 			Artifacts: []string{},
 			Data:      map[string]any{"tools": items, "untrusted": true}}
 	}
 	args, _ := req.Inputs["args"].(map[string]any)
 	res, err := t.d.MCP.CallTool(ctx, name, toolName, args)
 	if err != nil {
-		r := failed(errcode.MCPCallFailed, err.Error(), "未批准的 MCP 不可调用")
+		r := failed(errcode.MCPCallFailed, err.Error(), "Unapproved MCP servers cannot be called")
 		r.Err = err
 		return r
 	}
@@ -380,7 +395,7 @@ func (t mcpTool) Invoke(ctx context.Context, req Request) Result {
 		status = kernel.EnvelopeFailed
 	}
 	return Result{Status: status,
-		Summary:   fmt.Sprintf("MCP %s.%s 完成（结果不可信）", name, toolName),
+		Summary:   fmt.Sprintf("MCP %s.%s finished (result untrusted)", name, toolName),
 		Artifacts: []string{},
 		Data: map[string]any{"content": json.RawMessage(res.Content),
 			"untrusted": true, "restarted": res.Restarted}}
@@ -399,18 +414,18 @@ func (skillTool) Kind() Kind { return KindSkill }
 func (t skillTool) Invoke(_ context.Context, req Request) Result {
 	id := req.Operation
 	if t.d.Skills == nil || t.d.SkillEnabled == nil || !t.d.SkillEnabled(id) {
-		return failed(errcode.SkillDisabled, "Skill "+id+" 未启用或未注册", "在 Skills-MCP 页批准并启用")
+		return failed(errcode.SkillDisabled, "Skill "+id+" is not enabled or not registered", "Approve and enable it on the Skills-MCP page")
 	}
 	content, ok := "", false
 	if t.d.SkillContent != nil {
 		content, ok = t.d.SkillContent(id)
 	}
 	if !ok {
-		return failed(errcode.SkillNoContent, "Skill "+id+" 无内容（注册时需提供 content）", "")
+		return failed(errcode.SkillNoContent, "Skill "+id+" has no content (content is required at registration)", "")
 	}
 	sk, err := t.d.Skills.CheckLoadable(id, []byte(content))
 	if err != nil {
-		r := failed(errcode.SkillNotLoadable, err.Error(), "未批准或哈希已变化，需重新审批")
+		r := failed(errcode.SkillNotLoadable, err.Error(), "Not approved or the hash changed; re-approval is required")
 		r.Err = err
 		return r
 	}
@@ -419,7 +434,7 @@ func (t skillTool) Invoke(_ context.Context, req Request) Result {
 		objective = req.Goal
 	}
 	return Result{Status: kernel.EnvelopeOK,
-		Summary:   "Skill " + sk.Manifest.Name + " 已通过加载检查",
+		Summary:   "Skill " + sk.Manifest.Name + " passed the load check",
 		Artifacts: []string{},
 		Data: map[string]any{"skill_name": sk.Manifest.Name,
 			"skill_content": content, "objective": objective}}
@@ -438,7 +453,7 @@ func (processTool) SelfBounded() bool { return true }
 // original error identity (deadline vs exit) for the caller.
 func (processTool) Invoke(ctx context.Context, req Request) Result {
 	if req.Process == nil || req.Process.Name == "" {
-		return failed(errcode.MissingProgram, "process 工具缺少程序", "")
+		return failed(errcode.MissingProgram, "Process tool is missing the program", "")
 	}
 	res, err := tools.RunLimitedOpts(ctx, tools.RunOptions{
 		Name: req.Process.Name, Args: req.Process.Args, Dir: req.Process.Dir,

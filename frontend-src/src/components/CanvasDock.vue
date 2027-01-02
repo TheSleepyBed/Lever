@@ -53,7 +53,7 @@ function dockDragStart(e){
 </script>
 <template>
  <nav class="dock glass" :ref="el=>store.dockEl=el" :class="{vert:dockVertical,rev:expandBack,collapsed:dock.collapsed,dragging:!!dragging}"
-   :style="dockStyle" aria-label="工作流工具">
+   :style="dockStyle" :aria-label="t('工作流工具')">
   <button class="dockbtn grip" :aria-label="t('拖动工具列（松手吸附边框）')" @pointerdown="dockDragStart">
    <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="5" r="1.7"/><circle cx="15" cy="5" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="19" r="1.7"/><circle cx="15" cy="19" r="1.7"/></svg>
    <span class="tip">{{t('拖动 · 松手吸附边框')}}</span></button>
@@ -96,7 +96,7 @@ function dockDragStart(e){
     <span class="tip">{{t('表单运行')}}</span></button>
   </div></div>
   <button class="dockbtn run" :disabled="missingCount>0" :aria-label="t('运行工作流')"
-   @click="stackLength?emit('toast','先返回上层保存子图再运行'):emit('run')">
+   @click="stackLength?emit('toast',t('先返回上层保存子图再运行')):emit('run')">
    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6c0 .9 1 1.5 1.8 1L20 13a1.15 1.15 0 0 0 0-2L9.8 4.2C9 3.7 8 4.3 8 5.2Z"/></svg>
    <span class="tip">{{missingCount?t('缺失能力补齐后可运行'):t('运行工作流')}}</span></button>
   <button class="dockbtn chev" :aria-label="dock.collapsed?t('展开工具列'):t('收起工具列')" @click="toggleDock">
@@ -144,7 +144,7 @@ background:color-mix(in srgb,var(--surface) 62%,transparent);
 border-color:color-mix(in srgb,var(--ink) 14%,transparent);
 box-shadow:var(--shadow-dock-tpl)}
 .dockbtn.tpl svg{width:calc(15px*var(--dockscale,1.3));height:calc(15px*var(--dockscale,1.3))}
-.dockbtn.run{width:var(--dt);height:var(--dt);border-radius:var(--radius-10);background:var(--accent);color:var(--white);
+.dockbtn.run{width:var(--dt);height:var(--dt);border-radius:var(--radius-10);background:var(--accent);color:var(--accent-ink);
 box-shadow:var(--shadow-dock-run)}
 .dockbtn.run:hover:not(:disabled){background:var(--accent);filter:brightness(.92)}
 .dockbtn.mode.on,.dockbtn.cap.on,.dockbtn.save.on,.dockbtn.lib.on{background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--accent);

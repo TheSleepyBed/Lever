@@ -172,7 +172,7 @@ func (c *errorCollector) recordNavigation(ctx context.Context, rawURL, errorText
 		Name:      "navigation",
 		Status:    "failed",
 		ErrorCode: errcode.BrowserNavigationFailed,
-		Detail:    truncateStr(detail, maxBrowserErrorDetail),
+		Detail:    redactDetail(detail, maxBrowserErrorDetail),
 		Trace:     tr,
 	}, false)
 }
@@ -278,7 +278,7 @@ func classifyBrowserEvent(method string, params json.RawMessage, reqURL string) 
 				parts = append(parts, a.Description)
 			}
 		}
-		base.Detail = truncateStr(strings.Join(parts, " "), maxBrowserErrorDetail)
+		base.Detail = redactDetail(strings.Join(parts, " "), maxBrowserErrorDetail)
 		return base, true
 	case "Log.entryAdded":
 		var p struct {
@@ -304,7 +304,7 @@ func classifyBrowserEvent(method string, params json.RawMessage, reqURL string) 
 		if clean := sanitizeHref(p.Entry.URL); clean != "" {
 			detail += " " + clean
 		}
-		base.Detail = truncateStr(detail, maxBrowserErrorDetail)
+		base.Detail = redactDetail(detail, maxBrowserErrorDetail)
 		return base, true
 	case "Network.loadingFailed":
 		var p struct {
@@ -324,7 +324,7 @@ func classifyBrowserEvent(method string, params json.RawMessage, reqURL string) 
 		if reqURL != "" {
 			detail += " " + reqURL
 		}
-		base.Detail = truncateStr(detail, maxBrowserErrorDetail)
+		base.Detail = redactDetail(detail, maxBrowserErrorDetail)
 		return base, true
 	case "Network.responseReceived":
 		var p struct {
@@ -343,7 +343,7 @@ func classifyBrowserEvent(method string, params json.RawMessage, reqURL string) 
 		if clean := sanitizeHref(p.Response.URL); clean != "" {
 			detail += " " + clean
 		}
-		base.Detail = truncateStr(detail, maxBrowserErrorDetail)
+		base.Detail = redactDetail(detail, maxBrowserErrorDetail)
 		return base, true
 	}
 	return base, false

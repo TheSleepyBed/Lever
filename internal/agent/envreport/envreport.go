@@ -42,7 +42,7 @@ func (s *Service) Report(ctx context.Context) map[string]any {
 		items = s.Core.EnvReport(ctx)
 	}
 	// Model endpoint connectivity (GET /models, no tokens spent).
-	model := runtime.EnvItem{ID: "model", Name: "模型端点连通"}
+	model := runtime.EnvItem{ID: "model", Name: "模型端点连通", NameEN: "Model endpoint connectivity"}
 	if s.Model != nil {
 		probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		probe := s.Model.Probe(probeCtx)
@@ -53,25 +53,32 @@ func (s *Service) Report(ctx context.Context) map[string]any {
 		switch {
 		case baseURL == "" || modelName == "":
 			model.Status, model.Detail = "missing", "模型 base_url/name 未配置"
-			model.Action, model.ActionLabel, model.ActionTarget = "settings", "去设置填模型 API", "settings"
+			model.DetailEN = "Model base_url/name not configured"
+			model.Action, model.ActionLabel, model.ActionLabelEN, model.ActionTarget = "settings", "去设置填模型 API", "Fill in the model API in Settings", "settings"
 			model.Hint = "去设置页填模型 API（保存立即生效）"
+			model.HintEN = "Fill in the model API on the settings page (applies on save)"
 		case probe["reachable"] == true && probe["model_available"] == true:
-			model.Status, model.Detail = "ok", "端点可达，模型在列表中"
+			model.Status, model.Detail, model.DetailEN = "ok", "端点可达，模型在列表中", "Endpoint reachable; model is listed"
 		case probe["reachable"] == true:
 			model.Status, model.Detail = "warn", "端点可达，但配置的模型不在 /models 列表中"
-			model.Action, model.ActionLabel, model.ActionTarget = "settings", "去设置核对 model_name", "settings"
+			model.DetailEN = "Endpoint reachable, but the configured model is not in the /models list"
+			model.Action, model.ActionLabel, model.ActionLabelEN, model.ActionTarget = "settings", "去设置核对 model_name", "Check model_name in Settings", "settings"
 			model.Hint = "核对设置页 model_name 与端点实际 id"
+			model.HintEN = "Check the settings model_name against the endpoint's actual id"
 		default:
 			model.Status = "error"
-			model.Action, model.ActionLabel, model.ActionTarget = "settings", "去设置测试连接", "settings"
+			model.Action, model.ActionLabel, model.ActionLabelEN, model.ActionTarget = "settings", "去设置测试连接", "Test the connection in Settings", "settings"
 			model.Detail = "端点不可达"
+			model.DetailEN = "Endpoint unreachable"
 			if e, ok := probe["error"].(string); ok && e != "" {
 				model.Detail += "：" + e
+				model.DetailEN += ": " + e
 			}
 			model.Hint = "检查本地模型是否启动、隧道是否开启、base_url 是否正确"
+			model.HintEN = "Check the local model is running, the tunnel is up, and base_url is correct"
 		}
 	} else {
-		model.Status, model.Detail = "error", "provider 未初始化"
+		model.Status, model.Detail, model.DetailEN = "error", "provider 未初始化", "Provider not initialised"
 	}
 	// Model item after dsh/node, before browser: keep detection
 	// order dsh,node,model,browser,dirs,profile when present.

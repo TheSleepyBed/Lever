@@ -64,14 +64,15 @@ func (s *Service) push(d *Draft) {
 }
 
 // Error is a canvas use-case failure carrying the stable errcode
-// the api layer maps to a status code; Msg is verbatim.
-type Error struct{ Code, Msg string }
+// the api layer maps to a status code. Msg is the English
+// agent-facing text; UserMsg is the Chinese UI wording.
+type Error struct{ Code, Msg, UserMsg string }
 
 func (e *Error) Error() string { return e.Msg }
 
 // ErrSchedulerUnavailable: Run with no scheduler wired (api
 // reports the structured 503, after the problems gate).
-var ErrSchedulerUnavailable = errors.New("调度器未就绪")
+var ErrSchedulerUnavailable = errors.New("scheduler not ready")
 
 const canvasFileName = "canvas.json"
 
@@ -118,13 +119,41 @@ func save(dataDir string, d *Draft) error {
 	return jsonstore.Write(filepath.Join(dataDir, canvasFileName), d, jsonstore.Indented)
 }
 
+// userMessageForProblem is the human-audience text for one
+// problem (Bug3 audience split): the canvas banner renders
+// user_message only. message/fix stay on the agent channel
+// (English) — fix is a copy-pasteable internal-API instruction
+// for the small-model self-repair loop and must never reach the
+// banner. Callers pass the Chinese user wording explicitly;
+// NodeError's message embeds the raw last-run error, which may
+// itself carry internal API text, so it gets a generic line
+// instead of the passed wording.
+func userMessageForProblem(code, nodeID, userMsg string) string {
+	if code == errcode.NodeError {
+		if nodeID != "" {
+			return "节点 " + nodeID + " 上次运行出错，请检查该节点配置后重试"
+		}
+		return "节点上次运行出错，请检查节点配置后重试"
+	}
+	if userMsg == "" {
+		if nodeID != "" {
+			return "节点 " + nodeID + " 存在问题，请检查该节点配置"
+		}
+		return "画布存在问题，请检查节点配置"
+	}
+	return userMsg
+}
+
 // ProblemsInWorkspace is the deterministic repair list.
-// Each problem: {code, node_id?, field?, severity, message, fix} —
-// fix is a copy-pasteable hint. severity "error" blocks running;
-// "warning" is shown but does not block. Parameter values are
-// also checked against the real workspace (input paths must
-// exist), so a bad path is reported at fill-in time, not when
-// the node fails in the task centre.
+// Each problem: {code, node_id?, field?, severity, message,
+// user_message, fix} — code is the stable machine code,
+// user_message is the only field the UI banner renders, fix is
+// the agent-only copy-pasteable repair hint (do not delete:
+// the self-repair loop depends on it). severity "error" blocks
+// running; "warning" is shown but does not block. Parameter
+// values are also checked against the real workspace (input
+// paths must exist), so a bad path is reported at fill-in
+// time, not when the node fails in the task centre.
 //
 // (Service-bound form: s.problems uses s.Workspace.)
 func (s *Service) problems(d *Draft) []map[string]any {
@@ -133,16 +162,19 @@ func (s *Service) problems(d *Draft) []map[string]any {
 
 func ProblemsInWorkspace(d *Draft, workspace string) []map[string]any {
 	problems := []map[string]any{}
-	add := func(code, nodeID, msg, fix string) {
-		p := map[string]any{"code": code, "severity": "error", "message": msg, "fix": fix}
+	// msg/fix are the English agent channel; userMsg is the
+	// Chinese banner wording.
+	add := func(code, nodeID, msg, userMsg, fix string) {
+		p := map[string]any{"code": code, "severity": "error", "message": msg,
+			"user_message": userMessageForProblem(code, nodeID, userMsg), "fix": fix}
 		if nodeID != "" {
 			p["node_id"] = nodeID
 		}
 		problems = append(problems, p)
 	}
 	if len(d.Nodes) == 0 {
-		add(errcode.EmptyCanvas, "", "画布上没有节点",
-			`POST /api/canvas/nodes {"type":"start"} 或 PUT /api/canvas 整体载入`)
+		add(errcode.EmptyCanvas, "", "the canvas has no nodes", "画布上没有节点",
+			`POST /api/canvas/nodes {"type":"start"} or PUT /api/canvas to load a whole draft`)
 		return problems
 	}
 	paramValues := map[string]any{}
@@ -160,23 +192,25 @@ func ProblemsInWorkspace(d *Draft, workspace string) []map[string]any {
 		id, _ := n["id"].(string)
 		typ, _ := n["type"].(string)
 		if id == "" {
-			add(errcode.NodeMissingID, "", "有节点没有 id", "PATCH 时带 id，或删掉重加")
+			add(errcode.NodeMissingID, "", "a node has no id", "有节点没有 id", "include id when PATCHing, or delete and re-add it")
 			continue
 		}
 		if ids[id] {
-			add(errcode.DuplicateNodeID, id, "节点 id 重复："+id, "改其中一个 id")
+			add(errcode.DuplicateNodeID, id, "duplicate node id: "+id, "节点 id 重复："+id, "rename one of them")
 		}
 		ids[id] = true
 		if !workflow.NodeType(typ).Valid() {
-			add(errcode.UnknownNodeType, id, "节点 "+id+" 类型未知："+typ,
-				"GET /api/node-types 看合法 type，再 PATCH /api/canvas/nodes/"+id)
+			add(errcode.UnknownNodeType, id, "node "+id+" has unknown type: "+typ,
+				"节点 "+id+" 类型未知："+typ,
+				"GET /api/node-types for valid types, then PATCH /api/canvas/nodes/"+id)
 		}
 		raw, _ := json.Marshal(n)
 		for _, m := range convert.ParamPlaceholderRE.FindAllSubmatch(raw, -1) {
 			name := string(m[1])
 			if _, ok := paramValues[name]; !ok {
-				add(errcode.MissingParam, id, "节点 "+id+" 缺参数 {{param."+name+"}}",
-					`POST /api/canvas/params {"`+name+`":"值"}`)
+				add(errcode.MissingParam, id, "node "+id+" is missing parameter {{param."+name+"}}",
+					"节点 "+id+" 缺参数 {{param."+name+"}}",
+					`POST /api/canvas/params {"`+name+`":"<value>"}`)
 			}
 		}
 		if mp, ok := n["missingParams"].([]any); ok && len(mp) > 0 {
@@ -185,8 +219,9 @@ func ProblemsInWorkspace(d *Draft, workspace string) []map[string]any {
 					name, _ := em["name"].(string)
 					if name != "" {
 						if _, filled := paramValues[name]; !filled {
-							add(errcode.MissingParam, id, "节点 "+id+" 缺参数 "+name,
-								`POST /api/canvas/params {"`+name+`":"值"}`)
+							add(errcode.MissingParam, id, "node "+id+" is missing parameter "+name,
+								"节点 "+id+" 缺参数 "+name,
+								`POST /api/canvas/params {"`+name+`":"<value>"}`)
 						}
 					}
 				}
@@ -198,8 +233,9 @@ func ProblemsInWorkspace(d *Draft, workspace string) []map[string]any {
 			// objective may live in inputs; only flag when truly empty.
 			inputs, _ := n["inputs"].(map[string]any)
 			if inputs == nil || (fmt.Sprint(inputs["objective"]) == "<nil>" && fmt.Sprint(inputs["prompt"]) == "<nil>") {
-				add(errcode.EmptyObjective, id, "节点 "+id+" 没有 objective/goal",
-					`PATCH /api/canvas/nodes/`+id+` {"objective":"要做什么"}`)
+				add(errcode.EmptyObjective, id, "node "+id+" has no objective/goal",
+					"节点 "+id+" 没有 objective/goal",
+					`PATCH /api/canvas/nodes/`+id+` {"objective":"what to do"}`)
 			}
 		}
 		// Parameter VALUES: path/URL/numeric/enum checks (v0.30).
@@ -207,6 +243,7 @@ func ProblemsInWorkspace(d *Draft, workspace string) []map[string]any {
 			p := map[string]any{
 				"code": prob.Code, "severity": prob.Severity,
 				"message": prob.Message, "fix": prob.Fix,
+				"user_message": userMessageForProblem(prob.Code, id, prob.UserMessage),
 			}
 			if prob.NodeID != "" {
 				p["node_id"] = prob.NodeID
@@ -220,8 +257,8 @@ func ProblemsInWorkspace(d *Draft, workspace string) []map[string]any {
 		}
 		if ec, _ := n["error_code"].(string); ec != "" {
 			em, _ := n["error_message"].(string)
-			add(errcode.NodeError, id, "节点 "+id+" 上次运行报错 ["+ec+"] "+em,
-				"改节点数据后 POST /api/canvas/run 重跑")
+			add(errcode.NodeError, id, "node "+id+" failed last run ["+ec+"] "+em, "",
+				"fix the node data, then POST /api/canvas/run to re-run")
 		}
 	}
 	for _, e := range d.Edges {
@@ -234,8 +271,9 @@ func ProblemsInWorkspace(d *Draft, workspace string) []map[string]any {
 			to, _ = e["target"].(string)
 		}
 		if !ids[from] || !ids[to] {
-			add(errcode.DanglingEdge, "", "连线指向不存在的节点："+from+" -> "+to,
-				"DELETE /api/canvas/edges 或补上节点")
+			add(errcode.DanglingEdge, "", "edge points at a non-existent node: "+from+" -> "+to,
+				"连线指向不存在的节点："+from+" -> "+to,
+				"DELETE /api/canvas/edges or add the missing node")
 		}
 	}
 	// Dedupe identical problems (same param on many nodes is one fix
@@ -269,7 +307,7 @@ func (s *Service) View(d *Draft) map[string]any {
 		"updated_at": d.UpdatedAt.Format(time.RFC3339),
 		"nodes":      d.Nodes, "edges": d.Edges, "params": d.Params,
 		"problems": problems, "runnable": ProblemsRunnable(problems),
-		"canvas_path": "frontend-src/src/components/Canvas.vue（画布组件）+ frontend-src/src/App.vue（状态 S.nodes/S.edges）",
+		"canvas_path": "frontend-src/src/components/Canvas.vue (canvas component) + frontend-src/src/App.vue (state S.nodes/S.edges)",
 	}
 }
 
