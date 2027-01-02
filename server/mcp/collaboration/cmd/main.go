@@ -13,6 +13,7 @@ import (
 	"lever/internal/agent/daemon"
 	apptasks "lever/internal/app/tasks"
 	"lever/internal/infrastructure/config"
+	"lever/internal/infrastructure/env"
 	"lever/internal/observability/obs"
 	"lever/server/mcp/collaboration"
 )
@@ -51,6 +52,7 @@ func main() {
 	go core.Run(ctx)
 	if err := func() error {
 		srv := collaboration.New(&apptasks.Service{Tasks: core.Tasks})
+		srv.IdentityFile = filepath.Join(dataDir, env.AgentIdentityFile)
 		srv.Browser = collaboration.NewBrowserClient(cfg.UI.Listen, dataDir)
 		return srv.Serve(ctx, os.Stdin, os.Stdout)
 	}(); err != nil {

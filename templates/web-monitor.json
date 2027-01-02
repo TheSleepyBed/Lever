@@ -11,7 +11,7 @@
  "name": "网页监控",
  "nodes": [
   {
-   "goal": "读取上次监控记录",
+   "goal": "Read the last monitoring record",
    "id": "read_previous",
    "inputs": {
     "key": "web-monitor:{{param.url}}"
@@ -22,7 +22,7 @@
    "type": "memory"
   },
   {
-   "goal": "抓取目标网页正文",
+   "goal": "Fetch the target page body",
    "id": "fetch_page",
    "inputs": {
     "url": "{{param.url}}"
@@ -37,7 +37,7 @@
     "read_previous",
     "fetch_page"
    ],
-   "goal": "比对本次与上次内容，指出变化",
+   "goal": "Compare this fetch with the last one and point out changes",
    "id": "compare",
    "inputs": {
     "current": "{{fetch_page.output}}",
@@ -53,7 +53,7 @@
    "depends_on": [
     "compare"
    ],
-   "goal": "把本次结果记为记忆候选",
+   "goal": "Record this result as a memory candidate",
    "id": "record",
    "inputs": {
     "key": "web-monitor:{{param.url}}",

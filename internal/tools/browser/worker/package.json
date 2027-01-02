@@ -1,0 +1,1 @@
+{"dependencies":{"playwright-core":"^1.66.1"},"description":"Lever browser worker: Node + playwright-core, driven by the Go Browser Manager over JSON-lines stdio.","main":"worker.mjs","name":"lever-browser-worker","private":true,"type":"module","version":"1.0.0"}

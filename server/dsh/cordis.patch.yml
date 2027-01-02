@@ -24,6 +24,17 @@
 - id: agent-loop
   config:
     maxParallelToolCalls: 1
+- id: compaction-basic
+  config:
+    thresholdRatio: 0.75
+    headroomTokens: 16384
+    retainRatio: 0.16
+    maxTokens: 4096
+- id: tool-result-pruner
+  config:
+    thresholdChars: 8192
+    headChars: 4096
+    tailChars: 1024
 - insert:
     - id: mcp-collaboration
       name: '@deepseek-ai/dsh-mcp-client'

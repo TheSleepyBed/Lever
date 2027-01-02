@@ -23,12 +23,12 @@
      "nodes": [
       {
        "config": {
-        "objective": "用一句话介绍{{_item}}（这是第{{iteration}}轮）。只说这一项，不要提其他轮次。",
+        "objective": "Introduce {{_item}} in one sentence (this is round {{iteration}}). Talk only about this item; do not mention other rounds. Reply in Chinese.",
         "role": "researcher"
        },
-       "goal": "介绍本轮的一项",
+       "goal": "Introduce this round's item",
        "id": "sub",
-       "objective": "用一句话介绍{{_item}}（这是第{{iteration}}轮）。只说这一项，不要提其他轮次。",
+       "objective": "Introduce {{_item}} in one sentence (this is round {{iteration}}). Talk only about this item; do not mention other rounds. Reply in Chinese.",
        "preset": "dispatch",
        "role": "researcher",
        "side_effect": "read_only",
@@ -37,7 +37,7 @@
      ]
     }
    },
-   "goal": "遍历列表，每轮派发一个子 agent",
+   "goal": "Walk the list, dispatching one sub-agent per round",
    "id": "each_item",
    "preset": "each",
    "side_effect": "read_only",
@@ -47,7 +47,7 @@
    "depends_on": [
     "each_item"
    ],
-   "goal": "汇总各轮子 agent 结果",
+   "goal": "Combine the sub-agent results from all rounds",
    "id": "done",
    "preset": "end",
    "side_effect": "read_only",

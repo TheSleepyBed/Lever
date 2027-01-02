@@ -11,7 +11,7 @@
  "name": "代码审查",
  "nodes": [
   {
-   "goal": "遍历代码文件清单",
+   "goal": "Walk the code file list",
    "id": "walk_code",
    "inputs": {
     "path": "{{param.path}}"
@@ -25,7 +25,7 @@
    "depends_on": [
     "walk_code"
    ],
-   "goal": "审查代码并列出问题与证据",
+   "goal": "Review the code and list issues with evidence",
    "id": "review_code",
    "inputs": {
     "entries": "{{walk_code.output}}",
@@ -40,7 +40,7 @@
    "depends_on": [
     "review_code"
    ],
-   "goal": "复核审查结论，剔除误报",
+   "goal": "Re-check the review conclusions and drop false positives",
    "id": "second_opinion",
    "inputs": {
     "findings": "{{review_code.output}}"
@@ -54,7 +54,7 @@
    "depends_on": [
     "second_opinion"
    ],
-   "goal": "确认审查报告后保存",
+   "goal": "Confirm the review report, then save",
    "id": "approve_save",
    "preset": "approve",
    "type": "approval"
@@ -63,7 +63,7 @@
    "depends_on": [
     "approve_save"
    ],
-   "goal": "保存审查报告",
+   "goal": "Save the review report",
    "id": "save_report",
    "inputs": {
     "content": "{{second_opinion.output}}",

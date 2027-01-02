@@ -109,3 +109,27 @@ func (s *Server) handleDSHConfigImport(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, out)
 }
+
+// ---------- unified config settings (A1) ----------
+
+func (s *Server) handleGetConfigSettings(w http.ResponseWriter, r *http.Request) {
+	out, aerr := s.settingsSvc().ConfigDTO()
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handlePutConfigSettings(w http.ResponseWriter, r *http.Request) {
+	var req appsettings.ConfigRequest
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	out, aerr := s.settingsSvc().PutConfig(req)
+	if aerr != nil {
+		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}

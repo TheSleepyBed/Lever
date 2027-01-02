@@ -23,16 +23,24 @@ import "os"
 // knowledge.embedding_api_key_env, MCP env allowlists) are passed
 // to Get/Lookup as-is.
 const (
-	OpenAIAPIKey      = "OPENAI_API_KEY" // model seed key (cmd/agent, provider default)
-	GoMemLimit        = "GOMEMLIMIT"     // respected before applying the soft memory limit
-	Path              = "PATH"           // code-node subprocess environment
-	DSHHome           = "DSH_HOME"       // dsh profile discovery
-	LeverBrowser      = "LEVER_BROWSER"
-	PrivateAgentBrow  = "PRIVATE_AGENT_BROWSER" // pre-Lever name, still honoured
-	LeverPromptDir    = "LEVER_PROMPT_DIR"
-	LeverSkillsDir    = "LEVER_SKILLS_DIR"
-	LeverCollabDepth  = "LEVER_COLLAB_DEPTH"
-	PrivateAgentDepth = "PRIVATE_AGENT_COLLAB_DEPTH" // pre-Lever name, still honoured
+	OpenAIAPIKey           = "OPENAI_API_KEY" // model seed key (cmd/agent, provider default)
+	GoMemLimit             = "GOMEMLIMIT"     // respected before applying the soft memory limit
+	Path                   = "PATH"           // code-node subprocess environment
+	DSHHome                = "DSH_HOME"       // dsh profile discovery
+	LeverBrowser           = "LEVER_BROWSER"
+	PlaywrightBrowsersPath = "PLAYWRIGHT_BROWSERS_PATH" // Playwright Chromium cache override
+	PrivateAgentBrow       = "PRIVATE_AGENT_BROWSER"    // pre-Lever name, still honoured
+	// Fetch TLS escape hatches (explicit opt-in only, see
+	// internal/tools/fetch): extra CA PEM for a local MITM proxy,
+	// and the loudly-logged disable-verification switch.
+	LeverFetchExtraCA     = "LEVER_FETCH_EXTRA_CA"
+	LeverFetchInsecureTLS = "LEVER_FETCH_INSECURE_TLS"
+	LeverPromptDir        = "LEVER_PROMPT_DIR"
+	LeverSkillsDir        = "LEVER_SKILLS_DIR"
+	LeverCollabDepth      = "LEVER_COLLAB_DEPTH"
+	LeverTaskID           = "LEVER_TASK_ID" // owner identity for browser sessions
+	LeverBrowserAgentID   = "LEVER_BROWSER_AGENT_ID"
+	PrivateAgentDepth     = "PRIVATE_AGENT_COLLAB_DEPTH" // pre-Lever name, still honoured
 	// Windows discovery roots (browser / Node / dsh install search).
 	AppData        = "APPDATA"
 	LocalAppData   = "LOCALAPPDATA"

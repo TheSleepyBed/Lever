@@ -54,7 +54,8 @@ var (
 func Collect(diskPath string) (Metrics, error) {
 	m := Metrics{At: time.Now().UTC(), TotalBytes: -1, AvailableBytes: -1,
 		CommitLimitBytes: -1, CommitUsedBytes: -1, ProcessRSSBytes: -1,
-		PrivateBytes: -1, CompressedBytes: -1, DiskFreeBytes: -1,
+		PrivateBytes: -1, CompressedBytes: -1, CgroupWorkingSetBytes: -1,
+		CgroupLimitBytes: -1, DiskFreeBytes: -1,
 		DiskTotalBytes: -1, DiskPath: diskPath}
 	var st memoryStatusEx
 	st.Length = uint32(unsafe.Sizeof(st))

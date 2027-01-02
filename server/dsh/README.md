@@ -14,7 +14,10 @@ plus the collaboration MCP server and `AGENTS.md`.
   cordis.yml, cordis.patch.yml) on startup. The patch inserts the
   model provider (openai-completions, configurable baseURL,
   apiKeyEnv by name only), sets maxActiveSubagents=1 and
-  maxParallelToolCalls=1, and mounts the collaboration MCP server
+  maxParallelToolCalls=1, tunes the base bundle's
+  compaction-basic (thresholdRatio 0.75, headroom/retain/maxTokens
+  from config.toml [dsh], scaled with context_window) and
+  tool-result-pruner rows by id, and mounts the collaboration MCP server
   with toolCallTimeoutMs=600000.
 - `cordis.patch.yml` in this directory is a reference rendering
   with placeholder paths; the live one is generated.

@@ -10,7 +10,7 @@
  "name": "视频分析",
  "nodes": [
   {
-   "goal": "抽帧并转写视频",
+   "goal": "Extract frames and transcribe the video",
    "id": "understand_video",
    "inputs": {
     "path": "{{param.path}}"
@@ -24,7 +24,7 @@
    "depends_on": [
     "understand_video"
    ],
-   "goal": "根据抽帧与转写回答问题",
+   "goal": "Answer the question from the frames and transcript",
    "id": "answer_question",
    "inputs": {
     "evidence": "{{understand_video.output}}",
@@ -39,7 +39,7 @@
    "depends_on": [
     "answer_question"
    ],
-   "goal": "确认笔记后保存",
+   "goal": "Confirm the notes, then save",
    "id": "approve_save",
    "preset": "approve",
    "type": "approval"
@@ -48,7 +48,7 @@
    "depends_on": [
     "approve_save"
    ],
-   "goal": "保存视频笔记",
+   "goal": "Save the video notes",
    "id": "save_notes",
    "inputs": {
     "content": "{{answer_question.output}}",

@@ -1,6 +1,7 @@
 <!-- Environment check page: dsh/Node/browser/model detection and fixes. Actions are shared via store.envActions. -->
 <script setup>
-import {t} from '../i18n.js'
+import {t,lang} from '../i18n.js'
+const loc=(it,k)=>lang.value==='en'&&it[k+'_en']?it[k+'_en']:it[k]
 import {ENV_ST,useAppStore} from '../store.js'
 const store=useAppStore()
 const {S}=store
@@ -18,11 +19,11 @@ const {envAction,loadEnv,dshDownload,dshDecline,dshSavePath,dshSyncConfig}=store
  </div>
  <div class="grid c2">
   <div v-for="it in (S.env?.items||[])" :key="it.id" class="card">
-   <div class="row"><b class="u-flex-1">{{it.name}}</b>
-    <span class="chip" :class="it.status==='ok'?'ok':it.status==='warn'?'warn':''">{{ENV_ST[it.status]||it.status}}</span></div>
-   <p class="small">{{it.detail}}</p>
+   <div class="row"><b class="u-flex-1">{{loc(it,'name')}}</b>
+    <span class="chip" :class="it.status==='ok'?'ok':it.status==='warn'?'warn':''">{{t(ENV_ST[it.status]||it.status)}}</span></div>
+   <p class="small">{{loc(it,'detail')}}</p>
    <p v-if="it.path" class="muted small num u-break-all">{{it.path}}<span v-if="it.version"> · {{it.version}}</span></p>
-   <p v-if="it.hint" class="muted small">{{it.hint}}</p>
+   <p v-if="it.hint" class="muted small">{{loc(it,'hint')}}</p>
    <div class="u-mt-8" v-if="it.id==='dsh'">
     <p class="muted small">{{t('已有 dsh？手动填路径（优先于自动检测，保存后持久化）：')}}</p>
     <div class="row"><input id="dsh-path-input" class="inp num u-flex-1" v-model="S.dshPathInput"
@@ -33,8 +34,8 @@ const {envAction,loadEnv,dshDownload,dshDecline,dshSavePath,dshSyncConfig}=store
     <button class="btn sm primary" @click="dshDownload">{{t('下载 dsh 固定版')}}</button>
     <button class="btn sm" @click="dshDecline">{{t('不下载，用直连模式')}}</button></div>
    <button v-else-if="it.status!=='ok'" class="btn sm primary" :disabled="S.envBusy"
-    @click="envAction(it)">{{it.action_label||it.fix_label||t('一键补全')}}</button>
-   <span v-else class="chip ok">无需处理</span>
+    @click="envAction(it)">{{loc(it,'action_label')||loc(it,'fix_label')||t('一键补全')}}</button>
+   <span v-else class="chip ok">{{t('无需处理')}}</span>
   </div>
  </div>
  <p v-if="!S.env" class="muted">{{t('尚未检测，点重新检测。')}}</p>

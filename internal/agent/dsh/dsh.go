@@ -13,6 +13,7 @@ import (
 	"lever/internal/agent/acp"
 	"lever/internal/agent/runtime"
 	"lever/internal/infrastructure/errcode"
+	"lever/internal/kernel"
 )
 
 type Adapter struct {
@@ -77,9 +78,17 @@ func (a *Adapter) Dispatch(ctx context.Context, req runtime.Request) (*runtime.R
 	if res == nil {
 		return nil, nil
 	}
+	var toolCalls []kernel.ToolCall
+	for _, act := range res.ToolCalls {
+		name := act.Title
+		if name == "" {
+			name = act.Kind
+		}
+		toolCalls = append(toolCalls, kernel.ToolCall{Name: name})
+	}
 	return &runtime.Result{
 		SessionID: res.SessionID, Text: res.Text, Reasoning: res.Reasoning,
-		StopReason: res.StopReason,
+		StopReason: res.StopReason, ToolCalls: toolCalls,
 		Usage: runtime.Usage{
 			InputTokens: res.Usage.InputTokens, OutputTokens: res.Usage.OutputTokens,
 			TotalTokens: res.Usage.TotalTokens, ContextSize: res.Usage.ContextSize,

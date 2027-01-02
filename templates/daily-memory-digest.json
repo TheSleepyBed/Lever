@@ -15,7 +15,7 @@
    "config": {
     "at": "{{param.time}}"
    },
-   "goal": "等到每晚指定时间再放行下游",
+   "goal": "Wait until the specified nightly time, then release downstream",
    "id": "nightly",
    "preset": "at_time",
    "side_effect": "read_only",
@@ -26,7 +26,7 @@
    "depends_on": [
     "nightly"
    ],
-   "goal": "读取当天记忆与踩坑片段",
+   "goal": "Read today's memory and pitfall fragments",
    "id": "read_memory",
    "inputs": {
     "query": "{{param.query}}"
@@ -38,12 +38,12 @@
   },
   {
    "config": {
-    "prompt": "把当天记忆和踩坑总结成一条非常非常简短的知识库条目：总长不超过 120 字，只保留可复用的经验与教训，一条一行用「- 」开头，不要寒暄不要解释。条目正文同时放进 summary 和 data.output，两处写同一内容。"
+    "prompt": "Summarise today's memory and pitfalls into one very, very short knowledge-base entry: at most 120 characters total, keep only reusable experience and lessons, one item per line starting with \"- \", no small talk and no explanation. Write the entry in Chinese. Put the entry body in both summary and data.output, identical in both places."
    },
    "depends_on": [
     "read_memory"
    ],
-   "goal": "叠加总结要求",
+   "goal": "Stack the summarisation requirements",
    "id": "digest_prompt",
    "preset": "prompt",
    "side_effect": "read_only",
@@ -54,10 +54,10 @@
    "depends_on": [
     "digest_prompt"
    ],
-   "goal": "把当天记忆与踩坑总结成极简知识库条目",
+   "goal": "Summarise today's memory and pitfalls into a minimal knowledge-base entry",
    "id": "summarize",
    "inputs": {
-    "objective": "以下是当天记忆与踩坑片段，请按叠加提示词的要求总结：\n{{read_memory.data.content}}"
+    "objective": "Below are today's memory and pitfall fragments; summarise them per the stacked prompt requirements:\n{{read_memory.data.content}}"
    },
    "preset": "fast",
    "role": "writer",
@@ -75,7 +75,7 @@
    "depends_on": [
     "summarize"
    ],
-   "goal": "把总结条目作为候选塞进知识库待确认",
+   "goal": "Submit the summary entry as a knowledge-base candidate pending confirmation",
    "id": "save_candidate",
    "inputs": {
     "category": "每日总结",
@@ -91,7 +91,7 @@
    "depends_on": [
     "save_candidate"
    ],
-   "goal": "输出候选条目 id",
+   "goal": "Output the candidate entry id",
    "id": "finish",
    "inputs": {
     "candidate_id": "{{save_candidate.data.candidate_id}}",

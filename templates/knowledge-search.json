@@ -11,7 +11,7 @@
  "name": "知识库主动检索问答",
  "nodes": [
   {
-   "goal": "接收问题",
+   "goal": "Receive the question",
    "id": "start_q",
    "inputs": {
     "question": "{{param.question}}"
@@ -25,10 +25,10 @@
    "depends_on": [
     "start_q"
    ],
-   "goal": "根据问题主动给出知识库检索关键词",
+   "goal": "Proactively give knowledge-base search keywords for the question",
    "id": "make_keywords",
    "inputs": {
-    "objective": "问题：{{param.question}}\n请给出 3-6 个用于知识库模糊搜索的关键词（空格分隔，优先具体名词与术语，不要整句）。关键词串同时放进 summary 和 data.output，两处只写关键词串本身。"
+    "objective": "Question: {{param.question}}\nGive 3-6 keywords for fuzzy knowledge-base search (space-separated, prefer concrete nouns and terms, no full sentences; keep keywords in the question's language). Put the keyword string in both summary and data.output, keyword string only in both places."
    },
    "preset": "fast",
    "role": "researcher",
@@ -43,7 +43,7 @@
    "depends_on": [
     "make_keywords"
    ],
-   "goal": "用模型给的关键词模糊搜索知识库",
+   "goal": "Fuzzy-search the knowledge base with the model's keywords",
    "id": "search_kb",
    "inputs": {
     "query": "{{make_keywords.output}}"
@@ -55,12 +55,12 @@
   },
   {
    "config": {
-    "template": "检索关键词：{{keywords}}\n\n召回内容：\n{{context}}"
+    "template": "Search keywords: {{keywords}}\n\nRetrieved content:\n{{context}}"
    },
    "depends_on": [
     "search_kb"
    ],
-   "goal": "组装检索词与召回片段",
+   "goal": "Assemble the search terms and retrieved fragments",
    "id": "assemble",
    "inputs": {
     "context": "{{search_kb.data.context}}",
@@ -75,10 +75,10 @@
    "depends_on": [
     "assemble"
    ],
-   "goal": "只根据召回内容总结回答并标注来源",
+   "goal": "Answer only from the retrieved content and cite sources",
    "id": "answer",
    "inputs": {
-    "objective": "问题：{{param.question}}\n只根据下面检索到的内容总结回答，简短直接，每条结论后标注来源标题；检索内容没提到的不要编造，明确说未检索到。回答正文同时放进 summary 和 data.output，两处写同一内容。\n\n{{assemble.output}}"
+    "objective": "Question: {{param.question}}\nAnswer only from the retrieved content below, briefly and directly, citing the source title after each conclusion; never fabricate what the retrieved content does not mention — say plainly that it was not retrieved. Answer in the question's language. Put the answer body in both summary and data.output, identical in both places.\n\n{{assemble.output}}"
    },
    "preset": "fast",
    "role": "writer",
@@ -90,7 +90,7 @@
    "depends_on": [
     "answer"
    ],
-   "goal": "输出关键词与回答",
+   "goal": "Output the keywords and answer",
    "id": "finish",
    "inputs": {
     "answer": "{{answer.output}}",

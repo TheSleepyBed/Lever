@@ -11,7 +11,7 @@
  "name": "多角色审核",
  "nodes": [
   {
-   "goal": "拆解审核要点",
+   "goal": "Break down the review points",
    "id": "plan",
    "inputs": {
     "topic": "{{param.topic}}"
@@ -25,7 +25,7 @@
    "depends_on": [
     "plan"
    ],
-   "goal": "从资料角度给出意见",
+   "goal": "Give an opinion from the source-material angle",
    "id": "research_view",
    "inputs": {
     "plan": "{{plan.output}}"
@@ -39,7 +39,7 @@
    "depends_on": [
     "plan"
    ],
-   "goal": "从数据与风险角度给出意见",
+   "goal": "Give an opinion from the data and risk angle",
    "id": "analysis_view",
    "inputs": {
     "plan": "{{plan.output}}"
@@ -54,7 +54,7 @@
     "research_view",
     "analysis_view"
    ],
-   "goal": "交叉审核两方意见并裁决分歧",
+   "goal": "Cross-review both opinions and adjudicate disagreements",
    "id": "review_both",
    "inputs": {
     "analysis": "{{analysis_view.output}}",
@@ -69,7 +69,7 @@
    "depends_on": [
     "review_both"
    ],
-   "goal": "写成最终结论",
+   "goal": "Write the final conclusion",
    "id": "final_write",
    "inputs": {
     "verdict": "{{review_both.output}}"
@@ -83,7 +83,7 @@
    "depends_on": [
     "final_write"
    ],
-   "goal": "确认定稿后保存",
+   "goal": "Confirm the final draft, then save",
    "id": "approve_save",
    "preset": "approve",
    "type": "approval"
@@ -92,7 +92,7 @@
    "depends_on": [
     "approve_save"
    ],
-   "goal": "保存定稿",
+   "goal": "Save the final draft",
    "id": "save_final",
    "inputs": {
     "content": "{{final_write.output}}",

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"lever/internal/kernel"
 	"lever/internal/model/gateway"
 	"lever/internal/model/provider"
 )
@@ -65,4 +66,36 @@ func (d *DirectChat) ChatStream(ctx context.Context, system, user string,
 				}
 			}})
 	return res.Text, err
+}
+
+// ChatResponse is the layered direct call (Phase 4): the
+// executor gets content/reasoning/tool calls/metadata
+// separate, while the sink still receives kind-tagged
+// stream deltas (message|thought|tool-name) for the task
+// centre. Tool argument fragments never reach the sink.
+func (d *DirectChat) ChatResponse(ctx context.Context, system, user string,
+	sink func(kind, text string)) (kernel.ModelResponse, error) {
+	cur, err := d.settings()
+	if err != nil {
+		return kernel.ModelResponse{}, err
+	}
+	res, err := d.Gateway.ChatConversationLeased(ctx, "direct-chat", system,
+		[]provider.ConvMessage{{Role: "user", Content: user}},
+		provider.ConvOptions{Thinking: "medium", MaxOut: cur.MaxOutputTokens,
+			OnEvent: func(ev provider.ConvEvent) {
+				if sink == nil {
+					return
+				}
+				switch ev.Type {
+				case "text_delta":
+					sink("message", ev.Delta)
+				case "reasoning_delta":
+					sink("thought", ev.Delta)
+				case "tool_call":
+					if ev.ToolName != "" {
+						sink("tool", "工具："+ev.ToolName+"\n")
+					}
+				}
+			}})
+	return res.Response(), err
 }

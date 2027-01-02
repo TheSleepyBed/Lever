@@ -23,7 +23,7 @@ func New(deps *nodekit.Deps) *Handlers { return &Handlers{deps: deps} }
 func (h *Handlers) Approval(ctx context.Context, node workflow.Node, inputs map[string]any) (*workflow.Envelope, error) {
 	a := h.deps
 	if nodekit.BoolIn(node.Config, "approved") {
-		return workflow.OKEnvelope("已批准", map[string]any{"approved": true}, nil), nil
+		return workflow.OKEnvelope("Approved", map[string]any{"approved": true}, nil), nil
 	}
 	wfID := nodekit.StrIn(inputs, "_workflow_id")
 	title := nodekit.FirstNonEmpty(nodekit.StrIn(node.Config, "title"), node.Goal, nodekit.StrIn(inputs, "title", "objective"), "需要人工审批")
@@ -70,7 +70,7 @@ func (h *Handlers) Approval(ctx context.Context, node workflow.Node, inputs map[
 		})
 	}
 	a.NotifyApprovalCard(title, wfID)
-	return workflow.ApprovalEnvelope("等待人工审批："+title, "在审批中心批准或拒绝"), nil
+	return workflow.ApprovalEnvelope("Waiting for human approval: "+title, "Approve or reject in the approval centre"), nil
 }
 
 // Register returns this category's handler table entries.

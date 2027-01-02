@@ -11,7 +11,7 @@
  "name": "数据提取",
  "nodes": [
   {
-   "goal": "读取源文件",
+   "goal": "Read the source file",
    "id": "read_source",
    "inputs": {
     "path": "{{param.source}}"
@@ -25,7 +25,7 @@
    "depends_on": [
     "read_source"
    ],
-   "goal": "按字段清单提取数据，不编造缺失值",
+   "goal": "Extract data per the field list; do not fabricate missing values",
    "id": "extract_fields",
    "inputs": {
     "content": "{{read_source.output}}",
@@ -41,7 +41,7 @@
    "depends_on": [
     "extract_fields"
    ],
-   "goal": "确认提取结果后保存",
+   "goal": "Confirm the extraction result, then save",
    "id": "approve_save",
    "preset": "approve",
    "type": "approval"
@@ -50,7 +50,7 @@
    "depends_on": [
     "approve_save"
    ],
-   "goal": "保存提取结果",
+   "goal": "Save the extraction result",
    "id": "save_result",
    "inputs": {
     "content": "{{extract_fields.output}}",

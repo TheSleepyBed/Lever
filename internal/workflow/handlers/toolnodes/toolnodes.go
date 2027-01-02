@@ -34,7 +34,7 @@ func (h *Handlers) Tool(ctx context.Context, node workflow.Node, inputs map[stri
 			Inputs: inputs, Config: node.Config,
 			Timeout: time.Duration(node.TimeoutMs) * time.Millisecond}), nil
 	default:
-		return nodekit.FailedWF(errcode.UnknownPreset, "未知 tool preset："+node.Preset, ""), nil
+		return nodekit.FailedWF(errcode.UnknownPreset, "Unknown tool preset: "+node.Preset, ""), nil
 	}
 }
 

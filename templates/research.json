@@ -12,7 +12,7 @@
  "name": "资料研究",
  "nodes": [
   {
-   "goal": "搜索主题相关资料",
+   "goal": "Search for material on the topic",
    "id": "search_web",
    "inputs": {
     "depth": "{{param.depth}}",
@@ -27,7 +27,7 @@
    "depends_on": [
     "search_web"
    ],
-   "goal": "抓取搜索结果正文",
+   "goal": "Fetch the search-result page bodies",
    "id": "fetch_pages",
    "inputs": {
     "urls": "{{search_web.data.urls}}"
@@ -41,7 +41,7 @@
    "depends_on": [
     "fetch_pages"
    ],
-   "goal": "汇总资料并标注来源链接",
+   "goal": "Summarise the material and cite source links",
    "id": "summarize",
    "inputs": {
     "pages": "{{fetch_pages.output}}",
@@ -56,7 +56,7 @@
    "depends_on": [
     "summarize"
    ],
-   "goal": "把汇总写成结构化报告",
+   "goal": "Write the summary as a structured report",
    "id": "write_report",
    "inputs": {
     "summary": "{{summarize.output}}"
@@ -70,7 +70,7 @@
    "depends_on": [
     "write_report"
    ],
-   "goal": "确认报告内容后保存",
+   "goal": "Confirm the report content, then save",
    "id": "approve_save",
    "preset": "approve",
    "type": "approval"
@@ -79,7 +79,7 @@
    "depends_on": [
     "approve_save"
    ],
-   "goal": "保存研究报告",
+   "goal": "Save the research report",
    "id": "save_report",
    "inputs": {
     "content": "{{write_report.output}}",

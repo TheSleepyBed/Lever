@@ -6,14 +6,15 @@ import (
 	"path/filepath"
 	"strings"
 
+	"lever/internal/infrastructure/errcode"
 	"lever/internal/infrastructure/jsonstore"
 )
 
 // Settings is the settings-page-editable slice of the navigation
-// policy. Persisted to dataDir/browser-settings.json (0600) and
-// hot-applied to the running Manager; config.toml provides the seed
-// used until the user first saves from the UI (same pattern as
-// model settings).
+// policy. Since the settings unification (A1) it persists to
+// config.toml [browser] and hot-applies to the running Manager;
+// LoadSettings/SaveSettings below remain only so startup
+// migration can read the legacy browser-settings.json once.
 type Settings struct {
 	AllowPrivateHosts []string `json:"allow_private_hosts"`
 	AllowFakeIP       bool     `json:"allow_fake_ip"`
@@ -21,6 +22,8 @@ type Settings struct {
 	// page; empty = auto-detect. Lets users fix browser_not_found
 	// without editing config.toml.
 	ExecutablePath string `json:"executable_path,omitempty"`
+	// Kernel: auto|edge|chrome|chromium (config browser.kernel).
+	Kernel string `json:"kernel,omitempty"`
 }
 
 // SettingsFileName is the persisted browser-settings file.
@@ -34,6 +37,13 @@ func (s *Settings) Validate() error {
 	}
 	s.AllowPrivateHosts = hosts
 	s.ExecutablePath = strings.TrimSpace(s.ExecutablePath)
+	s.Kernel = strings.TrimSpace(s.Kernel)
+	switch s.Kernel {
+	case "", KernelAuto, KernelEdge, KernelChrome, KernelChromium:
+	default:
+		return &Error{Code: errcode.BrowserNotFound,
+			Message: "browser.kernel 只支持 auto/edge/chrome/chromium，收到 " + s.Kernel}
+	}
 	return nil
 }
 

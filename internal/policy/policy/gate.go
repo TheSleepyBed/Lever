@@ -55,35 +55,54 @@ type GateOptions struct {
 }
 
 // Gate folds dec + opts into one verdict. Reason explains a
-// need-approval/deny verdict for the card or envelope; it is
-// dec.Reason except for the hash-mismatch re-card.
+// need-approval/deny verdict for the card; it is dec.Reason
+// except for the hash-mismatch re-card.
 func Gate(dec Decision, opts GateOptions) (Verdict, string) {
+	return gate(dec, opts, false)
+}
+
+// GateModel is Gate with the English model-facing reason, for
+// node envelopes that downstream model nodes / the main agent
+// read. The verdict logic is identical.
+func GateModel(dec Decision, opts GateOptions) (Verdict, string) {
+	return gate(dec, opts, true)
+}
+
+func gate(dec Decision, opts GateOptions, model bool) (Verdict, string) {
+	reason := dec.Reason
+	if model {
+		reason = dec.ModelReason()
+	}
 	if dec.Allow {
-		return VerdictAllow, dec.Reason
+		return VerdictAllow, reason
 	}
 	// L4 is forbidden outright, and readonly denial is expressed
 	// as L4: a prior approval never overrides either.
 	if dec.Level >= L4 {
-		return VerdictDeny, dec.Reason
+		return VerdictDeny, reason
 	}
 	if !dec.NeedApproval {
 		// Not allowed, not cardable, below L4: unreachable from
 		// Decide* today; fail closed rather than fall through to
 		// execution.
-		return VerdictDeny, dec.Reason
+		return VerdictDeny, reason
 	}
 	if opts.Approved {
 		if opts.PinnedHash == "" && opts.CurrentHash == "" {
-			return VerdictAllow, dec.Reason
+			return VerdictAllow, reason
 		}
 		if err := approval.VerifyPinned(opts.PinnedHash, opts.CurrentHash); err != nil {
+			if model {
+				return VerdictNeedApproval,
+					"Content changed after approval; re-approval is required (approved parameters do not match execution parameters)"
+			}
 			return VerdictNeedApproval,
 				"批准后内容已变化，需重新审批（批准参数与执行参数不一致）"
 		}
-		return VerdictAllow, dec.Reason
+		return VerdictAllow, reason
 	}
 	if int(dec.Level) <= opts.AutoMaxLevel {
-		return VerdictAllow, dec.Reason
+		return VerdictAllow, reason
 	}
-	return VerdictNeedApproval, dec.Reason
+	return VerdictNeedApproval, reason
 }

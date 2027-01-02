@@ -15,6 +15,7 @@ func Collect(diskPath string) (Metrics, error) {
 	return Metrics{At: time.Now().UTC(), TotalBytes: -1, AvailableBytes: -1,
 		CommitLimitBytes: -1, CommitUsedBytes: -1,
 		ProcessRSSBytes: int64(ms.Sys), PrivateBytes: -1,
-		CompressedBytes: -1, DiskFreeBytes: -1, DiskTotalBytes: -1,
+		CompressedBytes: -1, CgroupWorkingSetBytes: -1,
+		CgroupLimitBytes: -1, DiskFreeBytes: -1, DiskTotalBytes: -1,
 		DiskPath: diskPath}, nil
 }

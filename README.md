@@ -4,7 +4,7 @@
 
 [English](README.md) | [中文](README.zh-CN.md)
 
-Current release: **v0.40** — see [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
+Current release: **v0.41** — see [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
 Lever lets a capability-limited local model complete complex work under strict
 resource limits, through reliable tool calling, task decomposition, state
@@ -29,7 +29,7 @@ This repository contains the full source code:
 
 Prebuilt packages are published on the
 [Releases page](https://github.com/TheSleepyBed/Lever/releases):
-`lever-windows-v0.40.zip` and `lever-linux-v0.40.zip`
+`lever-windows-v0.41.zip` and `lever-linux-v0.41.zip`
 (versioned file names, single top-level `Lever/` folder; built by
 `scripts/package.sh` / `scripts/package.ps1`, which assert that no
 runtime data, secrets, node_modules or screenshots enter the package).

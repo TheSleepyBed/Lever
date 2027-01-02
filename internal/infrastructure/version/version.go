@@ -9,8 +9,8 @@
 package version
 
 // Version is the current release version, v-prefixed.
-const Version = "v0.40"
+const Version = "v0.41"
 
 // Semver is Version without the v prefix, for package.json-style
-// consumers ("0.40.0").
-const Semver = "0.40.0"
+// consumers ("0.41.0").
+const Semver = "0.41.0"
