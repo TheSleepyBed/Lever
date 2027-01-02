@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"lever/internal/agent/conversation"
 	"lever/internal/agent/daemon"
 	"lever/internal/agent/envreport"
 	"lever/internal/agent/runtime"
@@ -44,6 +45,7 @@ import (
 	"lever/internal/infrastructure/env"
 	"lever/internal/infrastructure/registrystore"
 	"lever/internal/infrastructure/resource"
+	"lever/internal/infrastructure/secrets"
 	"lever/internal/infrastructure/state"
 	"lever/internal/infrastructure/storage"
 	"lever/internal/infrastructure/version"
@@ -185,6 +187,12 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 	a := &App{cfg: cfg, dataDir: dataDir, workspace: workspace, log: obs.OrNop(log),
 		metrics: metrics, bus: bus, llm: llm, store: store, core: core,
 		recorder: recorder, started: time.Now()}
+	// Settings unification (A1): config.toml owns [permissions]
+	// too; secret values resolve stored-first, env-fallback.
+	settingsStore := SettingsConfigStore{Path: configPathFor(cfg, dataDir)}
+	secretStore := secrets.New(dataDir)
+	policy.UseConfigFile(settingsStore.Path)
+	cfgValues := cfg.Values()
 	// Bus events get retention via the recorder (fan-out and
 	// throttling semantics unchanged).
 	if bus != nil {
@@ -220,14 +228,25 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		direct := &appchat.DirectChat{Gateway: a.gateway, Settings: llm.Settings}
 		core.Executor.DirectChat = direct.Chat
 		core.Executor.DirectChatStream = direct.ChatStream
+		core.Executor.DirectChatResponse = direct.ChatResponse
 	}
 
 	a.runner = tools.NewRunner(workspace, log, metrics)
 	if progs := parsePrograms(cfg.Tools.AllowedPrograms); len(progs) > 0 {
 		ce, err := tools.NewControlledExecutor(workspace, tools.ControlledExecutor{
 			AllowedPrograms: progs,
-			EnvAllowlist:    []string{"PATH", "HOME", "LANG", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR"},
-			OutputDir:       filepath.Join(dataDir, "tool-output"),
+			// Proxy/CA variables pass through so shell tools
+			// (curl/node) see the same egress + trust setup as
+			// the user's own terminal; without them a proxy-only
+			// or MITM-CA environment fails in shell but works
+			// interactively. Values come from the parent env
+			// only (buildEnv), never from the model.
+			EnvAllowlist: []string{"PATH", "HOME", "LANG", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR",
+				"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+				"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+				"NODE_USE_SYSTEM_CA", "NODE_EXTRA_CA_CERTS",
+				"SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"},
+			OutputDir: filepath.Join(dataDir, "tool-output"),
 		})
 		if err != nil {
 			a.log.Warn("controlled_executor_failed", "err", err.Error())
@@ -242,27 +261,16 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		}
 	}
 
-	// Search (off by default, fail-closed).
-	if cfg.Search.Mode != "" && cfg.Search.Mode != search.ModeOff {
-		base := cfg.Search.LocalURL
-		if cfg.Search.Mode == search.ModeVPS {
-			base = cfg.Search.VPSURL
-		}
-		sc, err := search.New(search.Config{
-			Mode: cfg.Search.Mode, BaseURL: base,
-			APIKey:   envVal(cfg.Search.APIKeyEnv),
-			Username: cfg.Search.Username,
-			Password: envVal(cfg.Search.PasswordEnv),
-			Timeout:  time.Duration(cfg.Search.TimeoutMs) * time.Millisecond,
-			Retries:  cfg.Search.Retries, MaxResults: cfg.Search.MaxResults,
-		})
-		if err != nil {
-			a.log.Warn("search_init_failed", "err", err.Error())
-		} else {
-			a.search = sc
-		}
+	// Search (off by default, fail-closed). Key/password resolve
+	// stored-secret-first, env-fallback (settings page password
+	// boxes; *_env keys only name the env override).
+	if sc, err := buildSearchClient(cfgValues, secretStore); err != nil {
+		a.log.Warn("search_init_failed", "err", err.Error())
+	} else {
+		a.search = sc
 	}
-	a.fetch = fetch.New(fetch.Config{})
+	// a.fetch is built below, once the shared browser network
+	// settings (allowlist / fake-IP / proxy) are parsed.
 	// Absolute paths only: a relative --user-data-dir can be ignored
 	// by Chromium on Windows, silently reusing the daily profile.
 	profileDir := cfg.Browser.ProfileDir
@@ -284,13 +292,9 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		a.log.Warn("browser_allow_private_hosts_invalid", "err", err.Error())
 		allowPrivate = nil
 	}
-	// Settings-page values (persisted) win over the config seed.
-	browserSettings := browser.Settings{AllowPrivateHosts: allowPrivate, AllowFakeIP: cfg.Browser.AllowFakeIP, ExecutablePath: cfg.Browser.Executable}
-	if persisted, ok, err := browser.LoadSettings(dataDir, browserSettings); err != nil {
-		a.log.Warn("browser_settings_load_failed", "err", err.Error())
-	} else if ok {
-		browserSettings = persisted
-	}
+	// config.toml [browser] is the single source of truth
+	// (legacy browser-settings.json was migrated at startup).
+	browserSettings := browser.Settings{AllowPrivateHosts: allowPrivate, AllowFakeIP: cfg.Browser.AllowFakeIP, ExecutablePath: cfg.Browser.Executable, Kernel: cfg.Browser.Kernel}
 	var extraArgs []string
 	for _, a := range strings.Split(cfg.Browser.ExtraArgs, ";") {
 		if a = strings.TrimSpace(a); a != "" {
@@ -298,14 +302,41 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		}
 	}
 	allowFakeIP := browserSettings.AllowFakeIP
+	browserEnabled := cfg.Browser.Enabled
 	a.browser = browser.New(browser.Config{
+		Enabled:    &browserEnabled, // independent MCP module, default on
 		ExtraArgs:  extraArgs,
+		Kernel:     browserSettings.Kernel,
+		Runtime:    cfg.Browser.Runtime,
+		NodePath:   cfg.Browser.NodePath,
 		Executable: browserSettings.ExecutablePath, ProfileDir: profileDir,
 		Policy:      browser.Policy{AllowPrivateHosts: browserSettings.AllowPrivateHosts, AllowFakeIP: &allowFakeIP},
-		DownloadDir: downloadDir, Headless: cfg.Browser.Headless, NoSandbox: cfg.Browser.NoSandbox, ProxyURL: cfg.Browser.ProxyURL,
+		DownloadDir: downloadDir, UploadRoot: workspace, Headless: cfg.Browser.Headless, NoSandbox: cfg.Browser.NoSandbox, ProxyURL: cfg.Browser.ProxyURL,
 		IdleTimeout: time.Duration(cfg.Browser.IdleTimeoutMs) * time.Millisecond,
 		ErrorSink:   a.recorder.Add, // browser_error records -> observability ring
 	})
+	// Fetch shares the browser's network environment judgement
+	// (allow_private_hosts / allow_fake_ip / proxy_url): one
+	// setting, both tools. Before this, fetch ran with an empty
+	// config and blocked every public site behind Clash fake-IP
+	// DNS while the browser allowed it. TLS stays verified
+	// against the system pool; the two env escape hatches are
+	// explicit opt-ins, logged loudly, never fallbacks.
+	insecureTLS := env.Get(env.LeverFetchInsecureTLS) == "1"
+	if insecureTLS {
+		a.log.Warn("fetch_tls_verification_disabled", "env", env.LeverFetchInsecureTLS,
+			"detail", "LEVER_FETCH_INSECURE_TLS=1: fetch 不再验证 TLS 证书，中间人可篡改抓取内容；优先把本地代理 CA 装入系统池或用 LEVER_FETCH_EXTRA_CA")
+	}
+	a.fetch = fetch.New(fetch.Config{
+		AllowPrivateHosts:  browserSettings.AllowPrivateHosts,
+		AllowFakeIP:        &allowFakeIP,
+		ProxyURL:           cfg.Browser.ProxyURL,
+		ExtraCAFile:        env.Get(env.LeverFetchExtraCA),
+		InsecureSkipVerify: insecureTLS,
+	})
+	if err := a.fetch.ExtraCAError(); err != nil {
+		a.log.Warn("fetch_extra_ca_ignored", "err", err.Error())
+	}
 
 	mem, err := memory.Open(filepath.Join(dataDir, "memory"))
 	if err != nil {
@@ -321,7 +352,7 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 	ks, err := retrieval.Open(filepath.Join(dataDir, "knowledge"), retrieval.EmbedConfig{
 		BaseURL: cfg.Knowledge.EmbeddingBaseURL,
 		Model:   cfg.Knowledge.EmbeddingModel,
-		APIKey:  env.Get(cfg.Knowledge.EmbeddingAPIKeyEnv),
+		APIKey:  resolveSecret(secretStore, "embedding_api_key", cfg.Knowledge.EmbeddingAPIKeyEnv),
 	})
 	if err != nil {
 		a.log.Warn("knowledge_open_failed", "err", err.Error())
@@ -423,6 +454,9 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 
 	// Resource gate (danger pauses dispatch).
 	thresholds := resource.LeverThresholds(int64(cfg.Limits.DaemonRSSHardMB))
+	thresholds.CommitMode = cfg.Limits.CommitGate
+	thresholds.WarningAvailPct = cfg.Limits.WarningAvailPct
+	thresholds.DangerAvailPct = cfg.Limits.DangerAvailPct
 	gate, err := resource.NewGate(thresholds, func() (resource.Metrics, error) {
 		return resource.Collect(dataDir)
 	})
@@ -433,14 +467,10 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 	}
 
 	// Notify hub (Telegram only when configured; web via SSE/bus).
-	var senders []notify.Sender
-	if cfg.Notify.Enabled {
-		token := envVal(cfg.Notify.TelegramTokenEnv)
-		if token != "" && cfg.Notify.TelegramChatID != "" {
-			senders = append(senders, &notify.Telegram{Token: token, ChatID: cfg.Notify.TelegramChatID})
-		} else {
-			a.log.Warn("notify_enabled_but_unconfigured", "hint", "set telegram token env + chat id")
-		}
+	// Token resolves stored-secret-first, env-fallback.
+	senders := telegramSenders(cfgValues, secretStore)
+	if cfg.Notify.Enabled && len(senders) == 0 {
+		a.log.Warn("notify_enabled_but_unconfigured", "hint", "在设置页填 Telegram token + chat id，或设置 token 环境变量")
 	}
 	a.notify = notify.NewHub(5*time.Minute, senders...)
 	// Notify failures land in the same JSONL log as everything
@@ -452,7 +482,18 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 	// the move; every patrol/heal/notify decision is patrol's.
 	var stopBrowser func(ctx context.Context) error
 	if a.browser != nil {
-		stopBrowser = a.browser.Stop
+		// Watchdog reclamation goes through the guarded stop:
+		// even if the patrol pre-check raced a new session /
+		// handoff / approval, the manager re-checks and skips
+		// instead of killing an in-use browser. Explicit user
+		// stop (browser page / settings) still uses Stop.
+		stopBrowser = func(ctx context.Context) error {
+			stopped, reason, err := a.browser.StopIfIdle(ctx)
+			if err == nil && !stopped {
+				a.log.Warn("watchdog_browser_recycle_skipped", "reason", reason)
+			}
+			return err
+		}
 	}
 	a.patrol = patrol.New(patrol.Deps{
 		Log: a.log, Bus: bus, Notify: a.notify, Gate: a.gate, Backup: a.backup,
@@ -489,6 +530,12 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 			return true, st.Running, st.CurrentURL
 		},
 		StopBrowser: stopBrowser,
+		BrowserRecycleBlock: func() string {
+			if a.browser == nil {
+				return ""
+			}
+			return a.browser.RecycleBlockReason()
+		},
 		CloseACP: func() error {
 			if a.core != nil && a.core.ACP != nil {
 				return a.core.ACP.Close()
@@ -544,12 +591,9 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		SubmitWorkflow: a.sched.Submit, SubmitTask: submitTask,
 	})
 	a.watchdog = a.patrol.BuildWatchdog()
-	// ChatSearch only when a search backend exists, so 对话中心 can
-	// honestly disable the 智能搜索 capsule when mode=off.
-	var chatSearch func(ctx context.Context, query string) (string, error)
-	if a.search != nil {
-		chatSearch = a.chatSearch
-	}
+	// ChatSearch checks a.search at call time: enabling search
+	// in settings hot-rebuilds the client without a restart.
+	chatSearch := a.chatSearch
 
 	// Application services for the migrated domains are assembled
 	// here (migration M8) and injected; api no longer builds them
@@ -573,6 +617,10 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		Engine: a.approvals, Rows: taskApprovalRows(coreStorage(core)),
 		Tasks: coreTasks(core), Sched: a.sched,
 		Committer: nodeDecisionCommitter(a.approvalCards),
+	}
+	recipesSvc := &recipes.Service{
+		DataDir: dataDir, CustomNodes: customNodesSvc,
+		Metrics: metrics, Log: log,
 	}
 	tasksSvc := &apptasks.Service{
 		Tasks: coreTasks(core), Events: taskEventRows(coreStorage(core)),
@@ -635,12 +683,9 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 				return core.DSH.SetManualPath(ctx, path)
 			},
 		},
-		System: systemSvc,
-		Policy: &apppolicy.Service{DataDir: dataDir},
-		Recipes: &recipes.Service{
-			DataDir: dataDir, CustomNodes: customNodesSvc,
-			Metrics: metrics, Log: log,
-		},
+		System:  systemSvc,
+		Policy:  &apppolicy.Service{DataDir: dataDir},
+		Recipes: recipesSvc,
 		Canvas: &canvas.Service{
 			DataDir: dataDir, Workspace: workspace,
 			Sched: a.sched, Store: storeAs[canvas.WorkflowReader](store), Metrics: metrics,
@@ -648,6 +693,7 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		CustomNodes: customNodesSvc,
 		Browser: &appbrowser.Service{
 			DataDir: dataDir, Manager: a.browser, Log: log,
+			Config: settingsStore,
 		},
 		Knowledge: &appknowledge.Service{
 			Memory: a.memory, Retrieval: a.knowledge, Wiki: a.wiki,
@@ -659,7 +705,9 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		},
 		Chat: &appchat.Service{
 			DataDir: dataDir, Gateway: a.gateway, Tasks: tasksSvc,
-			Metrics: metrics, Search: chatSearch,
+			Conversations: conversationStore(store, core),
+			Recipes:       recipesSvc,
+			Metrics:       metrics, Search: chatSearch,
 			SearchStatus:    systemSvc.SearchStatus,
 			WorkspaceDir:    cfg.WorkspaceDir,
 			SystemWorkspace: workspace,
@@ -677,6 +725,17 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 			FallbackProvider: cfg.Model.Provider,
 			FallbackBaseURL:  cfg.Model.BaseURL,
 			FallbackModel:    cfg.Model.Name,
+			Config:           settingsStore,
+			Secrets:          secretStore,
+			OnConfigChanged:  a.onConfigChanged(secretStore),
+			BrowserDetect: func(kernel, executable string) map[string]any {
+				det := browser.DetectKernel(kernel, executable)
+				return map[string]any{
+					"kernel": det.Kernel, "actual": det.Actual,
+					"actual_name": det.ActualName, "path": det.Path,
+					"searched": det.Searched, "error": det.Error, "hint": det.Hint,
+				}
+			},
 		},
 	}
 	a.apiSrv = api.New(api.Options{
@@ -684,8 +743,11 @@ func Build(cfg *config.Config, dataDir, workspace string, log obs.Logger,
 		HasWorkspace: true,
 		DiagnosticsConfig: func() map[string]any {
 			return map[string]any{
-				"ui":     map[string]any{"mode": cfg.UI.Mode, "listen": cfg.UI.Listen},
-				"search": map[string]any{"mode": cfg.Search.Mode},
+				// Browser section was missing entirely, making
+				// launch failures undiagnosable after the fact.
+				"browser": cfg.Summary()["browser"],
+				"ui":      map[string]any{"mode": cfg.UI.Mode, "listen": cfg.UI.Listen},
+				"search":  map[string]any{"mode": cfg.Search.Mode},
 				"limits": map[string]any{
 					"daemon_rss_hard_mb": cfg.Limits.DaemonRSSHardMB,
 					"max_llm_jobs":       cfg.Limits.MaxLLMJobs,
@@ -730,10 +792,6 @@ func parsePrograms(s string) map[string]string {
 	return out
 }
 
-// envVal reads a config-named env var ("" name = unset); the
-// read itself lives in infrastructure/env.
-func envVal(name string) string { return env.Get(name) }
-
 // toolRegistry assembles the Tool Integration layer (ADR-0007)
 // from the App's current tool implementations. It is built per
 // call — cheap value structs, no state — so late wiring and test
@@ -765,7 +823,7 @@ func (a *App) toolRegistry() *adapter.Registry {
 // tool invocation.
 func (a *App) chatSearch(ctx context.Context, query string) (string, error) {
 	if a.search == nil {
-		return "", fmt.Errorf("搜索未启用：config [search] mode=local|vps 后可用")
+		return "", fmt.Errorf("search is not enabled: set config [search] mode=local|vps to use it")
 	}
 	res := a.toolRegistry().Invoke(ctx, adapter.Request{
 		Kind: adapter.KindSearch, Inputs: map[string]any{"query": query, "language": "zh-CN"},
@@ -978,4 +1036,19 @@ func (a modelProbeAdapter) Probe(ctx context.Context) map[string]any {
 func (a modelProbeAdapter) Endpoint() (string, string) {
 	cur := a.llm.Settings()
 	return cur.BaseURL, cur.Model
+}
+
+// conversationStore returns the canonical conversation-history
+// repository over the shared state.db handle (Phase 1), or nil
+// in partial assemblies without a database (chat then keeps
+// the legacy stateless behaviour). The typed-nil guard mirrors
+// storeAs: a nil store must become a true nil interface.
+func conversationStore(store *state.Store, core *daemon.Core) conversation.Store {
+	if store != nil {
+		return store.Conversations(nil)
+	}
+	if cs := coreStorage(core); cs != nil {
+		return cs.Conversations(nil)
+	}
+	return nil
 }

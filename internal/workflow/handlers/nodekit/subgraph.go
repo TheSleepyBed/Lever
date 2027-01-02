@@ -37,7 +37,7 @@ var DefaultPresets = map[string]string{
 func SubgraphWorkflow(node workflow.Node) (*workflow.Workflow, error) {
 	raw, ok := node.Config["subgraph"]
 	if !ok || raw == nil {
-		return nil, fmt.Errorf("容器节点 %s 没有子图（双击节点进子图编辑）", node.ID)
+		return nil, fmt.Errorf("container node %s has no subgraph (double-click the node to edit the subgraph)", node.ID)
 	}
 	blob, err := json.Marshal(raw)
 	if err != nil {
@@ -56,10 +56,10 @@ func SubgraphWorkflow(node workflow.Node) (*workflow.Workflow, error) {
 		} `json:"edges"`
 	}
 	if err := json.Unmarshal(blob, &sg); err != nil {
-		return nil, fmt.Errorf("子图格式无效: %w", err)
+		return nil, fmt.Errorf("invalid subgraph format: %w", err)
 	}
 	if len(sg.Nodes) == 0 {
-		return nil, fmt.Errorf("容器节点 %s 的子图是空的", node.ID)
+		return nil, fmt.Errorf("container node %s has an empty subgraph", node.ID)
 	}
 	nodes := make([]workflow.Node, 0, len(sg.Nodes))
 	byID := map[string]int{}
@@ -183,13 +183,13 @@ func SubgraphWorkflow(node workflow.Node) (*workflow.Workflow, error) {
 		}
 		to, ok := byID[e.To]
 		if !ok {
-			return nil, fmt.Errorf("子图边指向未知节点 %q", e.To)
+			return nil, fmt.Errorf("subgraph edge points to unknown node %q", e.To)
 		}
 		if _, ok := byID[e.From]; !ok {
-			return nil, fmt.Errorf("子图边来自未知节点 %q", e.From)
+			return nil, fmt.Errorf("subgraph edge comes from unknown node %q", e.From)
 		}
 		if e.From == e.To {
-			return nil, fmt.Errorf("子图节点 %q 不能自环", e.From)
+			return nil, fmt.Errorf("subgraph node %q cannot self-loop", e.From)
 		}
 		found := false
 		for _, d := range nodes[to].DependsOn {
@@ -225,9 +225,10 @@ func SubgraphWorkflow(node workflow.Node) (*workflow.Workflow, error) {
 
 // InnerPolicyNeed is one inner node/round that needs a human.
 type InnerPolicyNeed struct {
-	Round  int    `json:"round"`
-	NodeID string `json:"node_id"`
-	Reason string `json:"reason"`
+	Round    int    `json:"round"`
+	NodeID   string `json:"node_id"`
+	Reason   string `json:"reason"`
+	ReasonEN string `json:"reason_en,omitempty"`
 }
 
 // innerNodeDecision judges one inner node for one round with the
@@ -265,7 +266,8 @@ func (a *Deps) InnerNodeDecision(n workflow.Node, inject map[string]any) policy.
 	perms := policy.LoadPermissions(dataDir)
 	if legacy := policy.Decide(SpecOf(sn)); legacy.Level >= policy.L4 {
 		return policy.Decision{Allow: false, NeedApproval: false, Level: policy.L4,
-			Reason: "denied: 子图节点 " + n.ID + " 是 L4 破坏性操作，禁止执行"}
+			Reason:   "denied: 子图节点 " + n.ID + " 是 L4 破坏性操作，禁止执行",
+			ReasonEN: "denied: subgraph node " + n.ID + " is an L4 destructive action and must not execute"}
 	}
 	dec := policy.DecideWithPermissionsInWorkspace(SpecOf(sn), perms, workspace)
 
@@ -280,13 +282,15 @@ func (a *Deps) InnerNodeDecision(n workflow.Node, inject map[string]any) policy.
 		switch perms.Mode {
 		case policy.ModeReadonly:
 			return policy.Decision{Allow: false, Level: policy.L4,
-				Reason: "denied: 只读模式禁止写角色 " + role + "（子图节点 " + n.ID + "）"}
+				Reason:   "denied: 只读模式禁止写角色 " + role + "（子图节点 " + n.ID + "）",
+				ReasonEN: "denied: read-only mode forbids write role " + role + " (subgraph node " + n.ID + ")"}
 		case policy.ModeFull:
 			// full access: allowed below
 		default:
 			if dec.Allow {
 				dec = policy.Decision{Allow: false, NeedApproval: true, Level: policy.L2,
-					Reason: "子图写角色 " + role + " 需批量审批（节点 " + n.ID + "）"}
+					Reason:   "子图写角色 " + role + " 需批量审批（节点 " + n.ID + "）",
+					ReasonEN: "Subgraph write role " + role + " needs batch approval (node " + n.ID + ")"}
 			}
 		}
 		return dec
@@ -299,7 +303,8 @@ func (a *Deps) InnerNodeDecision(n workflow.Node, inject map[string]any) policy.
 			!perms.WhitelistedPath(action, policy.NodePath(SpecOf(sn))) &&
 			!strings.Contains(dec.Reason, "白名单") {
 			return policy.Decision{Allow: false, NeedApproval: true, Level: policy.L2,
-				Reason: "循环内层" + action + "操作需批量审批（节点 " + n.ID + "）"}
+				Reason:   "循环内层" + action + "操作需批量审批（节点 " + n.ID + "）",
+				ReasonEN: "Loop inner " + action + " action needs batch approval (node " + n.ID + ")"}
 		}
 	}
 	return dec
@@ -323,12 +328,14 @@ func (a *Deps) ScanInnerPolicy(sub *workflow.Workflow, rounds int, items []any,
 			// stands even when the container was approved.
 			verdict, reason := policy.Gate(dec, policy.GateOptions{
 				AutoMaxLevel: -1, Approved: approved})
+			_, reasonModel := policy.GateModel(dec, policy.GateOptions{
+				AutoMaxLevel: -1, Approved: approved})
 			switch verdict {
 			case policy.VerdictDeny:
-				return FailedWF(errcode.PolicyDenied, reason, ""), nil
+				return FailedWF(errcode.PolicyDenied, reasonModel, ""), nil
 			case policy.VerdictNeedApproval:
 				needs = append(needs, InnerPolicyNeed{
-					Round: i + 1, NodeID: n.ID, Reason: reason})
+					Round: i + 1, NodeID: n.ID, Reason: reason, ReasonEN: reasonModel})
 			}
 		}
 	}
@@ -472,11 +479,11 @@ func ResolveCustomDefinition(deps *Deps, node workflow.Node) (*customnode.Defini
 	if snap, present := node.Config["custom_definition"]; present && snap != nil {
 		def, err := customnode.FromSnapshot(snap)
 		if err != nil {
-			return nil, FailedWF(errcode.CustomNodeBadSnapshot, "自定义节点定义快照不合法："+err.Error(), "")
+			return nil, FailedWF(errcode.CustomNodeBadSnapshot, "Custom node definition snapshot is invalid: "+err.Error(), "")
 		}
 		if node.Preset != "" && node.Preset != def.ID {
 			return nil, FailedWF(errcode.CustomNodeIDMismatch,
-				fmt.Sprintf("自定义节点 preset %q 与定义快照 id %q 不一致", node.Preset, def.ID), "")
+				fmt.Sprintf("Custom node preset %q does not match definition snapshot id %q", node.Preset, def.ID), "")
 		}
 		// Hash pin is mandatory (R04-17): a snapshot without
 		// custom_hash was never pinned by the library/import path,
@@ -484,11 +491,11 @@ func ResolveCustomDefinition(deps *Deps, node workflow.Node) (*customnode.Defini
 		claimed, ok := node.Config["custom_hash"].(string)
 		if !ok || claimed == "" {
 			return nil, FailedWF(errcode.CustomNodeHashMissing,
-				"自定义节点快照缺少 custom_hash 哈希钉，已拒绝执行（请从节点库重新拖入）", "")
+				"Custom node snapshot lacks the custom_hash pin and was refused (drag it in again from the node library)", "")
 		}
 		if !def.HashMatches(claimed) {
 			return nil, FailedWF(errcode.CustomNodeHashMismatch,
-				"自定义节点快照哈希不匹配，已拒绝执行（定义可能被篡改，请从节点库重新拖入）", "")
+				"Custom node snapshot hash mismatch; execution refused (the definition may have been tampered with — drag it in again from the node library)", "")
 		}
 		def.Hash = def.ComputeHash()
 		// Review gate (v0.31): the owner's own definitions run
@@ -499,15 +506,15 @@ func ResolveCustomDefinition(deps *Deps, node workflow.Node) (*customnode.Defini
 			lib.ComputeHash() == def.Hash {
 			if lib.NeedsReview() {
 				return nil, FailedWF(errcode.CustomNodePendingReview,
-					"外部自定义节点「"+def.Name+"」待主人审核一次后才能运行",
-					"在画布节点库「自定义节点」的待审核列表里查看定义并通过，或删除它")
+					"External custom node \""+def.Name+"\" must pass one owner review before it can run",
+					"Review and approve the definition in the canvas node library custom-node pending list, or delete it")
 			}
 			return def, nil
 		}
 		if def.CreatedBy == "agent" || def.CreatedBy == "import" {
 			return nil, FailedWF(errcode.CustomNodePendingReview,
-				"外部自定义节点「"+def.Name+"」尚未审核，已拒绝运行",
-				"先导入节点库并在待审核列表里通过，或删除该节点")
+				"External custom node \""+def.Name+"\" is not reviewed yet; running it was refused",
+				"Import it into the node library and approve it in the pending list first, or delete the node")
 		}
 		return def, nil
 	}
@@ -516,18 +523,18 @@ func ResolveCustomDefinition(deps *Deps, node workflow.Node) (*customnode.Defini
 		id, _ = node.Config["custom_node_id"].(string)
 	}
 	if id == "" {
-		return nil, FailedWF(errcode.CustomNodeMissingID, "自定义节点缺少 preset/custom_node_id", "")
+		return nil, FailedWF(errcode.CustomNodeMissingID, "Custom node is missing preset/custom_node_id", "")
 	}
 	def, err := customnode.Get(deps.DataDir, id)
 	if err != nil {
 		return nil, FailedWF(errcode.CustomNodeNotFound,
-			"自定义节点定义 "+id+" 不在节点库中（可能已被删除）："+err.Error(),
-			"重新注册该定义，或从节点库重新拖入带快照的节点")
+			"Custom node definition "+id+" is not in the node library (it may have been deleted): "+err.Error(),
+			"Re-register the definition, or drag in a snapshotted node from the node library again")
 	}
 	if def.NeedsReview() {
 		return nil, FailedWF(errcode.CustomNodePendingReview,
-			"外部自定义节点「"+def.Name+"」待主人审核一次后才能运行",
-			"在画布节点库「自定义节点」的待审核列表里查看定义并通过，或删除它")
+			"External custom node \""+def.Name+"\" must pass one owner review before it can run",
+			"Review and approve the definition in the canvas node library custom-node pending list, or delete it")
 	}
 	return def, nil
 }
@@ -555,8 +562,8 @@ func (a *Deps) NodePolicy(node workflow.Node) workflow.ExecutionPolicy {
 		p.AttemptTimeoutMs = def.TimeoutMs
 		p.TimeoutCode = workflow.ErrCodeCustomNodeTimeout
 		p.TimeoutSummary = fmt.Sprintf(
-			"自定义节点「%s」执行超过 timeout_ms=%d", def.Name, def.TimeoutMs)
-		p.TimeoutHint = "调大定义里的 timeout_ms，或优化内层执行"
+			"Custom node \"%s\" exceeded timeout_ms=%d", def.Name, def.TimeoutMs)
+		p.TimeoutHint = "Raise timeout_ms in the definition, or optimise the inner execution"
 		p.TimeoutData = map[string]any{
 			"custom_node_id":   def.ID,
 			"custom_node_name": def.Name,

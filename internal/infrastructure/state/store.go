@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"lever/internal/infrastructure/approvalstore"
+	"lever/internal/infrastructure/conversationstore"
 	"lever/internal/infrastructure/database"
 	"lever/internal/kernel"
 	"lever/internal/observability/obs"
@@ -106,6 +107,14 @@ func New(handle *database.DB, log obs.Logger) *Store {
 // raw handle escaping infrastructure.
 func (s *Store) ApprovalCards(log obs.Logger) *approvalstore.Store {
 	return approvalstore.New(s.handle, log)
+}
+
+// Conversations returns the canonical conversation-history
+// repository over the same shared handle (Phase 1), so
+// compose can wire the chat application service without the
+// raw handle escaping infrastructure.
+func (s *Store) Conversations(log obs.Logger) *conversationstore.Store {
+	return conversationstore.New(s.handle, log)
 }
 
 // Close releases the handle only when this Store opened it

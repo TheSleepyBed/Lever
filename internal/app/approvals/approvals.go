@@ -98,14 +98,59 @@ func (s *Service) PendingApprovals() []map[string]any {
 // files and commands, the hash being approved, and when it
 // expires. Empty slices (not null) so the UI can render lists
 // unconditionally; "未声明" is shown client-side when empty.
+// approvalEN renders the English twin of a generated approval
+// title/detail/scope/budget (English UI mode). User/model-written
+// text has no twin and passes through unchanged in both modes.
+func approvalEN(s string) string {
+	switch s {
+	case "需要人工审批":
+		return "Human approval required"
+	case "挂起不占模型租约、不堵队列":
+		return "Suspended: holds no model lease, does not block the queue"
+	case "批准后继续执行该节点及其后续动作；拒绝则该动作不执行。挂起不占模型租约。":
+		return "Approving continues this node and what follows; rejecting skips the action. Suspension holds no model lease."
+	case "服务停止时该节点正在运行，结果未知，未自动重跑。批准=确认后重新执行该节点；拒绝=标记失败。下游节点的审批（如有）需等此处确认后再生效。":
+		return "This node was running when the service stopped; its outcome is unknown and it was not re-run automatically. Approve = re-execute after confirming; reject = mark failed. Downstream approvals take effect only after this is resolved."
+	case "风险等级 L2 · 批准后继续后续节点":
+		return "Risk level L2 · approving continues to the next nodes"
+	}
+	if rest, ok := strings.CutPrefix(s, "工作流审批 "); ok {
+		return "Workflow approval " + rest
+	}
+	if rest, ok := strings.CutPrefix(s, "风险等级 "); ok {
+		return "Risk level " + rest
+	}
+	if strings.HasPrefix(s, "按计划移动 ") && strings.HasSuffix(s, " 个文件（含 workspace 外路径）") {
+		n := strings.TrimSuffix(strings.TrimPrefix(s, "按计划移动 "), " 个文件（含 workspace 外路径）")
+		return "Move " + n + " file(s) as planned (including paths outside the workspace)"
+	}
+	if i := strings.Index(s, " · 节点 "); i >= 0 {
+		head, tail := s[:i], s[i+len(" · 节点 "):]
+		if node, ok := strings.CutSuffix(tail, " 等待审批"); ok {
+			return head + " · node " + node + " awaiting approval"
+		}
+		if node, ok := strings.CutSuffix(tail, " 结果待确认"); ok {
+			return head + " · node " + node + " outcome unconfirmed"
+		}
+	}
+	if strings.HasPrefix(s, "批准后继续后续节点。批准只豁免下方列明路径的 workspace 外一项；删除/执行/写脚本等动作仍需各自审批。") {
+		return strings.Replace(s,
+			"批准后继续后续节点。批准只豁免下方列明路径的 workspace 外一项；删除/执行/写脚本等动作仍需各自审批。",
+			"Approving continues to the next nodes. Approval only waives the outside-workspace item for the paths listed below; delete/execute/script-writing actions still need their own approval.", 1)
+	}
+	return s
+}
+
 func approvalDTO(id, title, detail, risk, wfID, nodeID, taskID, kind string) map[string]any {
 	if risk == "" {
 		risk = "L2"
 	}
 	return map[string]any{
-		"id": id, "title": title, "detail": detail,
-		"scope": "风险等级 " + risk, "risk": risk,
+		"id": id, "title": title, "title_en": approvalEN(title),
+		"detail": detail, "detail_en": approvalEN(detail),
+		"scope": "风险等级 " + risk, "scope_en": "Risk level " + risk, "risk": risk,
 		"budget":      "挂起不占模型租约、不堵队列",
+		"budget_en":   approvalEN("挂起不占模型租约、不堵队列"),
 		"workflow_id": wfID, "node_id": nodeID,
 		"task": taskID, "task_id": taskID, "kind": kind, "status": "pending",
 		"files": []string{}, "commands": []string{}, "hash": "", "content_hash": "",
@@ -123,6 +168,7 @@ func enrichApprovalDTO(dto map[string]any, req *approval.Request) {
 	}
 	if req.Scope != "" {
 		dto["scope"] = req.Scope
+		dto["scope_en"] = approvalEN(req.Scope)
 	}
 	if len(req.Files) > 0 {
 		dto["files"] = req.Files
@@ -137,11 +183,13 @@ func enrichApprovalDTO(dto map[string]any, req *approval.Request) {
 	}
 	if req.Detail != "" {
 		dto["detail"] = req.Detail
+		dto["detail_en"] = approvalEN(req.Detail)
 	}
 	dto["role"] = req.Role
 	dto["reversible"] = req.Reversible
 	if req.Budget != "" {
 		dto["budget"] = req.Budget
+		dto["budget_en"] = approvalEN(req.Budget)
 	}
 	if !req.CreatedAt.IsZero() {
 		dto["created_at"] = req.CreatedAt.Format(time.RFC3339)
@@ -215,6 +263,7 @@ func (s *Service) Merged() []map[string]any {
 		if files, ok := p["files"].([]string); ok && len(files) > 0 {
 			dto["files"] = files
 			dto["scope"] = fmt.Sprintf("按计划移动 %d 个文件（含 workspace 外路径）", len(files))
+			dto["scope_en"] = approvalEN(dto["scope"].(string))
 		}
 		dto["node_type"] = p["node_type"]
 		dto["since"] = p["since"]

@@ -122,14 +122,14 @@ func (h *Handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 		depth = int(v)
 	}
 	if depth >= nodekit.MaxLoopDepth {
-		return nodekit.FailedWF(errcode.LoopTooDeep, fmt.Sprintf("循环嵌套超过 %d 层", nodekit.MaxLoopDepth), ""), nil
+		return nodekit.FailedWF(errcode.LoopTooDeep, fmt.Sprintf("Loop nesting exceeds %d levels", nodekit.MaxLoopDepth), ""), nil
 	}
 	sub, err := nodekit.SubgraphWorkflow(node)
 	if err != nil {
-		return nodekit.FailedWF(errcode.BadSubgraph, err.Error(), "双击容器节点编辑子图"), nil
+		return nodekit.FailedWF(errcode.BadSubgraph, err.Error(), "Double-click the container node to edit the subgraph"), nil
 	}
 	if a == nil || a.InnerExecutor() == nil {
-		return nodekit.FailedWF(errcode.ExecutorUnavailable, "执行器未就绪", ""), nil
+		return nodekit.FailedWF(errcode.ExecutorUnavailable, "Executor is not ready", ""), nil
 	}
 	approved := nodekit.BoolIn(node.Config, "approved") || nodekit.BoolIn(inputs, "_approved")
 	batchHash := loopBatchHash(node, inputs, rounds, items, condMode, cond)
@@ -162,12 +162,16 @@ func (h *Handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 		}
 		var lines []string
 		for _, nd := range shown {
-			lines = append(lines, fmt.Sprintf("第%d轮 节点%s：%s", nd.Round, nd.NodeID, nd.Reason))
+			reason := nd.ReasonEN
+			if reason == "" {
+				reason = nd.Reason
+			}
+			lines = append(lines, fmt.Sprintf("Round %d node %s: %s", nd.Round, nd.NodeID, reason))
 		}
 		env := workflow.ApprovalEnvelope(
-			fmt.Sprintf("循环批量审批：共 %d 轮（已完成 %d 轮跳过），%d 处内层操作需批准。批准将覆盖以下全部轮次输入（batch %s…）：\n%s",
+			fmt.Sprintf("Loop batch approval: %d rounds total (%d completed rounds skipped), %d inner actions need approval. Approval covers all round inputs below (batch %s...):\n%s",
 				rounds, startRound, len(needs), batchHash[:12], strings.Join(lines, "\n")),
-			"在审批中心批准容器节点后重跑；已完成轮次不会重演，输入变化会重新审批")
+			"Approve the container node in the approval centre and re-run; completed rounds are not replayed, and changed inputs re-card")
 		env.Data = map[string]any{
 			"error_code": errcode.NeedsApproval, "batch_hash": batchHash,
 			"rounds": rounds, "completed_rounds": startRound,
@@ -202,8 +206,8 @@ func (h *Handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 				h.deps.SaveLoopProgress(progressKey, &nodekit.LoopProgressRecord{
 					Completed: i, Summaries: summaries, Items: collectedItems})
 				return nodekit.FailedWF(errcode.ResourceDanger,
-					fmt.Sprintf("资源门暂停：第 %d 轮未执行（%s）", i+1, reason),
-					"资源恢复后重跑容器；已完成轮次不重演"), nil
+					fmt.Sprintf("Resource gate paused: round %d did not execute (%s)", i+1, reason),
+					"Re-run the container after resources recover; completed rounds are not replayed"), nil
 			}
 		}
 		inject := nodekit.LoopInject(i, items, inputs, depth)
@@ -217,14 +221,14 @@ func (h *Handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 			if verdict == nodekit.VerdictDeny {
 				h.deps.SaveLoopProgress(progressKey, &nodekit.LoopProgressRecord{
 					Completed: i, Summaries: summaries, Items: collectedItems})
-				return nodekit.FailedWF(errcode.PolicyDenied, dec.Reason, ""), nil
+				return nodekit.FailedWF(errcode.PolicyDenied, dec.ModelReason(), ""), nil
 			}
 			if verdict == nodekit.VerdictNeedApproval {
 				h.deps.SaveLoopProgress(progressKey, &nodekit.LoopProgressRecord{
 					Completed: i, Summaries: summaries, Items: collectedItems})
 				env := workflow.ApprovalEnvelope(
-					fmt.Sprintf("循环第 %d 轮子图节点 %s 需要审批：%s", i+1, n.ID, dec.Reason),
-					"在审批中心批准容器节点后重跑；已完成轮次不会重演")
+					fmt.Sprintf("Loop round %d subgraph node %s needs approval: %s", i+1, n.ID, dec.ModelReason()),
+					"Approve the container node in the approval centre and re-run; completed rounds are not replayed")
 				env.Data = map[string]any{
 					"error_code": errcode.NeedsApproval, "batch_hash": batchHash,
 					"inner_node": n.ID, "round": i + 1,
@@ -260,13 +264,13 @@ func (h *Handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 		if err != nil {
 			h.deps.SaveLoopProgress(progressKey, &nodekit.LoopProgressRecord{
 				Completed: i, Summaries: summaries, Items: collectedItems})
-			return nodekit.FailedWF(errcode.LoopFailed, fmt.Sprintf("第 %d 轮子图失败：%s", i+1, err), ""), nil
+			return nodekit.FailedWF(errcode.LoopFailed, fmt.Sprintf("Round %d subgraph failed: %s", i+1, err), ""), nil
 		}
 		ran++
 		itemsBefore := collectedItems
 		collectedItems = append(collectedItems, CollectRoundItems(res)...)
 		status, text := nodekit.IterationSummary(res)
-		summaries = append(summaries, fmt.Sprintf("第%d轮[%s] %s", i+1, status, nodekit.TruncateStr(text, 8000)))
+		summaries = append(summaries, fmt.Sprintf("Round %d [%s] %s", i+1, status, nodekit.TruncateStr(text, 8000)))
 		if res.Status == workflow.RunWaitingApproval {
 			// This round did not complete: progress stays at i
 			// so the approved re-run redoes only this round
@@ -276,8 +280,8 @@ func (h *Handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 				Completed: i, Summaries: summaries[:len(summaries)-1],
 				Items: itemsBefore})
 			env := workflow.ApprovalEnvelope(
-				fmt.Sprintf("循环第 %d 轮子图等待审批（节点 %s）", i+1, res.WaitingNode),
-				"在审批中心处理后重跑容器；已完成轮次不会重演")
+				fmt.Sprintf("Loop round %d subgraph is waiting for approval (node %s)", i+1, res.WaitingNode),
+				"Handle it in the approval centre and re-run the container; completed rounds are not replayed")
 			env.Data = map[string]any{"iterations": ran, "summaries": summaries,
 				"items": collectedItems, "batch_hash": batchHash, "completed_rounds": i}
 			return env, nil
@@ -314,17 +318,17 @@ func (h *Handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 	if ran == rounds && condMode != "" && stopped == "rounds_done" {
 		stopped = "max_iterations"
 	}
-	summary := fmt.Sprintf("循环容器完成 %d 轮（%s）", ran, stopped)
+	summary := fmt.Sprintf("Loop container completed %d rounds (%s)", ran, stopped)
 	switch {
 	case condMode == "until" && stopped == "max_iterations":
-		summary = fmt.Sprintf("循环容器跑满 %d 轮上限，until 条件仍未满足", ran)
+		summary = fmt.Sprintf("Loop container hit the %d-round cap and the until condition is still unmet", ran)
 	case condMode == "while" && stopped == "max_iterations":
 		// Explicit semantics: while ran the full cap with the
 		// condition still holding — it did not exit naturally.
-		summary = fmt.Sprintf("循环容器跑满 %d 轮上限（while 条件仍成立，未自然退出）", ran)
+		summary = fmt.Sprintf("Loop container hit the %d-round cap (while condition still holds; it did not exit naturally)", ran)
 	}
 	if len(summaries) > 0 {
-		summary += "：" + nodekit.TruncateStr(summaries[len(summaries)-1], 200)
+		summary += ": " + nodekit.TruncateStr(summaries[len(summaries)-1], 200)
 	}
 	data := map[string]any{
 		"iterations": ran, "stopped_reason": stopped, "summaries": summaries, "items": collectedItems,
@@ -356,7 +360,7 @@ func (h *Handlers) runLoop(ctx context.Context, node workflow.Node, inputs map[s
 	}
 	if failCode != "" {
 		data["error_code"] = failCode
-		env := workflow.FailedEnvelope(summary, "看 summaries 里失败轮次的原因，修复后重跑容器（已完成轮次不重演）")
+		env := workflow.FailedEnvelope(summary, "See the failed round's reason in summaries, fix it and re-run the container (completed rounds are not replayed)")
 		env.Data = data
 		return env, nil
 	}
@@ -478,13 +482,13 @@ func (h *Handlers) Loop(ctx context.Context, node workflow.Node, inputs map[stri
 		if len(items) == 0 {
 			if len(extensions) > 0 {
 				return nodekit.FailedWF(errcode.EmptyItems,
-					"遍历循环没有匹配扩展名（"+strings.Join(extensions, " ")+"）的文件",
-					"确认文件夹路径与文件扩展名"), nil
+					"Each-loop has no files matching the extensions ("+strings.Join(extensions, " ")+")",
+					"Check the folder path and file extensions"), nil
 			}
-			return nodekit.FailedWF(errcode.EmptyItems, "遍历循环没有列表（config.items 或每行一项）", ""), nil
+			return nodekit.FailedWF(errcode.EmptyItems, "Each-loop has no list (config.items or one item per line)", ""), nil
 		}
 		if len(items) > maxLoopIterations {
-			return nodekit.FailedWF(errcode.TooManyItems, fmt.Sprintf("列表 %d 项超过上限 %d", len(items), maxLoopIterations), ""), nil
+			return nodekit.FailedWF(errcode.TooManyItems, fmt.Sprintf("List has %d items, over the %d limit", len(items), maxLoopIterations), ""), nil
 		}
 		// batch_size>1 groups items into chunks of at most
 		// batch_size per round (e.g. one disposable sub-agent
@@ -511,7 +515,7 @@ func (h *Handlers) Loop(ctx context.Context, node workflow.Node, inputs map[stri
 		count = v
 	}
 	if count <= 0 || count > maxLoopIterations {
-		return nodekit.FailedWF(errcode.BadCount, fmt.Sprintf("循环次数 %d 超出范围 [1,%d]", count, maxLoopIterations), "在节点参数里填次数"), nil
+		return nodekit.FailedWF(errcode.BadCount, fmt.Sprintf("Loop count %d is out of range [1,%d]", count, maxLoopIterations), "Fill in the count in the node parameters"), nil
 	}
 	return h.runLoop(ctx, node, inputs, count, nil, "", "")
 }
@@ -532,7 +536,7 @@ func (h *Handlers) ConditionLoop(ctx context.Context, node workflow.Node, inputs
 		}
 	}
 	if cond == "" {
-		return nodekit.FailedWF(errcode.MissingCondition, "条件循环缺条件（contains:文本 / status_ok 等）", ""), nil
+		return nodekit.FailedWF(errcode.MissingCondition, "Condition loop is missing its condition (contains:text / status_ok, etc.)", ""), nil
 	}
 	maxRounds := 10
 	if v, ok := nodekit.NumIn(node.Config, "max_iterations", "max_rounds"); ok {
@@ -541,7 +545,7 @@ func (h *Handlers) ConditionLoop(ctx context.Context, node workflow.Node, inputs
 		maxRounds = int(v)
 	}
 	if maxRounds <= 0 || maxRounds > maxLoopIterations {
-		return nodekit.FailedWF(errcode.BadMaxIterations, fmt.Sprintf("最大轮次 %d 超出范围 [1,%d]", maxRounds, maxLoopIterations), ""), nil
+		return nodekit.FailedWF(errcode.BadMaxIterations, fmt.Sprintf("Max rounds %d is out of range [1,%d]", maxRounds, maxLoopIterations), ""), nil
 	}
 	return h.runLoop(ctx, node, inputs, maxRounds, nil, mode, cond)
 }

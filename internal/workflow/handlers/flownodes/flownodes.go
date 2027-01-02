@@ -59,7 +59,7 @@ func (h *Handlers) Start(ctx context.Context, node workflow.Node, inputs map[str
 		}
 	}
 	return workflow.OKEnvelope(
-		nodekit.Summary(fmt.Sprintf("开始节点：%d 个变量", len(vars))), data, nil), nil
+		nodekit.Summary(fmt.Sprintf("Start node: %d variables", len(vars))), data, nil), nil
 }
 
 // end collects inputs into data.output/text. config.output_keys
@@ -116,7 +116,7 @@ func (h *Handlers) End(ctx context.Context, node workflow.Node, inputs map[strin
 		"collected": collected, "variables": collected,
 	}
 	return workflow.OKEnvelope(
-		nodekit.Summary(fmt.Sprintf("结束节点：汇总 %d 项", len(collected))), data, nil), nil
+		nodekit.Summary(fmt.Sprintf("End node: collected %d items", len(collected))), data, nil), nil
 }
 
 var difyNumberRe = regexp.MustCompile(`-?\d+(?:\.\d+)?`)
@@ -133,8 +133,8 @@ func (h *Handlers) Condition(ctx context.Context, node workflow.Node, inputs map
 	}
 	if expr == "" {
 		return nodekit.FailedWF(errcode.MissingExpression,
-			"条件节点缺少 expression（contains:文本 / equals:文本 / gt:数字 / status_ok）",
-			"在节点参数里填 expression"), nil
+			"Condition node is missing expression (contains:text / equals:text / gt:number / status_ok)",
+			"Fill in expression in the node parameters"), nil
 	}
 	text := nodekit.TextIn(inputs)
 	op, arg := "contains", expr
@@ -165,13 +165,13 @@ func (h *Handlers) Condition(ctx context.Context, node workflow.Node, inputs map
 		threshold, err := strconv.ParseFloat(strings.TrimSpace(arg), 64)
 		if err != nil {
 			return nodekit.FailedWF(errcode.BadExpression,
-				"条件表达式阈值不是数字："+expr, "形如 gt:10 / lt:0.5"), nil
+				"Condition expression threshold is not a number: "+expr, "Use the form gt:10 / lt:0.5"), nil
 		}
 		value, ok := difyNumericValue(inputs, text)
 		if !ok {
 			return nodekit.FailedWF(errcode.ConditionNoNumber,
-				"条件求值失败：输入中提取不到数字，无法与 "+expr+" 比较",
-				"上游输出需包含数字，或改用 contains 条件"), nil
+				"Condition evaluation failed: no number can be extracted from the input to compare with "+expr,
+				"The upstream output must contain a number, or use a contains condition instead"), nil
 		}
 		switch op {
 		case "gt":
@@ -194,12 +194,12 @@ func (h *Handlers) Condition(ctx context.Context, node workflow.Node, inputs map
 		"branch": branch, "result": result, "expression": expr,
 		"output": text, "text": text,
 	}
-	verdict := "不成立"
+	verdict := "false"
 	if result {
-		verdict = "成立"
+		verdict = "true"
 	}
 	return workflow.OKEnvelope(
-		nodekit.Summary("条件"+verdict+"（branch="+branch+"）："+expr), data, nil), nil
+		nodekit.Summary("Condition "+verdict+" (branch="+branch+"): "+expr), data, nil), nil
 }
 
 func difyStatusOK(inputs map[string]any, text string) bool {
@@ -260,11 +260,11 @@ func (h *Handlers) Classifier(ctx context.Context, node workflow.Node, inputs ma
 	}
 	if len(categories) == 0 {
 		return nodekit.FailedWF(errcode.MissingCategories,
-			"分类节点缺少 categories（逗号分隔或数组）", "在节点参数里填 categories"), nil
+			"Classifier node is missing categories (comma-separated or array)", "Fill in categories in the node parameters"), nil
 	}
 	text := nodekit.TextIn(inputs)
 	if strings.TrimSpace(text) == "" {
-		return nodekit.FailedWF(errcode.EmptyInput, "分类节点输入文本为空", "把上游输出绑定到 text"), nil
+		return nodekit.FailedWF(errcode.EmptyInput, "Classifier node input text is empty", "Bind the upstream output to text"), nil
 	}
 	rules := nodekit.MapIn(node.Config, "rules")
 	if rules == nil {
@@ -284,13 +284,13 @@ func (h *Handlers) Classifier(ctx context.Context, node workflow.Node, inputs ma
 	}
 	if !nodekit.UseModel(node, inputs) {
 		return nodekit.FailedWF(errcode.ClassifierNoMatch,
-			"分类规则未命中任何分类（"+strings.Join(categories, "、")+"），且未启用模型分类",
-			"补充 config.rules 关键词，或设 config.use_model=true 用模型分类"), nil
+			"Classification rules matched no category ("+strings.Join(categories, ", ")+") and model classification is not enabled",
+			"Add config.rules keywords, or set config.use_model=true to classify with the model"), nil
 	}
 	if !h.deps.ModelReady() {
 		return nodekit.FailedWF(errcode.ModelNotConfigured,
-			"分类规则未命中且模型未配置完整（base_url/model_name），无法用模型分类",
-			"在设置页配置模型，或补充 config.rules 关键词"), nil
+			"Classification rules matched nothing and the model is not fully configured (base_url/model_name), so model classification is unavailable",
+			"Configure the model on the settings page, or add config.rules keywords"), nil
 	}
 	system := prompt.Get("node-classifier.md")
 	user := "Categories: " + strings.Join(categories, ", ") + "\n\nText:\n" +
@@ -300,14 +300,14 @@ func (h *Handlers) Classifier(ctx context.Context, node workflow.Node, inputs ma
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nodekit.FailedWF(errcode.ProviderError, "模型分类调用失败："+err.Error(), ""), nil
+		return nodekit.FailedWF(errcode.ProviderError, "Model classification call failed: "+err.Error(), ""), nil
 	}
 	if cat, ok := difyMatchCategory(raw, categories); ok {
 		return difyClassified(cat, "model", "", text), nil
 	}
 	out := nodekit.FailedWF(errcode.ClassifierModelOutput,
-		"模型分类输出不在分类集合内："+nodekit.TruncRunes(strings.TrimSpace(raw), 80),
-		"检查 categories 与模型输出，或补充关键词规则")
+		"Model classification output is not in the category set: "+nodekit.TruncRunes(strings.TrimSpace(raw), 80),
+		"Check categories against the model output, or add keyword rules")
 	out.Data["raw_output"] = nodekit.TruncateStr(raw, 2048)
 	return out, nil
 }
@@ -321,7 +321,7 @@ func difyClassified(category, via, keyword, text string) *workflow.Envelope {
 		data["matched_keyword"] = keyword
 	}
 	return workflow.OKEnvelope(
-		nodekit.Summary("分类为「"+category+"」（"+via+"）"), data, nil)
+		nodekit.Summary("Classified as \""+category+"\" ("+via+")"), data, nil)
 }
 
 // difyMatchCategory accepts an exact reply, else the longest
@@ -355,7 +355,7 @@ func (h *Handlers) Template(ctx context.Context, node workflow.Node, inputs map[
 	}
 	if tpl == "" {
 		return nodekit.FailedWF(errcode.MissingTemplate,
-			"模板节点缺少 config.template（用 {{变量}} 占位）", "在节点参数里写模板"), nil
+			"Template node is missing config.template (use {{variable}} placeholders)", "Write the template in the node parameters"), nil
 	}
 	vars := map[string]any{}
 	for k, v := range nodekit.MapIn(node.Config, "variables") {
@@ -386,9 +386,9 @@ func (h *Handlers) Template(ctx context.Context, node workflow.Node, inputs map[
 	data := map[string]any{
 		"output": rendered, "text": rendered, "missing": missingList,
 	}
-	summary := "模板渲染完成"
+	summary := "Template rendered"
 	if len(missing) > 0 {
-		summary += "，缺失变量：" + strings.Join(missing, "、")
+		summary += ", missing variables: " + strings.Join(missing, ", ")
 	}
 	return workflow.OKEnvelope(nodekit.Summary(summary), data, nil), nil
 }
@@ -463,7 +463,7 @@ func (h *Handlers) Aggregator(ctx context.Context, node workflow.Node, inputs ma
 		}
 		raw, _ := json.MarshalIndent(items, "", "  ")
 		data := map[string]any{"items": items, "output": string(raw), "text": string(raw), "count": len(items)}
-		return workflow.OKEnvelope(nodekit.Summary(fmt.Sprintf("确定性合并完成：%d 条", len(items))), data, nil), nil
+		return workflow.OKEnvelope(nodekit.Summary(fmt.Sprintf("Deterministic merge complete: %d items", len(items))), data, nil), nil
 	}
 	merged := map[string]any{}
 	pub := nodekit.PublicInputs(inputs)
@@ -494,7 +494,7 @@ func (h *Handlers) Aggregator(ctx context.Context, node workflow.Node, inputs ma
 		"count": len(merged),
 	}
 	return workflow.OKEnvelope(
-		nodekit.Summary(fmt.Sprintf("聚合完成：合并 %d 项", len(merged))), data, nil), nil
+		nodekit.Summary(fmt.Sprintf("Aggregation complete: merged %d items", len(merged))), data, nil), nil
 }
 
 // assigner sets variables from config.assignments (or
@@ -512,8 +512,8 @@ func (h *Handlers) Assigner(ctx context.Context, node workflow.Node, inputs map[
 	}
 	if len(assignments) == 0 {
 		return nodekit.FailedWF(errcode.MissingAssignments,
-			"变量赋值节点缺少 config.assignments（{变量: 值或 {{引用}}}）",
-			"在节点参数里填 assignments"), nil
+			"Assigner node is missing config.assignments ({variable: value or {{reference}}})",
+			"Fill in assignments in the node parameters"), nil
 	}
 	vars := map[string]any{}
 	for k, v := range nodekit.PublicInputs(inputs) {
@@ -548,9 +548,9 @@ func (h *Handlers) Assigner(ctx context.Context, node workflow.Node, inputs map[
 		}
 		data["missing"] = list
 	}
-	summary := fmt.Sprintf("变量赋值完成：%d 个变量", len(assigned))
+	summary := fmt.Sprintf("Variable assignment complete: %d variables", len(assigned))
 	if len(missing) > 0 {
-		summary += "，未解析引用：" + strings.Join(missing, "、")
+		summary += ", unresolved references: " + strings.Join(missing, ", ")
 	}
 	return workflow.OKEnvelope(nodekit.Summary(summary), data, nil), nil
 }

@@ -59,8 +59,8 @@ func collectCustomInputs(def *customnode.Definition, node workflow.Node,
 		if !present || v == nil || v == "" {
 			if f.Required {
 				return nil, nodekit.FailedWF(errcode.CustomNodeMissingInput,
-					fmt.Sprintf("自定义节点「%s」缺少必填输入 %q", def.Name, f.Name),
-					"在节点参数里填写，或连线上游并绑定 {{"+"node.data."+f.Name+"}}")
+					fmt.Sprintf("Custom node \"%s\" is missing required input %q", def.Name, f.Name),
+					"Fill it in the node parameters, or wire an upstream node and bind {{"+"node.data."+f.Name+"}}")
 			}
 			continue
 		}
@@ -101,8 +101,8 @@ func collectCustomParams(def *customnode.Definition, node workflow.Node,
 		if !present || v == nil || v == "" {
 			if p.Required {
 				return nil, nodekit.FailedWF(errcode.CustomNodeMissingParam,
-					fmt.Sprintf("自定义节点「%s」缺少必填参数 %q", def.Name, p.Name),
-					"在节点参数面板里填写该参数")
+					fmt.Sprintf("Custom node \"%s\" is missing required parameter %q", def.Name, p.Name),
+					"Fill in this parameter in the node parameter panel")
 			}
 			continue
 		}
@@ -220,7 +220,7 @@ func (h *Handlers) executeCustomOnce(ctx context.Context, def *customnode.Defini
 		if len(unknown) > 0 {
 			data["_custom_missing_placeholders"] = unknown
 		}
-		return workflow.OKEnvelope(nodekit.Summary("模板渲染完成"), data, nil), nil
+		return workflow.OKEnvelope(nodekit.Summary("Template rendered"), data, nil), nil
 	case customnode.KindCode:
 		sub := node
 		sub.Type = workflow.NodeCode
@@ -279,7 +279,7 @@ func (h *Handlers) executeCustomOnce(ctx context.Context, def *customnode.Defini
 	case customnode.KindSubgraph:
 		return h.customSubgraph(ctx, def, node, inputs, values, params)
 	default:
-		return nodekit.FailedWF(errcode.CustomNodeBadKind, "自定义节点执行方式不支持："+def.Execution.Kind, ""), nil
+		return nodekit.FailedWF(errcode.CustomNodeBadKind, "Custom node execution kind not supported: "+def.Execution.Kind, ""), nil
 	}
 }
 
@@ -354,10 +354,10 @@ func (h *Handlers) customSubgraph(ctx context.Context, def *customnode.Definitio
 	}
 	if depth >= nodekit.MaxLoopDepth {
 		return nodekit.FailedWF(errcode.SubgraphTooDeep,
-			fmt.Sprintf("package/循环嵌套超过 %d 层", nodekit.MaxLoopDepth), ""), nil
+			fmt.Sprintf("Package/loop nesting exceeds %d levels", nodekit.MaxLoopDepth), ""), nil
 	}
 	if h.deps == nil || h.deps.InnerExecutor() == nil {
-		return nodekit.FailedWF(errcode.ExecutorUnavailable, "执行器未就绪", ""), nil
+		return nodekit.FailedWF(errcode.ExecutorUnavailable, "Executor is not ready", ""), nil
 	}
 	w := def.Execution.Workflow
 	nodesAny := make([]any, 0, len(w.Nodes))
@@ -374,8 +374,8 @@ func (h *Handlers) customSubgraph(ctx context.Context, def *customnode.Definitio
 	}
 	sub, err := nodekit.SubgraphWorkflow(pseudo)
 	if err != nil {
-		return nodekit.FailedWF(errcode.BadSubgraph, "package 内层工作流不合法："+err.Error(),
-			"在节点库里打开该 package 定义检查内层画布"), nil
+		return nodekit.FailedWF(errcode.BadSubgraph, "Package inner workflow is invalid: "+err.Error(),
+			"Open this package definition in the node library and check the inner canvas"), nil
 	}
 	// Inject collected inputs+params (absent-fill) before the
 	// policy scan so inner decisions see the real values.
@@ -416,12 +416,12 @@ func (h *Handlers) customSubgraph(ctx context.Context, def *customnode.Definitio
 	} else if len(needs) > 0 && !approved {
 		var lines []string
 		for _, nd := range needs {
-			lines = append(lines, fmt.Sprintf("节点%s：%s", nd.NodeID, nd.Reason))
+			lines = append(lines, fmt.Sprintf("Node %s: %s", nd.NodeID, innerReasonEN(nd)))
 		}
 		env := workflow.ApprovalEnvelope(
-			nodekit.Summary(fmt.Sprintf("package「%s」内层 %d 处操作需批准：%s",
-				def.Name, len(needs), strings.Join(lines, "；"))),
-			"在审批中心批准该 package 节点后重跑（批准覆盖内层所列操作）")
+			nodekit.Summary(fmt.Sprintf("Package \"%s\" has %d inner actions needing approval: %s",
+				def.Name, len(needs), strings.Join(lines, "; "))),
+			"Approve this package node in the approval centre and re-run (approval covers the listed inner actions)")
 		env.Data = map[string]any{
 			"error_code": errcode.NeedsApproval, "inner_needs": needs,
 		}
@@ -465,7 +465,7 @@ func (h *Handlers) customSubgraph(ctx context.Context, def *customnode.Definitio
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nodekit.FailedWF(errcode.SubgraphFailed, "package 内层工作流失败："+err.Error(), ""), nil
+		return nodekit.FailedWF(errcode.SubgraphFailed, "Package inner workflow failed: "+err.Error(), ""), nil
 	}
 	innerSummaries := map[string]any{}
 	for id, env := range res.Results {
@@ -476,8 +476,8 @@ func (h *Handlers) customSubgraph(ctx context.Context, def *customnode.Definitio
 	switch res.Status {
 	case workflow.RunWaitingApproval:
 		env := workflow.ApprovalEnvelope(
-			nodekit.Summary(fmt.Sprintf("package「%s」内层等待审批（节点 %s）", def.Name, res.WaitingNode)),
-			"在审批中心批准该 package 节点后重跑")
+			nodekit.Summary(fmt.Sprintf("Package \"%s\" inner workflow is waiting for approval (node %s)", def.Name, res.WaitingNode)),
+			"Approve this package node in the approval centre and re-run")
 		env.Data = map[string]any{
 			"error_code": errcode.NeedsApproval, "inner_node": res.WaitingNode,
 			"inner_summaries": innerSummaries,
@@ -494,8 +494,8 @@ func (h *Handlers) customSubgraph(ctx context.Context, def *customnode.Definitio
 		}
 		_, text := nodekit.IterationSummary(res)
 		env := nodekit.FailedWF(code,
-			nodekit.Summary(fmt.Sprintf("package「%s」内层工作流%s", def.Name, res.Status)),
-			"看 inner_summaries / detail 里失败节点的原因")
+			nodekit.Summary(fmt.Sprintf("Package \"%s\" inner workflow %s", def.Name, res.Status)),
+			"See the failed node's reason in inner_summaries / detail")
 		env.Data["inner_summaries"] = innerSummaries
 		env.Data["detail"] = nodekit.TruncateStr(text, 4000)
 		// Surface the first inner failure's identity.
@@ -568,7 +568,7 @@ func (h *Handlers) customSubgraph(ctx context.Context, def *customnode.Definitio
 		}
 	}
 	if summary == "" {
-		summary = "package 内层工作流完成"
+		summary = "Package inner workflow complete"
 	}
 	return workflow.OKEnvelope(nodekit.Summary(summary), data, nil), nil
 }
@@ -653,4 +653,13 @@ func (h *Handlers) Register() map[workflow.NodeType]workflow.NodeHandler {
 	return map[workflow.NodeType]workflow.NodeHandler{
 		workflow.NodeCustom: h.Custom,
 	}
+}
+
+// innerReasonEN is the English model-facing reason of one
+// inner-policy need (Reason stays the user-facing wording).
+func innerReasonEN(nd nodekit.InnerPolicyNeed) string {
+	if nd.ReasonEN != "" {
+		return nd.ReasonEN
+	}
+	return nd.Reason
 }

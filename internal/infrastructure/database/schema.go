@@ -27,7 +27,7 @@ import (
 // open and migrate to. A database recorded at a higher version
 // is refused (version gate) instead of being silently
 // downgraded by an older binary.
-const CurrentVersion = 5
+const CurrentVersion = 8
 
 // DroppedDeadTables are the tables migration v5 drops (M12
 // step 7 cleanup): no production code wrote them since step 2
@@ -110,8 +110,18 @@ func (m migration) checksum() string {
 // state and storage packages used to create between them
 // (ownership/mechanism, not shape); version 3 adds
 // approval_cards + migration_state (step 5), version 4 the
-// task-approval index (step 6), and version 5 the step-7
-// cleanup (dead tables/columns dropped, approvals CHECK).
+// task-approval index (step 6), version 5 the step-7 cleanup
+// (dead tables/columns dropped, approvals CHECK), and version 6
+// the Phase-1 canonical conversation history (conversations +
+// conversation_entries + tasks.conversation_id, purely
+// additive — see docs/architecture/CONTEXT_ARCHITECTURE.md),
+// and version 7 the Phase-2 main-agent phase state machine
+// columns on conversations (phase/phase_version/active
+// proposal+task bindings, purely additive — see
+// docs/architecture/MAIN_AGENT_STATE_MACHINE.md), and
+// version 8 the Phase-3 execution proposals table (versioned
+// proposal lineages with confirm lifecycle, purely additive
+// — see docs/architecture/EXECUTION_PROPOSAL_PROTOCOL.md).
 //
 // Version 1 is the historical storage schema (recorded by every
 // pre-M12 build as SchemaVersion=1, without a checksum).
@@ -392,6 +402,164 @@ var migrations = []migration{
 		checksumExtra:      "v5:drop8+approvals-rebuild-check+workflows-rebuild",
 		disableForeignKeys: true,
 	},
+	{
+		// Phase 1 unified context: the backend Conversation
+		// entity + canonical history become the single source
+		// of truth for discuss/work modes (previously frontend
+		// localStorage only, task mode dropped history).
+		// Purely additive: two new tables and one defaulted
+		// tasks column, so pre-v6 rows are untouched
+		// (conversation_id='' = legacy/unbound task) and the
+		// pre-migration snapshot is the rollback unit (an older
+		// binary refuses a v6 database via the version gate;
+		// restoring the snapshot is the documented rollback).
+		// Entry kinds are CHECK-pinned to the domain vocabulary
+		// (internal/agent/conversation); seq is the per-
+		// conversation canonical order; the partial unique
+		// indexes make appends/migration idempotent across
+		// processes (idempotency_key / legacy client_id).
+		version: 6,
+		name:    "conversations-canonical-history",
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS conversations (
+				id TEXT PRIMARY KEY,
+				title TEXT NOT NULL DEFAULT '',
+				mode TEXT NOT NULL DEFAULT 'discuss'
+					CHECK (mode IN ('discuss','task')),
+				workspace TEXT NOT NULL DEFAULT '',
+				legacy_id TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_legacy
+				ON conversations(legacy_id) WHERE legacy_id <> ''`,
+			`CREATE INDEX IF NOT EXISTS idx_conversations_updated
+				ON conversations(updated_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS conversation_entries (
+				id TEXT PRIMARY KEY,
+				conversation_id TEXT NOT NULL
+					REFERENCES conversations(id) ON DELETE CASCADE,
+				seq INTEGER NOT NULL,
+				kind TEXT NOT NULL CHECK (kind IN
+					('user_message','assistant_message','tool_call',
+					 'tool_result','proposal','final_report',
+					 'internal_event')),
+				content TEXT NOT NULL DEFAULT '',
+				reasoning TEXT NOT NULL DEFAULT '',
+				tool_name TEXT NOT NULL DEFAULT '',
+				tool_call_id TEXT NOT NULL DEFAULT '',
+				task_id TEXT NOT NULL DEFAULT '',
+				mode TEXT NOT NULL DEFAULT '',
+				pinned INTEGER NOT NULL DEFAULT 0,
+				attachments_json TEXT NOT NULL DEFAULT '[]',
+				meta_json TEXT NOT NULL DEFAULT '{}',
+				client_id TEXT NOT NULL DEFAULT '',
+				idempotency_key TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				UNIQUE (conversation_id, seq))`,
+			`CREATE INDEX IF NOT EXISTS idx_conv_entries_conv_seq
+				ON conversation_entries(conversation_id, seq)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_entries_idem
+				ON conversation_entries(conversation_id, idempotency_key)
+				WHERE idempotency_key <> ''`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_entries_client
+				ON conversation_entries(conversation_id, client_id)
+				WHERE client_id <> ''`,
+			`CREATE INDEX IF NOT EXISTS idx_conv_entries_task
+				ON conversation_entries(task_id) WHERE task_id <> ''`,
+		},
+		legacyColumns: map[string]map[string]string{
+			"tasks": {
+				"conversation_id": `ALTER TABLE tasks ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''`,
+			},
+		},
+	},
+	{
+		// Phase 2 main-agent phase state machine: the
+		// Conversation phase (idle/thinking/responding/
+		// proposal_ready/waiting_for_approval/dispatching/
+		// running/reviewing/completed/failed) is persisted on
+		// the conversation row, strictly separate from the
+		// task machine's status. phase_version is the CAS
+		// counter; active_proposal_id/active_task_id are the
+		// bindings the phase tracks (proposal entry id / task
+		// id, '' = none). Purely additive defaulted columns:
+		// pre-v7 conversations read as idle/version 0/unbound,
+		// and the pre-migration snapshot is the rollback unit
+		// (an older binary refuses a v7 database via the
+		// version gate). Phase events themselves live in
+		// conversation_entries as internal_event rows, written
+		// in the same transaction as the phase update.
+		version: 7,
+		name:    "conversation-phase-state-machine",
+		legacyColumns: map[string]map[string]string{
+			"conversations": {
+				"phase": `ALTER TABLE conversations ADD COLUMN phase TEXT NOT NULL DEFAULT 'idle'
+					CHECK (phase IN ('idle','thinking','responding','proposal_ready',
+					 'waiting_for_approval','dispatching','running','reviewing',
+					 'completed','failed'))`,
+				"phase_version":      `ALTER TABLE conversations ADD COLUMN phase_version INTEGER NOT NULL DEFAULT 0`,
+				"active_proposal_id": `ALTER TABLE conversations ADD COLUMN active_proposal_id TEXT NOT NULL DEFAULT ''`,
+				"active_task_id":     `ALTER TABLE conversations ADD COLUMN active_task_id TEXT NOT NULL DEFAULT ''`,
+				"phase_updated_at":   `ALTER TABLE conversations ADD COLUMN phase_updated_at TEXT NOT NULL DEFAULT ''`,
+			},
+		},
+	},
+	{
+		// Phase 3 execution proposals: one row per proposal
+		// VERSION (id = stable lineage, version increments on
+		// modification; the superseded pending version can
+		// never execute, so a stale confirm button is inert).
+		// payload_json is the normalised proposal (validated
+		// in the conversation domain before persistence; raw
+		// model output is never stored as a proposal). The
+		// canonical proposal entry (entry_id) is what the
+		// phase machine binds as active_proposal_id.
+		// Purely additive: pre-v8 conversations simply have no
+		// proposals, and the pre-migration snapshot is the
+		// rollback unit (an older binary refuses a v8
+		// database via the version gate).
+		version: 8,
+		name:    "execution-proposals",
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS proposals (
+				id TEXT NOT NULL,
+				version INTEGER NOT NULL,
+				conversation_id TEXT NOT NULL
+					REFERENCES conversations(id) ON DELETE CASCADE,
+				kind TEXT NOT NULL CHECK (kind IN
+					('execution','workflow_create')),
+				status TEXT NOT NULL CHECK (status IN
+					('pending','superseded','rejected','cancelled',
+					 'expired','confirmed','executed','created')),
+				title TEXT NOT NULL DEFAULT '',
+				payload_json TEXT NOT NULL DEFAULT '{}',
+				entry_id TEXT NOT NULL DEFAULT '',
+				idempotency_key TEXT NOT NULL DEFAULT '',
+				confirm_key TEXT NOT NULL DEFAULT '',
+				result_kind TEXT NOT NULL DEFAULT '',
+				result_id TEXT NOT NULL DEFAULT '',
+				expires_at TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				decided_at TEXT NOT NULL DEFAULT '',
+				PRIMARY KEY (id, version))`,
+			`CREATE INDEX IF NOT EXISTS idx_proposals_conversation
+				ON proposals(conversation_id, created_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_proposals_pending
+				ON proposals(conversation_id, status)
+				WHERE status IN ('pending','confirmed')`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_idem
+				ON proposals(conversation_id, idempotency_key)
+				WHERE idempotency_key <> ''`,
+			// At most one pending/confirmed version per
+			// conversation, enforced cross-process: a second
+			// lineage cannot sneak a parallel confirm button
+			// past the application checks.
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_one_active
+				ON proposals(conversation_id)
+				WHERE status IN ('pending','confirmed')`,
+		},
+	},
 }
 
 // postLegacyStatements run after a step's legacy column
@@ -399,6 +567,10 @@ var migrations = []migration{
 // column a narrow legacy table only gains above.
 var postLegacyStatements = map[int][]string{
 	2: {`CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id)`},
+	6: {`CREATE INDEX IF NOT EXISTS idx_tasks_conversation
+		ON tasks(conversation_id) WHERE conversation_id <> ''`},
+	7: {`CREATE INDEX IF NOT EXISTS idx_conversations_active_task
+		ON conversations(active_task_id) WHERE active_task_id <> ''`},
 }
 
 func firstLine(s string) string {

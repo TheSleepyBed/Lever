@@ -1,9 +1,16 @@
 // Package config loads the daemon configuration from a deliberately
 // minimal TOML subset: [section] headers and key = value lines where
-// value is a double/single-quoted string, an integer, or a boolean.
-// No arrays, tables, dates or floats — if a setting needs one of
+// value is a double/single-quoted string, an integer, a float, or a
+// boolean. No arrays, tables or dates — if a setting needs one of
 // those, that is a design decision to make explicitly, not something
 // to smuggle in through a bigger parser.
+//
+// config.toml is the single source of truth for every non-secret
+// setting (A1): the settings page reads/writes this file through
+// UpdateFile (comment-preserving line edits, candidate validated
+// before the atomic write). Secret VALUES never live here — only
+// env var names; typed-in secrets live in data/secrets.json
+// (infrastructure/secrets, 0600).
 //
 // Fail-closed semantics:
 //   - Unknown sections, unknown keys, duplicate keys, type mismatches
@@ -51,6 +58,22 @@ type Config struct {
 		CollabCommand string // collaboration MCP command; "" = this binary
 		AutoStart     bool   // launch dsh at daemon startup (supervisor)
 		MaxRestarts   int    // bounded crash restarts by the supervisor
+		// DeclinedDownload: user declined the dsh download and
+		// runs in direct mode (was data/dsh-settings.json).
+		DeclinedDownload bool
+		// Compaction tuning for dsh-compaction-basic (written
+		// into cordis.patch.yml). Headroom/MaxTokens are values
+		// at the 131072 reference window; the patch generator
+		// scales them with ContextWindow.
+		CompactionThresholdRatio float64
+		CompactionHeadroomTokens int
+		CompactionRetainRatio    float64
+		CompactionMaxTokens      int
+		// Tool-result pruner (dsh-compaction-tool-result-pruner)
+		// character budgets.
+		PrunerThresholdChars int
+		PrunerHeadChars      int
+		PrunerTailChars      int
 	}
 	// Approval grading: operations at or below AutoMaxLevel run
 	// automatically; above it they wait for a human. OnTimeout is
@@ -67,6 +90,8 @@ type Config struct {
 		RequestTimeoutMs int
 		MaxInputTokens   int
 		MaxOutputTokens  int
+		// Temperature: -1 = server default (was model-settings.json).
+		Temperature float64
 	}
 	UI struct {
 		Mode     string
@@ -84,10 +109,26 @@ type Config struct {
 		Retries     int
 		MaxResults  int
 	}
-	// Browser is the headed agent browser (CDP, isolated profile).
+	// Browser is the headed agent browser (CDP, isolated profile),
+	// an independent MCP module built into Lever.
 	Browser struct {
-		Executable    string // "" = discover Edge/Chromium
-		Headless      bool   // default false: headed, user can take over
+		// Enabled is the module switch: default true (built in);
+		// false unregisters the browser_* MCP tools and disables
+		// every browser entry point. Old config files without the
+		// key keep the default (enabled).
+		Enabled bool
+		// Kernel: auto|edge|chrome|chromium — which browser family
+		// auto-detection may pick (settings page). An explicit
+		// Executable path always wins over Kernel.
+		Kernel string
+		// Runtime: playwright (Lifecycle Manager worker,
+		// default) | cdp (legacy hand-written CDP fallback).
+		Runtime string
+		// NodePath: explicit Node.js binary for the worker;
+		// "" = PATH / standard install dirs.
+		NodePath      string
+		Executable    string // "" = discover per Kernel
+		Headless      bool   // default true: agent runs headless; headed only on explicit false or handoff confirm
 		IdleTimeoutMs int
 		ProfileDir    string // "" = <data_dir>/browser-profile
 		DownloadDir   string // "" = <workspace>/downloads
@@ -151,14 +192,44 @@ type Config struct {
 		TaskTimeoutMs       int // default per-task timeout; 0 = none
 		MaxQueueDepth       int
 		ToolCallTimeoutMs   int // MCP toolCallTimeoutMs for collaboration
+		// Resource-gate tuning (infrastructure/resource):
+		// CommitGate corroborate|strict|off — corroborate (the
+		// default) pauses on high commit only when available
+		// memory is also low; strict is the legacy one-vote
+		// veto; off ignores commit. Avail pcts are of total RAM:
+		// the local model sits near 5% available by design, so
+		// danger defaults to 1 (protect only the last ~1GB).
+		CommitGate      string
+		WarningAvailPct float64
+		DangerAvailPct  float64
 	}
 	Security struct {
 		DefaultDeny bool
 		AllowLAN    bool
 		AllowRemote bool
 	}
+	// Permissions is the settings-page permission mode + whitelist
+	// (was data/permissions.json). Whitelist encodes rules as
+	// "action|path" entries separated by ';' (empty = none);
+	// policy/policy owns the encoding.
+	Permissions struct {
+		Mode      string // readonly|approval|full
+		Whitelist string
+	}
+	// Interface is the settings-page UI preferences (was
+	// localStorage): language/theme/font/font size/dock scale.
+	Interface struct {
+		Language  string  // zh|en
+		Theme     string  // light|dark
+		Font      string  // default|pixel
+		FontSize  int     // px, 12..18
+		DockScale float64 // 0.7..2.0
+	}
 	DataDir      string
 	WorkspaceDir string
+	// SourcePath is the file Load read ("" for Default); settings
+	// writes go back to exactly this file. Not a TOML key.
+	SourcePath string
 }
 
 // Default returns the P0 defaults: local UI on 127.0.0.1:8787, search
@@ -173,6 +244,16 @@ func Default() *Config {
 	c.Model.RequestTimeoutMs = 0 // 0 = no deadline: generate until done
 	c.Model.MaxInputTokens = 8192
 	c.Model.MaxOutputTokens = 0 // 0 = unlimited: omit max_tokens, run to completion
+	c.Model.Temperature = -1    // server default
+	c.Browser.Enabled = true
+	c.Browser.Kernel = "auto"
+	c.Browser.Runtime = "playwright"
+	c.Permissions.Mode = "approval"
+	c.Interface.Language = "zh"
+	c.Interface.Theme = "light"
+	c.Interface.Font = "default"
+	c.Interface.FontSize = 14
+	c.Interface.DockScale = 1.3
 
 	c.UI.Mode = "local"
 	c.UI.Listen = "127.0.0.1:8787"
@@ -183,7 +264,7 @@ func Default() *Config {
 	c.Search.VPSURL = ""
 	c.Search.APIKeyEnv = "SEARXNG_API_KEY"
 	c.Search.PasswordEnv = "SEARXNG_PASSWORD"
-	c.Browser.Headless = false
+	c.Browser.Headless = true // agent default: no window spam; handoff restarts headed
 	c.Browser.IdleTimeoutMs = 300_000
 	c.Browser.AllowFakeIP = true
 	c.Knowledge.EmbeddingAPIKeyEnv = "EMBEDDING_API_KEY"
@@ -209,6 +290,9 @@ func Default() *Config {
 	c.Limits.TaskTimeoutMs = 0
 	c.Limits.MaxQueueDepth = 256
 	c.Limits.ToolCallTimeoutMs = 600_000
+	c.Limits.CommitGate = "corroborate"
+	c.Limits.WarningAvailPct = 8
+	c.Limits.DangerAvailPct = 1
 
 	c.Security.DefaultDeny = true
 	c.Security.AllowLAN = false
@@ -224,6 +308,13 @@ func Default() *Config {
 	c.DSH.CollabCommand = ""
 	c.DSH.AutoStart = true
 	c.DSH.MaxRestarts = 3
+	c.DSH.CompactionThresholdRatio = 0.75
+	c.DSH.CompactionHeadroomTokens = 16384
+	c.DSH.CompactionRetainRatio = 0.16
+	c.DSH.CompactionMaxTokens = 4096
+	c.DSH.PrunerThresholdChars = 8192
+	c.DSH.PrunerHeadChars = 4096
+	c.DSH.PrunerTailChars = 1024
 
 	c.Approval.AutoMaxLevel = 1
 	c.Approval.TimeoutMs = 0 // wait indefinitely for a human
@@ -246,6 +337,7 @@ func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			c.SourcePath = path
 			return c, nil
 		}
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
@@ -253,134 +345,59 @@ func Load(path string) (*Config, error) {
 	if err := c.parse(string(data)); err != nil {
 		return nil, fmt.Errorf("config: %s: %w", path, err)
 	}
+	c.SourcePath = path
 	return c, nil
 }
 
-// setters maps "section.key" (section "" for top level) to a function
-// applying a parsed value. This table is the single source of truth
-// for which keys exist; anything not in it is rejected.
+// setters maps "section.key" (section "" for top level) to a
+// function applying a parsed value, derived from the fieldDefs
+// schema table (fields.go) so parser, settings catalog and
+// value get/set share one source of truth; anything not in the
+// table is rejected.
 func (c *Config) setters() map[string]func(v value) error {
-	str := func(dst *string) func(value) error {
-		return func(v value) error {
-			if v.kind != kindString {
-				return fmt.Errorf("want string, got %s", v.kind)
+	out := map[string]func(value) error{}
+	for _, d := range c.fieldDefs() {
+		d := d
+		key := d.Section + "." + d.Name
+		out[key] = func(v value) error {
+			var raw any
+			switch d.Type {
+			case "string":
+				if v.kind != kindString {
+					return fmt.Errorf("want string, got %s", v.kind)
+				}
+				raw = v.s
+			case "int":
+				if v.kind != kindInt {
+					return fmt.Errorf("want integer, got %s", v.kind)
+				}
+				raw = int(v.i)
+			case "float":
+				switch v.kind {
+				case kindFloat:
+					raw = v.f
+				case kindInt:
+					raw = float64(v.i)
+				default:
+					return fmt.Errorf("want float, got %s", v.kind)
+				}
+			case "bool":
+				if v.kind != kindBool {
+					return fmt.Errorf("want boolean, got %s", v.kind)
+				}
+				raw = v.b
 			}
-			*dst = v.s
-			return nil
+			return d.set(raw)
 		}
 	}
-	num := func(dst *int) func(value) error {
-		return func(v value) error {
-			if v.kind != kindInt {
-				return fmt.Errorf("want integer, got %s", v.kind)
-			}
-			*dst = int(v.i)
-			return nil
-		}
-	}
-	boolean := func(dst *bool) func(value) error {
-		return func(v value) error {
-			if v.kind != kindBool {
-				return fmt.Errorf("want boolean, got %s", v.kind)
-			}
-			*dst = v.b
-			return nil
-		}
-	}
-	return map[string]func(value) error{
-		".data_dir":      str(&c.DataDir),
-		".workspace_dir": str(&c.WorkspaceDir),
-
-		"model.provider":           str(&c.Model.Provider),
-		"model.base_url":           str(&c.Model.BaseURL),
-		"model.name":               str(&c.Model.Name),
-		"model.request_timeout_ms": num(&c.Model.RequestTimeoutMs),
-		"model.max_input_tokens":   num(&c.Model.MaxInputTokens),
-		"model.max_output_tokens":  num(&c.Model.MaxOutputTokens),
-
-		"ui.mode":      str(&c.UI.Mode),
-		"ui.listen":    str(&c.UI.Listen),
-		"ui.cf_origin": str(&c.UI.CFOrigin),
-
-		"search.mode":         str(&c.Search.Mode),
-		"search.vps_url":      str(&c.Search.VPSURL),
-		"search.api_key_env":  str(&c.Search.APIKeyEnv),
-		"search.username":     str(&c.Search.Username),
-		"search.password_env": str(&c.Search.PasswordEnv),
-
-		"browser.executable":          str(&c.Browser.Executable),
-		"browser.headless":            boolean(&c.Browser.Headless),
-		"browser.idle_timeout_ms":     num(&c.Browser.IdleTimeoutMs),
-		"browser.profile_dir":         str(&c.Browser.ProfileDir),
-		"browser.download_dir":        str(&c.Browser.DownloadDir),
-		"browser.allow_private_hosts": str(&c.Browser.AllowPrivateHosts),
-		"browser.allow_fake_ip":       boolean(&c.Browser.AllowFakeIP),
-		"browser.no_sandbox":          boolean(&c.Browser.NoSandbox),
-		"browser.proxy_url":           str(&c.Browser.ProxyURL),
-		"browser.extra_args":          str(&c.Browser.ExtraArgs),
-
-		"knowledge.embedding_base_url":    str(&c.Knowledge.EmbeddingBaseURL),
-		"knowledge.embedding_model":       str(&c.Knowledge.EmbeddingModel),
-		"knowledge.embedding_api_key_env": str(&c.Knowledge.EmbeddingAPIKeyEnv),
-
-		"tools.allowed_programs": str(&c.Tools.AllowedPrograms),
-		"tools.shell_kind":       str(&c.Tools.ShellKind),
-		"tools.shell_enabled":    boolean(&c.Tools.ShellEnabled),
-
-		"notify.enabled":            boolean(&c.Notify.Enabled),
-		"notify.telegram_token_env": str(&c.Notify.TelegramTokenEnv),
-		"notify.telegram_chat_id":   str(&c.Notify.TelegramChatID),
-		"notify.telegram_wake":      boolean(&c.Notify.TelegramWake),
-
-		"backup.enabled": boolean(&c.Backup.Enabled),
-		"backup.dir":     str(&c.Backup.Dir),
-
-		"watchdog.enabled":     boolean(&c.Watchdog.Enabled),
-		"watchdog.interval_ms": num(&c.Watchdog.IntervalMs),
-		"watchdog.heal":        boolean(&c.Watchdog.Heal),
-		"search.timeout_ms":    num(&c.Search.TimeoutMs),
-		"search.retries":       num(&c.Search.Retries),
-		"search.max_results":   num(&c.Search.MaxResults),
-
-		"limits.daemon_rss_hard_mb":    num(&c.Limits.DaemonRSSHardMB),
-		"limits.normal_task_hard_mb":   num(&c.Limits.NormalTaskHardMB),
-		"limits.max_llm_jobs":          num(&c.Limits.MaxLLMJobs),
-		"limits.max_browser_instances": num(&c.Limits.MaxBrowserInstances),
-		"limits.max_tool_processes":    num(&c.Limits.MaxToolProcesses),
-
-		"dsh.path":           str(&c.DSH.Path),
-		"dsh.version":        str(&c.DSH.Version),
-		"dsh.home":           str(&c.DSH.Home),
-		"dsh.profile":        str(&c.DSH.Profile),
-		"dsh.provider":       str(&c.DSH.Provider),
-		"dsh.api_key_env":    str(&c.DSH.APIKeyEnv),
-		"dsh.context_window": num(&c.DSH.ContextWindow),
-		"dsh.collab_command": str(&c.DSH.CollabCommand),
-		"dsh.auto_start":     boolean(&c.DSH.AutoStart),
-		"dsh.max_restarts":   num(&c.DSH.MaxRestarts),
-
-		"approval.auto_max_level": num(&c.Approval.AutoMaxLevel),
-		"approval.timeout_ms":     num(&c.Approval.TimeoutMs),
-		"approval.on_timeout":     str(&c.Approval.OnTimeout),
-
-		"search.local_url": str(&c.Search.LocalURL),
-
-		"limits.lease_ttl_ms":         num(&c.Limits.LeaseTTLMs),
-		"limits.heartbeat_ms":         num(&c.Limits.HeartbeatMs),
-		"limits.task_timeout_ms":      num(&c.Limits.TaskTimeoutMs),
-		"limits.max_queue_depth":      num(&c.Limits.MaxQueueDepth),
-		"limits.tool_call_timeout_ms": num(&c.Limits.ToolCallTimeoutMs),
-
-		"security.default_deny": boolean(&c.Security.DefaultDeny),
-		"security.allow_lan":    boolean(&c.Security.AllowLAN),
-		"security.allow_remote": boolean(&c.Security.AllowRemote),
-	}
+	return out
 }
 
 var knownSections = map[string]bool{
 	"model": true, "ui": true, "search": true, "limits": true, "security": true,
 	"dsh": true, "approval": true, "browser": true, "tools": true,
 	"notify": true, "backup": true, "watchdog": true, "knowledge": true,
+	"permissions": true, "interface": true,
 }
 
 type valueKind string
@@ -388,6 +405,7 @@ type valueKind string
 const (
 	kindString valueKind = "string"
 	kindInt    valueKind = "integer"
+	kindFloat  valueKind = "float"
 	kindBool   valueKind = "boolean"
 )
 
@@ -395,6 +413,7 @@ type value struct {
 	kind valueKind
 	s    string
 	i    int64
+	f    float64
 	b    bool
 }
 
@@ -499,11 +518,14 @@ func parseValue(s string) (value, error) {
 	default:
 		// Integer, optionally signed, underscores allowed as in TOML.
 		cleaned := strings.ReplaceAll(s, "_", "")
-		n, err := strconv.ParseInt(cleaned, 10, 64)
-		if err != nil {
-			return value{}, fmt.Errorf("unsupported value %q (want string, integer or boolean)", s)
+		if n, err := strconv.ParseInt(cleaned, 10, 64); err == nil {
+			return value{kind: kindInt, i: n}, nil
 		}
-		return value{kind: kindInt, i: n}, nil
+		if f, err := strconv.ParseFloat(cleaned, 64); err == nil &&
+			strings.ContainsAny(cleaned, ".eE") {
+			return value{kind: kindFloat, f: f}, nil
+		}
+		return value{}, fmt.Errorf("unsupported value %q (want string, integer, float or boolean)", s)
 	}
 }
 
@@ -624,6 +646,20 @@ func (c *Config) Validate() error {
 	if err := checkRange("limits.tool_call_timeout_ms", c.Limits.ToolCallTimeoutMs, 1_000, 86_400_000); err != nil {
 		return err
 	}
+	switch c.Limits.CommitGate {
+	case "corroborate", "strict", "off":
+	default:
+		return fmt.Errorf("config: limits.commit_gate %q unknown (want corroborate|strict|off)", c.Limits.CommitGate)
+	}
+	if c.Limits.WarningAvailPct < 0 || c.Limits.WarningAvailPct > 100 ||
+		c.Limits.DangerAvailPct < 0 || c.Limits.DangerAvailPct > 100 {
+		return fmt.Errorf("config: limits.warning_avail_pct/danger_avail_pct out of [0,100] (%v/%v)",
+			c.Limits.WarningAvailPct, c.Limits.DangerAvailPct)
+	}
+	if c.Limits.DangerAvailPct > c.Limits.WarningAvailPct {
+		return fmt.Errorf("config: limits.danger_avail_pct (%v) must be <= limits.warning_avail_pct (%v)",
+			c.Limits.DangerAvailPct, c.Limits.WarningAvailPct)
+	}
 	// --- dsh ---
 	if c.DSH.Version != PinnedDSHVersion {
 		return fmt.Errorf("config: dsh.version %q is not the pinned verified version %q; upgrade requires the spike regression first", c.DSH.Version, PinnedDSHVersion)
@@ -642,6 +678,25 @@ func (c *Config) Validate() error {
 	}
 	if err := checkRange("dsh.max_restarts", c.DSH.MaxRestarts, 0, 10); err != nil {
 		return err
+	}
+	if c.DSH.CompactionThresholdRatio <= 0 || c.DSH.CompactionThresholdRatio > 1 {
+		return fmt.Errorf("config: dsh.compaction_threshold_ratio = %v out of range (0, 1]", c.DSH.CompactionThresholdRatio)
+	}
+	if c.DSH.CompactionRetainRatio < 0 || c.DSH.CompactionRetainRatio >= c.DSH.CompactionThresholdRatio {
+		return fmt.Errorf("config: dsh.compaction_retain_ratio = %v must be in [0, compaction_threshold_ratio)", c.DSH.CompactionRetainRatio)
+	}
+	if err := checkRange("dsh.compaction_headroom_tokens", c.DSH.CompactionHeadroomTokens, 0, 10_000_000); err != nil {
+		return err
+	}
+	if err := checkRange("dsh.compaction_max_tokens", c.DSH.CompactionMaxTokens, 1, 10_000_000); err != nil {
+		return err
+	}
+	if err := checkRange("dsh.pruner_threshold_chars", c.DSH.PrunerThresholdChars, 1, 10_000_000); err != nil {
+		return err
+	}
+	if c.DSH.PrunerHeadChars < 0 || c.DSH.PrunerTailChars < 0 ||
+		c.DSH.PrunerHeadChars+c.DSH.PrunerTailChars >= c.DSH.PrunerThresholdChars {
+		return fmt.Errorf("config: dsh.pruner_head_chars + pruner_tail_chars must be >= 0 and < pruner_threshold_chars")
 	}
 	for _, kv := range [][2]string{{"dsh.path", c.DSH.Path}, {"dsh.home", c.DSH.Home}, {"dsh.collab_command", c.DSH.CollabCommand}} {
 		if strings.ContainsAny(kv[1], "\n\r\x00") {
@@ -669,6 +724,48 @@ func (c *Config) Validate() error {
 	}
 	if err := checkRange("browser.idle_timeout_ms", c.Browser.IdleTimeoutMs, 10_000, 3_600_000); err != nil {
 		return err
+	}
+	switch c.Browser.Kernel {
+	case "auto", "edge", "chrome", "chromium":
+	default:
+		return fmt.Errorf("config: browser.kernel %q unknown (want \"auto\", \"edge\", \"chrome\" or \"chromium\")", c.Browser.Kernel)
+	}
+	switch c.Browser.Runtime {
+	case "playwright", "cdp":
+	default:
+		return fmt.Errorf("config: browser.runtime %q unknown (want \"playwright\" or \"cdp\")", c.Browser.Runtime)
+	}
+	if c.Model.Temperature != -1 && (c.Model.Temperature < 0 || c.Model.Temperature > 2) {
+		return fmt.Errorf("config: model.temperature = %v out of range (-1 = server default, else [0, 2])", c.Model.Temperature)
+	}
+	switch c.Permissions.Mode {
+	case "readonly", "approval", "full":
+	default:
+		return fmt.Errorf("config: permissions.mode %q unknown (want \"readonly\", \"approval\" or \"full\")", c.Permissions.Mode)
+	}
+	if strings.ContainsAny(c.Permissions.Whitelist, "\n\r\x00") {
+		return fmt.Errorf("config: permissions.whitelist contains control characters")
+	}
+	switch c.Interface.Language {
+	case "zh", "en":
+	default:
+		return fmt.Errorf("config: interface.language %q unknown (want \"zh\" or \"en\")", c.Interface.Language)
+	}
+	switch c.Interface.Theme {
+	case "light", "dark":
+	default:
+		return fmt.Errorf("config: interface.theme %q unknown (want \"light\" or \"dark\")", c.Interface.Theme)
+	}
+	switch c.Interface.Font {
+	case "default", "pixel":
+	default:
+		return fmt.Errorf("config: interface.font %q unknown (want \"default\" or \"pixel\")", c.Interface.Font)
+	}
+	if err := checkRange("interface.font_size", c.Interface.FontSize, 12, 18); err != nil {
+		return err
+	}
+	if c.Interface.DockScale < 0.7 || c.Interface.DockScale > 2.0 {
+		return fmt.Errorf("config: interface.dock_scale = %v out of range [0.7, 2.0]", c.Interface.DockScale)
 	}
 	switch c.Tools.ShellKind {
 	case "none", "powershell", "pwsh", "wsl", "gitbash", "bash", "sh":
@@ -789,6 +886,21 @@ func validEnvName(s string) bool {
 	return true
 }
 
+// redactProxyURL strips proxy credentials for diagnostics:
+// scheme://host:port only, never userinfo.
+func redactProxyURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "(invalid proxy_url)"
+	}
+	u.User = nil
+	u.Path, u.RawQuery, u.Fragment = "", "", ""
+	return u.String()
+}
+
 // Summary returns a redacted, UI/log-safe view: the API key itself is
 // never present, only whether its env var is set.
 func (c *Config) Summary() map[string]any {
@@ -809,7 +921,7 @@ func (c *Config) Summary() map[string]any {
 		"search": map[string]any{"mode": c.Search.Mode, "local_url": c.Search.LocalURL, "vps_url": c.Search.VPSURL,
 			"api_key_env": c.Search.APIKeyEnv, "api_key_set": env.IsSet(c.Search.APIKeyEnv),
 			"username": c.Search.Username},
-		"browser": map[string]any{"executable": c.Browser.Executable, "headless": c.Browser.Headless, "idle_timeout_ms": c.Browser.IdleTimeoutMs, "allow_private_hosts": c.Browser.AllowPrivateHosts, "allow_fake_ip": c.Browser.AllowFakeIP},
+		"browser": map[string]any{"enabled": c.Browser.Enabled, "runtime": c.Browser.Runtime, "node_path": c.Browser.NodePath, "kernel": c.Browser.Kernel, "executable": c.Browser.Executable, "headless": c.Browser.Headless, "idle_timeout_ms": c.Browser.IdleTimeoutMs, "profile_dir": c.Browser.ProfileDir, "download_dir": c.Browser.DownloadDir, "allow_private_hosts": c.Browser.AllowPrivateHosts, "allow_fake_ip": c.Browser.AllowFakeIP, "no_sandbox": c.Browser.NoSandbox, "proxy_url": redactProxyURL(c.Browser.ProxyURL), "extra_args": c.Browser.ExtraArgs},
 		"knowledge": map[string]any{"embedding_base_url": c.Knowledge.EmbeddingBaseURL, "embedding_model": c.Knowledge.EmbeddingModel,
 			"embedding_api_key_env": c.Knowledge.EmbeddingAPIKeyEnv,
 			"embedding_api_key_set": env.IsSet(c.Knowledge.EmbeddingAPIKeyEnv)},
@@ -824,6 +936,8 @@ func (c *Config) Summary() map[string]any {
 			"max_queue_depth": c.Limits.MaxQueueDepth, "tool_call_timeout_ms": c.Limits.ToolCallTimeoutMs,
 			"daemon_rss_hard_mb": c.Limits.DaemonRSSHardMB, "normal_task_hard_mb": c.Limits.NormalTaskHardMB,
 			"max_browser_instances": c.Limits.MaxBrowserInstances, "max_tool_processes": c.Limits.MaxToolProcesses,
+			"commit_gate": c.Limits.CommitGate, "warning_avail_pct": c.Limits.WarningAvailPct,
+			"danger_avail_pct": c.Limits.DangerAvailPct,
 		},
 		"security": map[string]any{"default_deny": c.Security.DefaultDeny, "allow_lan": c.Security.AllowLAN, "allow_remote": c.Security.AllowRemote},
 		"data_dir": c.DataDir, "workspace_dir": c.WorkspaceDir,

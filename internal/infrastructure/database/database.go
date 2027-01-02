@@ -377,7 +377,20 @@ func (d *DB) applyMigration(ctx context.Context, m migration) error {
 		return fmt.Errorf("database: migrate v%d: %w", m.version, err)
 	}
 	defer conn.Close()
-	if m.disableForeignKeys {
+	// Ensure-style re-runs of earlier steps (below) can re-enter
+	// a table-rebuild step (v5: v2's legacy columns are re-added
+	// to the narrowed workflows table, then v5 rebuilds it
+	// again), so FK must be off for this step whenever any
+	// step it re-runs requires it — not only its own flag.
+	// (Latent until v6: v5 was the last step, so its own flag
+	// always covered the rebuild.)
+	fkOff := m.disableForeignKeys
+	for _, prev := range migrations {
+		if prev.version < m.version && prev.disableForeignKeys {
+			fkOff = true
+		}
+	}
+	if fkOff {
 		// Table-rebuild steps (v5): FK enforcement must be off
 		// before BEGIN (the pragma is a no-op inside a
 		// transaction) and is restored on this connection
@@ -457,7 +470,7 @@ func (d *DB) applyMigration(ctx context.Context, m migration) error {
 			return err
 		}
 	}
-	if m.disableForeignKeys {
+	if fkOff {
 		rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
 		if err != nil {
 			return fmt.Errorf("database: migrate v%d fk check: %w", m.version, err)

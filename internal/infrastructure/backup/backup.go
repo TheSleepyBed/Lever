@@ -64,7 +64,7 @@ type Source struct {
 // are one consistent image; approvals.json is NOT a source
 // anymore (it is retired import material, re-exportable
 // read-only for downgrade). Secrets are excluded by design:
-// auth/model-settings/2FA files are never copied, so a restore
+// auth/secrets.json/2FA files are never copied, so a restore
 // keeps the current credentials and model config.
 func DefaultSources(root string) []Source {
 	rels := []string{

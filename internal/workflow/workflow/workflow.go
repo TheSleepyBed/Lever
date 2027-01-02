@@ -203,7 +203,7 @@ type Workflow struct {
 }
 
 // Envelope is the fixed result envelope every node returns
-// (BUILD-CONTRACT): {"status":"ok|failed|needs_approval",...}.
+// (BUILD-CONTRACT): {"status":"ok|partial|failed|needs_approval",...}.
 // This is the contract form; the runtime/persisted form is
 // kernel.Envelope (it adds the machine-readable Error field and
 // always emits data). The status constants below alias the
@@ -218,10 +218,19 @@ type Envelope struct {
 	Artifacts []string       `json:"artifacts"`
 	Data      map[string]any `json:"data,omitempty"`
 	NextHint  string         `json:"next_hint,omitempty"`
+	// Phase 4 structured result fields, same JSON names as
+	// the kernel/task envelopes; optional for legacy rows.
+	Body         string   `json:"body,omitempty"`
+	Findings     []string `json:"findings,omitempty"`
+	ChangedFiles []string `json:"changed_files,omitempty"`
+	Tests        []string `json:"tests,omitempty"`
+	Unresolved   []string `json:"unresolved,omitempty"`
+	Errors       []string `json:"errors,omitempty"`
 }
 
 const (
 	StatusOK            = kernel.EnvelopeOK
+	StatusPartial       = kernel.EnvelopePartial
 	StatusFailed        = kernel.EnvelopeFailed
 	StatusNeedsApproval = kernel.EnvelopeNeedsApproval
 )
@@ -238,9 +247,9 @@ func ValidateEnvelope(e *Envelope) error {
 		return fmt.Errorf("workflow: envelope version %d not supported (max %d)", e.Version, EnvelopeVersion)
 	}
 	switch e.Status {
-	case StatusOK, StatusFailed, StatusNeedsApproval:
+	case StatusOK, StatusPartial, StatusFailed, StatusNeedsApproval:
 	default:
-		return fmt.Errorf("workflow: envelope status %q not in {ok, failed, needs_approval}", e.Status)
+		return fmt.Errorf("workflow: envelope status %q not in {ok, partial, failed, needs_approval}", e.Status)
 	}
 	if strings.TrimSpace(e.Summary) == "" {
 		return fmt.Errorf("workflow: envelope summary is required")

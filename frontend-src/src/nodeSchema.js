@@ -6,6 +6,7 @@
    objective; every other node gets its real parameters (path, url,
    method, language, expression, ...) and no prompt field. */
 import {NODE_TYPES,NODE_PORTS,PORT_LABEL} from './lib.js'
+import {t} from './i18n.js'
 
 export const ROLES=['researcher','analyst','coder','reviewer','planner','operator','writer']
 const roleOpts=ROLES.map(r=>[r,r])
@@ -394,11 +395,11 @@ export function visibleFields(n){
   /* Declared inputs of the pinned definition snapshot become the
      parameter form; values live in config.inputs.<name>. */
   const def=n.config?.custom_definition
-  if(!def)return[{k:'custom_node_id',label:'自定义节点定义 id',kind:'text',mono:1,req:1,
-   help:'该节点没有定义快照，按 id 从节点库加载；或从节点库「自定义」分类重新拖入。'}]
-  const kindLabel={prompt:'Prompt 模型',agent:'子 Agent 任务',template:'纯提示词模板',code:'脚本命令（需审批）',http:'HTTP 请求（需审批）',subgraph:'Package 子图（双击进入）'}[def.execution?.kind]||def.execution?.kind
-  const fields=[{k:'_custom_kind',label:'执行方式',kind:'text',
-   help:`「${def.name}」· ${kindLabel} · 输出端口：${(def.outputs||[]).map(o=>o.name||o).join(' / ')}。定义在节点库「自定义」分类里编辑；已拖入画布的节点用快照，改定义不影响它。`}]
+  if(!def)return[{k:'custom_node_id',label:t('自定义节点定义 id'),kind:'text',mono:1,req:1,
+   help:t('该节点没有定义快照，按 id 从节点库加载；或从节点库「自定义」分类重新拖入。')}]
+  const kindLabel=t({prompt:'Prompt 模型',agent:'子 Agent 任务',template:'纯提示词模板',code:'脚本命令（需审批）',http:'HTTP 请求（需审批）',subgraph:'Package 子图（双击进入）'}[def.execution?.kind]||def.execution?.kind||'')
+  const fields=[{k:'_custom_kind',label:t('执行方式'),kind:'text',
+   help:t('「{0}」· {1} · 输出端口：{2}。定义在节点库「自定义」分类里编辑；已拖入画布的节点用快照，改定义不影响它。',def.name,kindLabel,(def.outputs||[]).map(o=>o.name||o).join(' / '))}]
   for(const f of def.inputs||[]){
    const name=f.name||f
    fields.push({k:'inputs.'+name,label:(f.label||name)+' '+name,req:f.required?1:0,
@@ -407,14 +408,14 @@ export function visibleFields(n){
   /* Declared parameter table: auto-generated form, values in
      config.params.<name>; select renders a dropdown. */
   for(const f of def.params||[]){
-   fields.push({k:'params.'+f.name,label:'参数 · '+(f.label||f.name),req:f.required?1:0,
+   fields.push({k:'params.'+f.name,label:t('参数 · {0}',f.label||f.name),req:f.required?1:0,
     kind:f.type==='select'?'select':f.type==='number'?'number':f.type==='boolean'?'switch':'text',
     options:(f.options||[]).map(o=>[o,o]),help:f.description||undefined})}
   return fields}
  return(NODE_FIELDS[n?.type]||[]).filter(f=>!f.when||f.when(n))}
 export function getFieldValue(n,f){
  if(f.k==='_custom_kind'){const d=n.config?.custom_definition
-  return d?d.name+' · '+(d.execution?.kind||'定义不完整'):''}
+  return d?d.name+' · '+(d.execution?.kind||t('定义不完整')):''}
  if(f.store==='preset')return n.preset
  if(f.store==='objective')return n.objective
  return f.k.split('.').reduce((o,k)=>o?.[k],n.config)}
@@ -450,30 +451,30 @@ export function validateNodeParams(n){
   const v=getFieldValue(n,f)
   const empty=v===undefined||v===null||(typeof v==='string'&&!v.trim())
    ||(Array.isArray(v)&&!v.length)||(v&&typeof v==='object'&&!Object.keys(v).length)
-  if(f.req&&empty)errs.push(`「${f.label}」未填`)
+  if(f.req&&empty)errs.push(t('「{0}」未填',t(f.label)))
   if(f.kind==='url'&&v&&!/^https?:\/\/\S+$/.test(String(v).trim()))
-   errs.push(`「${f.label}」不是 http(s) URL`)
+   errs.push(t('「{0}」不是 http(s) URL',t(f.label)))
   if(f.kind==='path'&&v&&looksLikeNaturalLanguagePath(String(v)))
-   errs.push(`「${f.label}」看起来是自然语言，不是路径（填具体文件/目录路径）`)
+   errs.push(t('「{0}」看起来是自然语言，不是路径（填具体文件/目录路径）',t(f.label)))
   if(f.kind==='number'&&v!==undefined&&v!==null&&v!==''&&isNaN(Number(v)))
-   errs.push(`「${f.label}」须是数字`)
+   errs.push(t('「{0}」须是数字',t(f.label)))
   if(f.kind==='number'&&v!==undefined&&v!==null&&v!==''&&!isNaN(Number(v))){
-   if(f.min!==undefined&&Number(v)<f.min)errs.push(`「${f.label}」不能小于 ${f.min}`)
-   if(f.max!==undefined&&Number(v)>f.max)errs.push(`「${f.label}」不能大于 ${f.max}`)}}
+   if(f.min!==undefined&&Number(v)<f.min)errs.push(t('「{0}」不能小于 {1}',t(f.label),f.min))
+   if(f.max!==undefined&&Number(v)>f.max)errs.push(t('「{0}」不能大于 {1}',t(f.label),f.max))}}
  const c=n.config||{}
  if(c._unsupported_language)
-  errs.push('code 节点语言「'+c._unsupported_language+'」不支持（仅 python/javascript），请改语言或改用 tool shell 节点')
+  errs.push(t('code 节点语言「{0}」不支持（仅 python/javascript），请改语言或改用 tool shell 节点',c._unsupported_language))
  const{custom_definition:_snap,...cNoSnap}=c
  const phText=JSON.stringify([n.name,n.objective,cNoSnap,n.inputs||{}])
  for(const m of phText.matchAll(/\{\{param\.([\w-]+)\}\}/g))
-  errs.push('参数 {{param.'+m[1]+'}} 未填')
+  errs.push(t('参数 {{param.{0}}} 未填',m[1]))
  if(n.type==='schedule'&&n.preset==='cron'&&c.cron&&c.cron.trim().split(/\s+/).length!==5)
-  errs.push('cron 须为 5 段表达式')
+  errs.push(t('cron 须为 5 段表达式'))
  if(n.type==='classifier'&&splitList(c.categories).length===1)
-  errs.push('分类只有一类，分支没有意义')
+  errs.push(t('分类只有一类，分支没有意义'))
  if((n.type==='condition'||n.type==='condition_loop')
    &&['gt','lt','gte','lte'].includes(c.op)&&isNaN(parseFloat(c.arg)))
-  errs.push('数值条件的参数须是数字')
+  errs.push(t('数值条件的参数须是数字'))
  return errs}
 
 /* One-line card summary from the node's real parameters (objective
@@ -486,18 +487,18 @@ export function summaryFor(n){
   mcp:()=>s(c.tool?`${n.preset}.${c.tool}`:n.preset),search:()=>s(c.query),
   fetch:()=>s(c.url),browser:()=>s(c.url||c.action),approval:()=>s(c.title),
   memory:()=>s(c.query||c.path||c.content),file:()=>s(c.path||(c.from&&`${c.from} → ${c.to}`)),
-  timer:()=>c.delay_seconds!==undefined?`延时 ${c.delay_seconds} 秒`:'',
+  timer:()=>c.delay_seconds!==undefined?t('延时 {0} 秒',c.delay_seconds):'',
   schedule:()=>s(n.preset==='cron'?c.cron:c.at),
-  loop:()=>n.preset==='each'?`遍历 ${splitList(c.items).length} 项`:`循环 ${c.count??''} 次`,
+  loop:()=>n.preset==='each'?t('遍历 {0} 项',splitList(c.items).length):t('循环 {0} 次',c.count??''),
   condition_loop:()=>s(c.condition),knowledge:()=>s(c.query||c.id||c.title),
   condition:()=>s(c.expression),classifier:()=>splitList(c.categories).join(' / '),
   code:()=>s(c.code),template:()=>s(c.template),
-  aggregator:()=>c.mode==='concat_items'?'拼接条目数组':'合并全部上游',
+  aggregator:()=>t(c.mode==='concat_items'?'拼接条目数组':'合并全部上游'),
   assigner:()=>Object.keys(c.assignments||{}).join(', '),
   extractor:()=>splitList(c.fields).join(', '),doc_extract:()=>s(c.path),
   http:()=>s(`${c.method||'GET'} ${c.url||''}`.trim()),
   start:()=>Object.keys(c.variables||{}).join(', '),
-  end:()=>splitList(c.output_keys).join(', ')||'收集全部上游',
+  end:()=>splitList(c.output_keys).join(', ')||t('收集全部上游'),
   custom:()=>s(c.custom_definition?.description||c.custom_definition?.execution?.prompt||
    c.custom_definition?.execution?.url||n?.objective)}
  return(byType[n?.type]?.()||s(n?.objective)).slice(0,160)}

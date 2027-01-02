@@ -34,7 +34,9 @@ func ToWorkflowEnv(e *kernel.Envelope) *workflow.Envelope {
 		data["error"] = e.Error.Message
 	}
 	return &workflow.Envelope{Version: e.Version, Status: e.Status, Summary: summary,
-		Artifacts: e.Artifacts, Data: data, NextHint: e.NextHint}
+		Artifacts: e.Artifacts, Data: data, NextHint: e.NextHint,
+		Body: e.Body, Findings: e.Findings, ChangedFiles: e.ChangedFiles,
+		Tests: e.Tests, Unresolved: e.Unresolved, Errors: e.Errors}
 }
 
 func ToKernelEnv(e *workflow.Envelope) *kernel.Envelope {
@@ -44,7 +46,9 @@ func ToKernelEnv(e *workflow.Envelope) *kernel.Envelope {
 			Error: &kernel.ErrInfo{Code: errcode.EmptyEnvelope, Message: "empty envelope"}}
 	}
 	out := &kernel.Envelope{Version: e.Version, Status: kernel.NormalizeEnvelopeStatus(e.Status),
-		Summary: e.Summary, Artifacts: e.Artifacts, Data: e.Data, NextHint: e.NextHint}
+		Summary: e.Summary, Artifacts: e.Artifacts, Data: e.Data, NextHint: e.NextHint,
+		Body: e.Body, Findings: e.Findings, ChangedFiles: e.ChangedFiles,
+		Tests: e.Tests, Unresolved: e.Unresolved, Errors: e.Errors}
 	if out.Status == kernel.EnvelopeFailed {
 		code, _ := e.Data["error_code"].(string)
 		if code == "" {

@@ -59,7 +59,20 @@ type Decision struct {
 	Allow        bool
 	NeedApproval bool
 	Level        Level
-	Reason       string
+	// Reason is the user-facing wording (approval card);
+	// ReasonEN is its English twin for model-facing envelopes
+	// (system-authored prompt text is never Chinese). Empty
+	// ReasonEN falls back to Reason (already-English reasons).
+	Reason   string
+	ReasonEN string
+}
+
+// ModelReason returns the reason as the model should see it.
+func (d Decision) ModelReason() string {
+	if d.ReasonEN != "" {
+		return d.ReasonEN
+	}
+	return d.Reason
 }
 
 // permissionLevels escalates a node when it requests a permission token

@@ -31,7 +31,7 @@ import (
 //     and snapshot values exclude password/secret field contents.
 //   - Downloads land in an isolated directory with a size cap;
 //     oversize files are quarantined, never opened/executed.
-//   - High-risk actions (pay/delete/send/transfer/password entry…)
+//   - High-risk actions (pay/delete/transfer/password entry…)
 //     return needs_approval and do not execute until approved.
 
 // Error is the structured browser error.
@@ -40,6 +40,19 @@ type Error struct {
 	Message       string `json:"message"`
 	Retryable     bool   `json:"retryable,omitempty"`
 	NeedsApproval bool   `json:"needs_approval,omitempty"`
+	// NeedsKernel: no usable browser kernel on this machine;
+	// the human must install Chromium from the mini-browser
+	// page. Not retryable until then.
+	NeedsKernel bool `json:"needs_kernel,omitempty"`
+	// CDPCode is the raw CDP numeric error code when the failure
+	// came from the browser (e.g. -32001 session not found), so
+	// callers can tell a dead session from a real page error.
+	CDPCode int `json:"cdp_code,omitempty"`
+	// Cause/LastURL: for browser_session_closed — who closed it
+	// (idle_timeout|watchdog_recycle|owner_released|crash|
+	// user_closed|module_disabled|unknown) and the last page.
+	Cause   string `json:"cause,omitempty"`
+	LastURL string `json:"last_url,omitempty"`
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -74,11 +87,9 @@ func (p Policy) FakeIPAllowed() bool {
 }
 
 // IsFakeIP reports whether ip is in 198.18.0.0/15, the range
-// Clash/Surge fake-IP DNS hands out for public hostnames.
-func IsFakeIP(ip net.IP) bool {
-	v4 := ip.To4()
-	return v4 != nil && v4[0] == 198 && v4[1]&0xFE == 18
-}
+// Clash/Surge fake-IP DNS hands out for public hostnames. One
+// definition, owned by fetch and shared here.
+func IsFakeIP(ip net.IP) bool { return fetch.IsFakeIP(ip) }
 
 // ParseAllowPrivateHosts parses the comma/semicolon/space separated
 // allowlist form used by config.toml and the settings page into
@@ -163,14 +174,14 @@ func NormalizeNavigationURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", &Error{Code: errcode.BrowserBadURL,
-			Message: "URL 为空：请输入域名或完整地址，例如 example.com 或 https://example.com（无协议会自动补 https://）"}
+			Message: "URL is empty: enter a domain or full address, e.g. example.com or https://example.com (https:// is added when no scheme is given)"}
 	}
 	if raw == "about:blank" {
 		return raw, nil
 	}
 	if strings.ContainsAny(raw, " \t\r\n") {
 		return "", &Error{Code: errcode.BrowserBadURL,
-			Message: fmt.Sprintf("URL %q 含空格，不是有效地址：请输入域名或完整地址，例如 example.com 或 https://example.com", raw)}
+			Message: fmt.Sprintf("URL %q contains spaces and is not a valid address: enter a domain or full address, e.g. example.com or https://example.com", raw)}
 	}
 	if strings.HasPrefix(raw, "//") {
 		raw = "https:" + raw
@@ -186,7 +197,7 @@ func NormalizeNavigationURL(raw string) (string, error) {
 			raw = defaultSchemeFor(scheme) + "://" + raw
 		default:
 			return "", &Error{Code: errcode.BrowserBlockedScheme,
-				Message: fmt.Sprintf("scheme %q is forbidden in the agent browser (http/https only, no file://); 输入域名即可，例如 example.com", scheme)}
+				Message: fmt.Sprintf("scheme %q is forbidden in the agent browser (http/https only, no file://); just enter a domain, e.g. example.com", scheme)}
 		}
 	} else {
 		raw = defaultSchemeFor(hostPart(raw)) + "://" + raw
@@ -194,16 +205,16 @@ func NormalizeNavigationURL(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || u.Hostname() == "" {
 		return "", &Error{Code: errcode.BrowserBadURL,
-			Message: fmt.Sprintf("无法解析 URL %q：请输入域名或完整地址，例如 example.com 或 https://example.com", raw)}
+			Message: fmt.Sprintf("Cannot parse URL %q: enter a domain or full address, e.g. example.com or https://example.com", raw)}
 	}
 	host := strings.ToLower(u.Hostname())
 	if net.ParseIP(host) == nil && host != "localhost" && !strings.Contains(host, ".") {
 		return "", &Error{Code: errcode.BrowserBadURL,
-			Message: fmt.Sprintf("URL %q 缺少完整域名：请输入例如 example.com 或 https://example.com（本机服务可用 localhost:端口）", raw)}
+			Message: fmt.Sprintf("URL %q lacks a full domain: enter e.g. example.com or https://example.com (localhost:port works for local services)", raw)}
 	}
 	if u.Port() != "" && !validPort(u.Port()) {
 		return "", &Error{Code: errcode.BrowserBadURL,
-			Message: fmt.Sprintf("URL %q 端口无效：端口需在 1-65535 之间", raw)}
+			Message: fmt.Sprintf("URL %q has an invalid port: the port must be between 1 and 65535", raw)}
 	}
 	return u.String(), nil
 }
@@ -248,7 +259,7 @@ func defaultSchemeFor(host string) string {
 	return "https"
 }
 
-const privateHint = "如确需访问本机/局域网地址，请在「设置 → 极简浏览器」的 allow_private_hosts 中加入该 host（精确匹配）；Clash fake-IP（198.18.0.0/15）默认已放行，可在同一处关闭"
+const privateHint = "If you really need a local/LAN address, add the host to allow_private_hosts under Settings -> Mini browser (exact match, shared by fetch and browser); public domains resolving via Clash fake-IP (198.18.0.0/15) are allowed by default and can be turned off in the same place"
 
 // ValidateNavigationURL checks a model-proposed URL.
 func (p Policy) ValidateNavigationURL(ctx context.Context, raw string) (*url.URL, error) {
@@ -261,7 +272,7 @@ func (p Policy) ValidateNavigationURL(ctx context.Context, raw string) (*url.URL
 	}
 	u, err := url.Parse(normalised)
 	if err != nil || u.Host == "" {
-		return nil, &Error{Code: errcode.BrowserBadURL, Message: "unparseable URL: 请输入域名或完整地址，例如 example.com 或 https://example.com"}
+		return nil, &Error{Code: errcode.BrowserBadURL, Message: "unparseable URL: enter a domain or full address, e.g. example.com or https://example.com"}
 	}
 	if u.User != nil {
 		return nil, &Error{Code: errcode.BrowserBlockedCredentials, Message: "URLs with embedded credentials are forbidden"}
@@ -272,14 +283,17 @@ func (p Policy) ValidateNavigationURL(ctx context.Context, raw string) (*url.URL
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
-		return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("host %q is local/private and not on the allowlist; %s", host, privateHint)}
+		return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("host %q is a local/LAN name and not on the allowlist; %s", host, privateHint)}
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if IsFakeIP(ip) && p.FakeIPAllowed() {
-			return u, nil
+		if IsFakeIP(ip) {
+			// Only public hostnames resolving into fake-IP are
+			// allowed; a literal fake-IP has no hostname for the
+			// proxy core (or TLS) to map back.
+			return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("IP %s is in the Clash fake-IP range (198.18.0.0/15): fake-IP only passes public domains that resolve into that range — use the domain name, do not enter a fake-IP directly", host)}
 		}
 		if !fetch.IsPublicIP(ip) {
-			return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("IP %s is not public and not on the allowlist; %s", host, privateHint)}
+			return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("IP %s is not a public address and not on the allowlist; %s", host, privateHint)}
 		}
 		return u, nil
 	}
@@ -300,15 +314,25 @@ func (p Policy) ValidateNavigationURL(ctx context.Context, raw string) (*url.URL
 		}
 		ips, err := resolve(ctx, host)
 		if err != nil {
-			return nil, &Error{Code: errcode.BrowserDNSFailed, Message: fmt.Sprintf("cannot resolve %s（检查域名拼写或网络/DNS）", host), Retryable: true}
+			return nil, &Error{Code: errcode.BrowserDNSFailed, Message: fmt.Sprintf("cannot resolve %s (check the domain spelling or network/DNS)", host), Retryable: true}
 		}
 		for _, ip := range ips {
-			if IsFakeIP(ip) && p.FakeIPAllowed() {
-				continue // Clash/Surge fake-IP: proxy core dials the real host
+			if fetch.IsPublicIP(ip) {
+				continue
 			}
-			if !fetch.IsPublicIP(ip) {
-				return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("host %s resolves to non-public address %s; %s", host, ip, privateHint)}
+			if IsFakeIP(ip) {
+				if p.FakeIPAllowed() {
+					continue // Clash/Surge fake-IP: proxy core dials the real host
+				}
+				return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("host %s resolves to Clash fake-IP %s but allow_fake_ip is off, so it was blocked; if you use Clash/Surge fake-IP, re-enable Allow Clash fake-IP under Settings -> Mini browser", host, ip)}
 			}
+			if ip.IsLoopback() {
+				// Public name pinned to 127.0.0.1 (hosts entry +
+				// local accelerator/TLS listener): indistinguishable
+				// from DNS rebinding, so blocked until allowlisted.
+				return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("host %s resolves to loopback %s and was blocked: most likely the hosts file pins this domain to this machine (accelerator/local TLS listener/proxy), which is indistinguishable from DNS rebinding and cannot be auto-allowed. Fix: delete the 127.0.0.1 line for this domain in hosts to restore normal resolution; or, if you trust the local listener, add %s exactly to allow_private_hosts under Settings -> Mini browser", host, ip, host)}
+			}
+			return nil, &Error{Code: errcode.BrowserBlockedPrivate, Message: fmt.Sprintf("host %s resolves to a non-public address %s and was blocked; %s", host, ip, privateHint)}
 		}
 	}
 	return u, nil
@@ -322,7 +346,10 @@ func (p Policy) ValidateNavigationURL(ctx context.Context, raw string) (*url.URL
 // and policy-passing http/https URLs are acceptable current pages.
 func (p Policy) ValidateCurrentURL(ctx context.Context, raw string) error {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "about:blank" {
+	if raw == "" || raw == "about:blank" || strings.HasPrefix(raw, "chrome://newtab") || strings.HasPrefix(raw, "chrome://new-tab-page") {
+		// The browser's own start page after a (re)launch is
+		// not a policy violation; recovery restores the last
+		// URL over it. Navigation TO chrome:// stays blocked.
 		return nil
 	}
 	u, err := url.Parse(raw)
@@ -362,19 +389,32 @@ func sanitizeHref(raw string) string {
 	return u.String()
 }
 
+// Generic verbs (send/发送) are deliberately absent: sending a
+// chat message or submitting an ordinary form is everyday
+// browsing, and substring-matching them blocked Gemini's
+// "Send message" button. Only money-moving combinations stay.
 var highRiskClickWords = []string{
-	"delete", "remove account", "pay now", "pay", "purchase", "buy now",
-	"checkout", "place order", "submit order", "send", "transfer",
-	"withdraw", "confirm payment", "unsubscribe", "deactivate",
+	"delete", "remove account", "pay now", "purchase", "buy now",
+	"checkout", "place order", "submit order", "send payment",
+	"send money", "transfer", "withdraw", "confirm payment",
+	"unsubscribe", "deactivate",
 	"删除", "支付", "付款", "购买", "下单", "提交订单", "确认订单",
-	"发送", "转账", "提现", "注销", "解绑", "确认支付", "立即支付",
+	"转账", "提现", "注销", "解绑", "确认支付", "立即支付",
 }
+
+// Bare "pay" matches on word boundaries only, so links merely
+// mentioning payment (e.g. /payment-methods help pages) pass,
+// while a real "Pay" button still needs approval.
+var payWord = regexp.MustCompile(`\bpay\b`)
 
 // classifyClick decides whether clicking this element needs human
 // approval first. Conservative: false positives cost one approval
 // card; false negatives cost money/data.
 func classifyClick(el Element) (needsApproval bool, reason string) {
 	hay := strings.ToLower(el.Text + " " + el.Label + " " + el.Href)
+	if payWord.MatchString(hay) {
+		return true, "click target looks high-risk (\"pay\")"
+	}
 	for _, w := range highRiskClickWords {
 		if strings.Contains(hay, w) {
 			return true, fmt.Sprintf("click target looks high-risk (%q)", w)
@@ -410,11 +450,14 @@ func classifyType(el Element) (needsApproval bool, reason string) {
 	return false, ""
 }
 
-// checkDownloads enforces the download size cap: files in dir larger
-// than maxBytes (or still-growing .crdownload past the cap) are moved
-// to dir/quarantine and reported. Downloads are never opened.
+// checkDownloads enforces the download size cap and the
+// no-symlink rule: oversize files and any symlink planted in
+// the controlled directory are moved to dir/quarantine (the
+// link itself, never its target) and reported. Downloads are
+// never opened. This sweep is the backstop; downloadProgress
+// handling cancels oversize downloads mid-flight.
 func checkDownloads(dir string, maxBytes int64) []string {
-	if dir == "" || maxBytes <= 0 {
+	if dir == "" {
 		return nil
 	}
 	entries, err := os.ReadDir(dir)
@@ -426,16 +469,28 @@ func checkDownloads(dir string, maxBytes int64) []string {
 		if e.IsDir() {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil || info.Size() <= maxBytes {
+		info, err := os.Lstat(filepath.Join(dir, e.Name()))
+		if err != nil {
 			continue
 		}
-		qdir := filepath.Join(dir, "quarantine")
-		if err := os.MkdirAll(qdir, 0o700); err != nil {
+		isLink := info.Mode()&os.ModeSymlink != 0
+		oversize := maxBytes > 0 && info.Mode().IsRegular() && info.Size() > maxBytes
+		// A regular .crdownload is a download still in flight:
+		// yanking it from under Chromium here races the
+		// downloadProgress handler (which cancels oversize
+		// downloads mid-flight and owns the record state) and
+		// turns "quarantined" into a spurious "canceled". The
+		// sweep catches it after the rename to its final name
+		// if progress events were somehow missed. Symlinks are
+		// quarantined whatever their name.
+		if oversize && !isLink && strings.HasSuffix(strings.ToLower(e.Name()), ".crdownload") {
 			continue
 		}
-		dst := filepath.Join(qdir, e.Name()+".oversize")
-		if err := os.Rename(filepath.Join(dir, e.Name()), dst); err == nil {
+		if !isLink && !oversize {
+			continue
+		}
+		quarantineDownloadFile(dir, e.Name())
+		if _, err := os.Lstat(filepath.Join(dir, e.Name())); os.IsNotExist(err) {
 			quarantined = append(quarantined, e.Name())
 		}
 	}

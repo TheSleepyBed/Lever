@@ -33,6 +33,28 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/chat/meta", auth(s.handleChatMeta))
 	mux.HandleFunc("POST /api/chat/upload", auth(s.handleChatUpload))
 	mux.HandleFunc("GET /api/chat/files/{id}", auth(s.handleChatFile))
+	// Canonical conversation history (Phase 1): one
+	// Conversation for discuss+work modes; legacy localStorage
+	// import is idempotent. Registered before any {id} pattern
+	// conflicts — Go mux prefers the literal "import" segment.
+	mux.HandleFunc("GET /api/chat/conversations", auth(s.handleListConversations))
+	mux.HandleFunc("POST /api/chat/conversations", auth(s.handleCreateConversation))
+	mux.HandleFunc("POST /api/chat/conversations/import", auth(s.handleImportConversations))
+	mux.HandleFunc("GET /api/chat/conversations/{id}", auth(s.handleGetConversation))
+	mux.HandleFunc("PATCH /api/chat/conversations/{id}", auth(s.handlePatchConversation))
+	mux.HandleFunc("DELETE /api/chat/conversations/{id}", auth(s.handleDeleteConversation))
+	// Main-agent phase state machine (Phase 2): guarded phase
+	// transitions + proposal/task cancellation. State layer
+	// only — Phase 3 confirmation UI builds on these.
+	mux.HandleFunc("POST /api/chat/conversations/{id}/phase", auth(s.handleConversationPhase))
+	mux.HandleFunc("POST /api/chat/conversations/{id}/cancel-proposal", auth(s.handleCancelProposal))
+	mux.HandleFunc("POST /api/chat/conversations/{id}/cancel-task", auth(s.handleCancelConversationTask))
+	// Execution proposals (Phase 3): confirm is the only path
+	// from a proposal to a task/workflow; version-bound and
+	// idempotent. Reject/cancel create nothing.
+	mux.HandleFunc("POST /api/chat/conversations/{id}/proposals/{proposalId}/confirm", auth(s.handleConfirmProposal))
+	mux.HandleFunc("POST /api/chat/conversations/{id}/proposals/{proposalId}/reject", auth(s.handleRejectProposal))
+	mux.HandleFunc("POST /api/chat/conversations/{id}/proposals/{proposalId}/cancel", auth(s.handleCancelProposalVersion))
 	// Workflows + templates + text-to-workflow.
 	mux.HandleFunc("POST /api/workflows/{id}/cancel", auth(s.handleCancelWorkflow))
 	mux.HandleFunc("DELETE /api/workflows/{id}", auth(s.handleCancelWorkflow))
@@ -89,6 +111,21 @@ func (s *Server) registerIntegratedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/browser/action", auth(s.handleBrowserAction))
 	mux.HandleFunc("POST /api/browser/stop", auth(s.handleBrowserStop))
 	mux.HandleFunc("GET /api/browser/log", auth(s.handleBrowserLog))
+	// Phase 7: read-only a11y view of any session, owner-session
+	// only (agent-token allowlist excludes it like approvals).
+	mux.HandleFunc("GET /api/browser/a11y", auth(s.handleBrowserA11y))
+	// Phase 5: approval decisions + handoff control are
+	// owner-session only (agent-token allowlist excludes them).
+	mux.HandleFunc("POST /api/browser/approvals/{id}/approve", auth(s.handleBrowserApprovalDecision(true)))
+	mux.HandleFunc("POST /api/browser/approvals/{id}/reject", auth(s.handleBrowserApprovalDecision(false)))
+	mux.HandleFunc("POST /api/browser/handoff", auth(s.handleBrowserHandoff))
+	// Mini-browser page kernel probe (real headless launch + CDP);
+	// owner-session only, agent-token allowlist excludes it.
+	mux.HandleFunc("POST /api/browser/probe", auth(s.handleBrowserProbe))
+	// On-demand Chromium install (mini-browser page only);
+	// owner-session only, agent-token allowlist excludes it —
+	// a model must never trigger a ~170MB download.
+	mux.HandleFunc("POST /api/browser/kernel/install", auth(s.handleBrowserKernelInstall))
 	// Memory CRUD + candidates.
 	mux.HandleFunc("GET /api/memory", auth(s.handleListMemory))
 	mux.HandleFunc("POST /api/memory", auth(s.handleCreateMemory))
@@ -180,7 +217,13 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
-	out, aerr := s.tasksSvc().Get(r.PathValue("id"))
+	// Audience split (Bug5): chat polling asks ?audience=chat
+	// and never receives the sub-agent thought full text (only
+	// thought_chars + folded summary; thinking=off hides even
+	// those). The task centre omits the parameter = full.
+	q := r.URL.Query()
+	out, aerr := s.tasksSvc().GetForAudience(r.PathValue("id"),
+		q.Get("audience"), q.Get("thinking") == "off")
 	if aerr != nil {
 		writeAppErr(w, aerr.Status, aerr.Code, aerr.Msg)
 		return

@@ -23,7 +23,7 @@ import {t} from '../i18n.js'
 import {CanvasStoreKey,createCanvasStore,clone} from '../canvasStore.js'
 import {durationMs} from '../panelManager.js'
 import {stripSecrets,deriveParams,collectCustomDefs,buildRecipe as buildRecipeOf} from '../recipeCodec.js'
-const props=defineProps({nodes:Array,edges:Array,selected:String,missing:Array,models:Array,demo:Boolean,sideOpen:{type:Boolean,default:false},workflowParams:{type:Array,default:()=>[]},canvasEpoch:{type:Number,default:0},subgraphStack:{type:Array,default:()=>[]}})
+const props=defineProps({nodes:Array,edges:Array,selected:String,missing:Array,models:Array,demo:Boolean,sideOpen:{type:Boolean,default:false},approvalOpen:{type:Boolean,default:false},workflowParams:{type:Array,default:()=>[]},canvasEpoch:{type:Number,default:0},subgraphStack:{type:Array,default:()=>[]}})
 const emit=defineEmits(['update:nodes','update:edges','select','run','toast','install','make','templates','example','update:sideOpen','update:workflowParams','update:subgraphStack'])
 /* Cross-component state (dock/panels/recipes/custom) lives in the
    per-mount store; dock + panel components inject it instead of
@@ -135,7 +135,7 @@ function syncEdges(){flowEdges.value=props.edges.map((e,i)=>{const r=resolveEdge
   const flowing=src?.status==='running'||dst?.status==='running'
   return{id:'e'+i,source:e.from,target:e.to,animated:flowing,
    sourceHandle:r?.sourceHandle,targetHandle:r?.targetHandle,
-   label:r?.branch||undefined,
+   label:r?.branch?t(r.branch):undefined,
    style:(()=>{if(r&&!r.ok)return{stroke:'var(--danger-strong)',strokeWidth:2.2,strokeDasharray:'6 4'}
     /* flowing edge: dashed + Vue Flow animated dash march */
     return flowing?{stroke:PORT_COLOR[kind],strokeWidth:3,strokeDasharray:'7 5'}
@@ -146,7 +146,7 @@ watch(()=>props.nodes,syncNodes);watch(()=>props.edges,syncEdges)
 watch(()=>props.selected,id=>flowNodes.value.forEach(f=>f.selected=f.id===id))
 function onDragStop(e){const n=props.nodes.find(x=>x.id===e.node.id)
  if(n){n.x=e.node.position.x;n.y=e.node.position.y}}
-const stats=computed(()=>`${props.nodes.length} 个节点 · ${new Set(props.nodes.map(n=>n.type)).size} 种类型 · ${props.edges.length} 条连接`)
+const stats=computed(()=>t('{0} 个节点 · {1} 种类型 · {2} 条连接',props.nodes.length,new Set(props.nodes.map(n=>n.type)).size,props.edges.length))
 /* Top overall progress: terminal nodes / total, plus live counts. */
 const progress=computed(()=>{const n=props.nodes
  const done=n.filter(x=>['completed','succeeded','ok','skipped'].includes(x.status)).length
@@ -173,17 +173,17 @@ function isValidConnection(c){const k=portKinds(c)
 const mismatched=computed(()=>props.edges.filter(e=>{
  const r=resolveEdge(e);return r&&!r.ok}).length)
 function onConnect(c){
- const s=props.nodes.find(n=>n.id===c.source),t=props.nodes.find(n=>n.id===c.target)
- if(!s||!t)return
- if(c.source===c.target)return emit('toast','不能连自己')
+ const s=props.nodes.find(n=>n.id===c.source),dst=props.nodes.find(n=>n.id===c.target)
+ if(!s||!dst)return
+ if(c.source===c.target)return emit('toast',t('不能连自己'))
  const branch=edgeBranch(s,c.sourceHandle)
  const {out,inn,ok}=portKinds(c)
  if(props.edges.some(e=>e.from===c.source&&e.to===c.target&&(e.branch||'')===branch
    &&(e.kind||'')===(out||'')&&(e.sourceHandle||'')===(c.sourceHandle||'')
    &&(e.targetHandle||'')===(c.targetHandle||'')))
-  return emit('toast','这条连线已存在')
- if(!ok)return emit('toast',`类型不匹配：${s.name} 输出「${PORT_LABEL[out]}」→ ${t.name} 输入「${PORT_LABEL[inn]}」，已拒绝（须同类型端口相连）`)
- if(createsCycle(c.source,c.target))return emit('toast','会成环，已拒绝')
+  return emit('toast',t('这条连线已存在'))
+ if(!ok)return emit('toast',t('类型不匹配：{0} 输出「{1}」→ {2} 输入「{3}」，已拒绝（须同类型端口相连）',s.name,t(PORT_LABEL[out]),dst.name,t(PORT_LABEL[inn])))
+ if(createsCycle(c.source,c.target))return emit('toast',t('会成环，已拒绝'))
  const edges=[...props.edges,{from:c.source,to:c.target,kind:out,sourceHandle:c.sourceHandle,targetHandle:c.targetHandle,
   ...(branch?{branch,source_port:branch,sourceHandle:c.sourceHandle}:{}),
   /* custom output port: keep which port this edge leaves from */
@@ -193,7 +193,7 @@ function onConnect(c){
 store.actions.addNode=addNode
 function addNode(type){const id='n'+Date.now().toString(36);const d=defaultNode(type)
  panels.close('picker',()=>{store.tab='params';panels.open('cap')})
- emit('update:nodes',[...props.nodes,{id,type,name:NODE_TYPES[type].label,x:120+Math.random()*260,
+ emit('update:nodes',[...props.nodes,{id,type,name:t(NODE_TYPES[type].label),x:120+Math.random()*260,
   y:120+Math.random()*220,status:'queued',objective:d.objective,preset:d.preset,
   config:d.config,exposed:true,meta:''}])
  emit('select',id)}
@@ -213,14 +213,14 @@ function enterSubgraph(n){
     params:clone(def.params||[]),paramValues:clone(n.config.params||{})}])
   emit('update:nodes',clone(wf.nodes||[]).map(x=>({config:{},exposed:true,...x,status:x.status||'queued'})))
   emit('update:edges',clone(wf.edges||[]))
-  emit('toast','已进入 package「'+n.name+'」内部，改完点圆形按钮返回主工作流')
+  emit('toast',t('已进入 package「{0}」内部，改完点圆形按钮返回主工作流',n.name))
   return}
  if(!['loop','condition_loop'].includes(n.type))return
  emit('update:subgraphStack',[...stack.value,
   {nodes:props.nodes,edges:props.edges,id:n.id,name:n.name,kind:'loop'}])
  const sg=n.config?.subgraph||{nodes:[],edges:[]}
  emit('update:nodes',clone(sg.nodes||[]));emit('update:edges',clone(sg.edges||[]))
- emit('toast','已进入子图「'+n.name+'」，编辑完点返回上层保存')}
+ emit('toast',t('已进入子图「{0}」，编辑完点返回上层保存',n.name))}
 async function exitSubgraph(){const top=stack.value[stack.value.length-1];if(!top)return
  if(top.kind==='package'){
   /* Inner edits go back into the definition snapshot; the owner
@@ -235,7 +235,7 @@ async function exitSubgraph(){const top=stack.value[stack.value.length-1];if(!to
   if(!props.demo){
    const r=await api('/api/custom-nodes/'+encodeURIComponent(def.id),
     {method:'PUT',body:JSON.stringify({...def,created_by:'user'})})
-   if(!r.ok){emit('toast','package 保存失败：'+(r.error?.message||r.status)+'，仍停留在内部');return}
+   if(!r.ok){emit('toast',t('package 保存失败：{0}，仍停留在内部',r.error?.message||r.status));return}
    savedDef=r.data.custom_node||r.data.definition||def
    if(!savedDef.hash){await store.custom.load()
     savedDef=store.custom.defs.find(d=>d.id===def.id)||def}}
@@ -244,20 +244,20 @@ async function exitSubgraph(){const top=stack.value[stack.value.length-1];if(!to
     custom_definition:savedDef,custom_hash:savedDef.hash||n.config.custom_hash,
     params:clone(top.paramValues||{})}}:n)
   emit('update:nodes',parent);emit('update:edges',top.edges);emit('select',top.id)
-  emit('toast','已返回主工作流，package 内部已保存')
+  emit('toast',t('已返回主工作流，package 内部已保存'))
   return}
  emit('update:subgraphStack',stack.value.slice(0,-1))
  const parent=top.nodes.map(n=>n.id===top.id?{...n,config:{...(n.config||{}),
    subgraph:{nodes:clone(props.nodes),edges:clone(props.edges)}}}:n)
  emit('update:nodes',parent);emit('update:edges',top.edges);emit('select',top.id)
- emit('toast','子图已保存回容器节点')}
+ emit('toast',t('子图已保存回容器节点'))}
 function exportSubgraph(n){const a=document.createElement('a')
  const sgNodes=n.config?.subgraph?.nodes||[]
  const sgParams=deriveParams(sgNodes)
- a.href=URL.createObjectURL(new Blob([JSON.stringify({name:n.name+' 子图',version:1,
+ a.href=URL.createObjectURL(new Blob([JSON.stringify({name:n.name+t(' 子图'),version:1,
   ...(sgParams.length?{params:sgParams}:{}),
   nodes:stripSecrets(sgNodes),edges:n.config?.subgraph?.edges||[],...(collectCustomDefs(sgNodes).length?{custom_nodes:collectCustomDefs(sgNodes)}:{})},null,2)],{type:'application/json'}))
- a.download='subgraph-recipe.json';a.click();emit('toast','子图配方已导出，可拖入画布复用')}
+ a.download='subgraph-recipe.json';a.click();emit('toast',t('子图配方已导出，可拖入画布复用'))}
 function delNode(){if(!sel.value)return
  const id=sel.value.id
  const edges=props.edges.filter(e=>e.from!==id&&e.to!==id)
@@ -287,10 +287,10 @@ function fillParam({name,value}){
  const params=(props.workflowParams||[]).map(p=>p.name===name?{...p,default:value}:p)
  emit('update:workflowParams',params)
  emit('update:nodes',[...props.nodes])
- emit('toast','参数「'+name+'」已填入所有引用节点')}
+ emit('toast',t('参数「{0}」已填入所有引用节点',name))}
 function applyPreview(p){
  const r=previewToCanvas(p)
- if(r.err){emit('toast','载入失败：'+r.err);return null}
+ if(r.err){emit('toast',t('载入失败：{0}',r.err));return null}
  const pv=r.preview
  /* exposed defaults ON for template/import loads; an explicit
     false recorded in the recipe is respected (spread wins). */
@@ -299,8 +299,8 @@ function applyPreview(p){
  emit('update:workflowParams',clone(pv.params||[]))
  if(nodes[0])emit('select',nodes[0].id)
  const mp=pv.missingParams||[]
- if(mp.length)emit('toast','缺失参数 '+mp.length+' 处：'+
-  [...new Set(mp.map(m=>m.nodeName+' 缺「'+m.label+'」'))].join('；')+'（红框节点，点开在参数里填）')
+ if(mp.length)emit('toast',t('缺失参数 {0} 处：{1}（红框节点，点开在参数里填）',mp.length,
+  [...new Set(mp.map(m=>t('{0} 缺「{1}」',m.nodeName,t(m.label))))].join('；')))
  return pv}
 /* Recipe import: file / paste / drag-drop -> backend validation
    (version, node types, edges; secrets + reserved fields stripped)
@@ -328,15 +328,15 @@ function importBegin(stage,timeoutMs){
    if(seq===importSeq){importBusy.value=false;importStage.value='';importAbort=null}},
   stale:()=>seq!==importSeq}}
 function cancelImport(){if(!importBusy.value)return
- importReset();importErr.value='已取消导入校验，可重新选择文件或粘贴 JSON'}
+ importReset();importErr.value=t('已取消导入校验，可重新选择文件或粘贴 JSON')}
 const importErrText=(r,fallback)=>{const e=r?.error
- return((e?.message||fallback)+(e?.code?'（错误码 '+e.code+'）':'')
+ return((e?.message||t(fallback))+(e?.code?t('（错误码 {0}）',e.code):'')
   +(r?.status?'（HTTP '+r.status+'）':''))}
 const importCatch=(op,e,what,timeoutMs)=>{
  if(op.stale())return /* superseded or user-cancelled: stay silent */
  importErr.value=e?.name==='AbortError'||e?.message==='import-timeout'
-  ?what+'超时（'+Math.round(timeoutMs/1000)+' 秒无响应），已中止，可重试；若反复超时请检查服务是否在运行'
-  :what+'失败：'+(e?.message||e)}
+  ?t('{0}超时（{1} 秒无响应），已中止，可重试；若反复超时请检查服务是否在运行',t(what),Math.round(timeoutMs/1000))
+  :t('{0}失败：{1}',t(what),e?.message||e)}
 /* Zip batch import (docs/agent-ui-api.md §3): pick .zip -> preview
    items -> check ok ones -> batch-save to recipe library. The File
    is kept so the save call re-uploads it with select=[paths]. */
@@ -348,38 +348,38 @@ async function zipCall(path,extra={},signal){const fd=new FormData();fd.append('
  for(const[k,v]of Object.entries(extra))fd.append(k,v)
  return api(path,{method:'POST',body:fd,signal})}
 async function previewZip(f){resetZip();zipFile.value=f;importErr.value='';importPreview.value=null
- if(props.demo){importReset();importErr.value='演示模式不支持 zip 导入，请在正式版使用';return}
- if(f.size>20*1024*1024){importReset();importErr.value='zip 包超过 20MB 上限，已拒绝';return}
- const op=importBegin('上传并校验 zip 包（'+(f.size/1048576).toFixed(1)+' MB）…',IMPORT_TIMEOUT.zipPreview)
+ if(props.demo){importReset();importErr.value=t('演示模式不支持 zip 导入，请在正式版使用');return}
+ if(f.size>20*1024*1024){importReset();importErr.value=t('zip 包超过 20MB 上限，已拒绝');return}
+ const op=importBegin(t('上传并校验 zip 包（{0} MB）…',(f.size/1048576).toFixed(1)),IMPORT_TIMEOUT.zipPreview)
  try{const r=await zipCall('/api/workflows/import-recipe-zip',{},op.signal)
   if(op.stale())return
-  importStage.value='整理 zip 预览结果…'
+  importStage.value=t('整理 zip 预览结果…')
   if(r.ok&&r.data?.items){zipItems.value=r.data.items;zipPkg.value=r.data.package
    const sel={};for(const i of r.data.items)if(i.status==='ok')sel[i.path]=true;zipSel.value=sel
-   if(!zipOkCount.value)importErr.value='包内没有可导入的工作流（见下方逐项原因）'}
+   if(!zipOkCount.value)importErr.value=t('包内没有可导入的工作流（见下方逐项原因）')}
   else importErr.value=importErrText(r,'zip 预览失败')}
  catch(e){importCatch(op,e,'zip 预览',IMPORT_TIMEOUT.zipPreview)}
  finally{op.done()}}
 async function confirmZipImport(){if(!zipFile.value||!zipSelCount.value||importBusy.value)return
  const select=zipItems.value.filter(i=>i.status==='ok'&&zipSel.value[i.path]).map(i=>i.path)
  importErr.value=''
- const op=importBegin('批量存入配方库（'+select.length+' 个）…',IMPORT_TIMEOUT.zipSave)
+ const op=importBegin(t('批量存入配方库（{0} 个）…',select.length),IMPORT_TIMEOUT.zipSave)
  try{const r=await zipCall('/api/recipes/import-zip',{select:JSON.stringify(select)},op.signal)
   if(op.stale())return
   if(r.ok&&r.data){zipResult.value=r.data
    for(const sv of (r.data.saved||[]).slice().reverse())
     if(sv.recipe)store.recipes.noteSaved(sv.recipe)
    const pendCustom=(r.data.custom_nodes||[]).filter(x=>x.status==='pending_review'||x.status==='existing_pending').length
-   emit('toast','已批量存入 '+(r.data.saved||[]).length+' 个配方到配方库（未执行）'+
-    (pendCustom?'，带 '+pendCustom+' 个外部自定义节点待审核':'')+
-    ((r.data.failed||[]).length?'，'+r.data.failed.length+' 个失败见弹窗':'')+'，可在配方库载入画布')}
+   emit('toast',t('已批量存入 {0} 个配方到配方库（未执行）',(r.data.saved||[]).length)+
+    (pendCustom?t('，带 {0} 个外部自定义节点待审核',pendCustom):'')+
+    ((r.data.failed||[]).length?t('，{0} 个失败见弹窗',r.data.failed.length):'')+t('，可在配方库载入画布'))}
   else importErr.value=importErrText(r,'批量存入失败')}
  catch(e){importCatch(op,e,'批量存入',IMPORT_TIMEOUT.zipSave)}
  finally{op.done()}}
 async function previewRecipe(txt){
  importErr.value='';importPreview.value=null
- if(!txt||!txt.trim()){importReset();importErr.value='请先选择配方文件，或粘贴配方 JSON';return}
- const op=importBegin(props.demo?'本地解析配方…':'服务端校验配方（版本/节点/连线）…',IMPORT_TIMEOUT.recipe)
+ if(!txt||!txt.trim()){importReset();importErr.value=t('请先选择配方文件，或粘贴配方 JSON');return}
+ const op=importBegin(t(props.demo?'本地解析配方…':'服务端校验配方（版本/节点/连线）…'),IMPORT_TIMEOUT.recipe)
  try{
   if(props.demo){const r=parseRecipeLocal(txt)
    if(r.err)importErr.value=r.err;else importPreview.value=r.preview;return}
@@ -391,11 +391,11 @@ async function previewRecipe(txt){
  }catch(e){importCatch(op,e,'配方校验',IMPORT_TIMEOUT.recipe)}
  finally{op.done()}}
 function readRecipeFile(f){resetZip()
- if(f.size>1024*1024){importReset();importErr.value='配方文件超过 1MB 上限，已拒绝';return}
- const op=importBegin('读取配方文件…',IMPORT_TIMEOUT.recipe)
+ if(f.size>1024*1024){importReset();importErr.value=t('配方文件超过 1MB 上限，已拒绝');return}
+ const op=importBegin(t('读取配方文件…'),IMPORT_TIMEOUT.recipe)
  f.text().then(txt=>{if(op.stale())return;op.done()
    importText.value=txt;previewRecipe(txt)})
-  .catch(e=>{if(!op.stale())importErr.value='读取配方文件失败：'+(e?.message||e)})
+  .catch(e=>{if(!op.stale())importErr.value=t('读取配方文件失败：{0}',e?.message||e)})
   .finally(()=>op.done())}
 function onImportFile(ev){const f=ev.target.files?.[0];ev.target.value=''
  if(!f)return
@@ -417,7 +417,7 @@ async function confirmImport(){const p=importPreview.value;if(!p||importBusy.val
    ...(n.timeout_ms?{timeout_ms:n.timeout_ms}:{})})),
   edges:pv.edges||[],models:p.models||[],dependencies:p.dependencies||[],
   ...((p.custom_nodes||[]).length?{custom_nodes:p.custom_nodes}:{})})
- const op=importBegin('存入配方库…',IMPORT_TIMEOUT.save)
+ const op=importBegin(t('存入配方库…'),IMPORT_TIMEOUT.save)
  try{
   const res=await Promise.race([store.recipes.call('POST','/api/recipes',{name:p.name,recipe},op.signal),
    new Promise((_,rej)=>op.signal.addEventListener('abort',
@@ -426,12 +426,12 @@ async function confirmImport(){const p=importPreview.value;if(!p||importBusy.val
   if(res.ok){const saved=res.data?.recipe
    store.recipes.currentRecipe={id:saved?.id,name:saved?.name||p.name}
    store.recipes.noteSaved(saved)
-   emit('toast','配方「'+p.name+'」已导入画布并存入配方库（未执行），请检查缺失能力后运行')}
+   emit('toast',t('配方「{0}」已导入画布并存入配方库（未执行），请检查缺失能力后运行',p.name))}
   else{store.recipes.currentRecipe=null
-   emit('toast','配方「'+p.name+'」已导入画布（未执行），但存入配方库失败：'+res.err)}
+   emit('toast',t('配方「{0}」已导入画布（未执行），但存入配方库失败：{1}',p.name,res.err))}
  }catch(e){if(!op.stale()){store.recipes.currentRecipe=null
-   emit('toast','配方「'+p.name+'」已导入画布（未执行），但存入配方库'
-    +(e?.message==='import-timeout'?'超时（'+IMPORT_TIMEOUT.save/1000+' 秒）':'失败：'+(e?.message||e)))}}
+   emit('toast',t('配方「{0}」已导入画布（未执行），但存入配方库{1}',p.name,
+    e?.message==='import-timeout'?t('超时（{0} 秒）',IMPORT_TIMEOUT.save/1000):t('失败：{0}',e?.message||e)))}}
  finally{op.done()}}
 function openImport(){importOpen.value=true
  if(!importBusy.value){importErr.value='';importPreview.value=null}}
@@ -471,15 +471,15 @@ function onEdgeClick(e){const edges=props.edges.filter((_,i)=>'e'+i!==e.edge.id)
 function doSearch(){const q=search.value.trim();if(!q)return
  const n=props.nodes.find(n=>n.name.includes(q)||(NODE_TYPES[n.type]?.label||n.type).includes(q))
  if(n){emit('select',n.id);flowApi?.fitView({nodes:[n.id],padding:.6,duration:400})}
- else emit('toast','没找到节点')}
+ else emit('toast',t('没找到节点'))}
 </script>
 <template>
 <div class="canvaswrap" ref="wrapRef" :class="'dock-'+dock.edge" :style="{'--dockscale':store.dockScale}">
- <div class="titlepill"><b>{{nodes.length?'工作流':''}}</b><span class="muted small num">{{stats}}</span>
-  <span v-if="progress.active" class="runprog" :title="`已完成 ${progress.done}/${progress.total}`">
+ <div class="titlepill"><b>{{nodes.length?t('工作流'):''}}</b><span class="muted small num">{{stats}}</span>
+  <span v-if="progress.active" class="runprog" :title="t('已完成 {0}/{1}',progress.done,progress.total)">
    <span class="runprog-track"><i :style="{width:progress.pct+'%'}"></i></span>
-   <span class="num">已结束 {{progress.done+progress.failed}}/{{progress.total}} · {{progress.pct}}%<template v-if="progress.running"> · 运行中 {{progress.running}}</template><template v-if="progress.failed"> · 失败 {{progress.failed}}</template></span></span>
-  <span class="chip" :class="missing.length?'err':'ok'">{{missing.length?`缺失能力 ${missing.length}`:'所需能力均已加载'}}</span><span v-if="paramMissing" class="chip err">缺失参数 {{paramMissing}}（红框节点）</span><span v-if="mismatched" class="chip err">连线类型不匹配 {{mismatched}}（红虚线）</span></div>
+   <span class="num">{{t('已结束')}} {{progress.done+progress.failed}}/{{progress.total}} · {{progress.pct}}%<template v-if="progress.running"> · {{t('运行中')}} {{progress.running}}</template><template v-if="progress.failed"> · {{t('失败')}} {{progress.failed}}</template></span></span>
+  <span class="chip" :class="missing.length?'err':'ok'">{{missing.length?t('缺失能力 {0}',missing.length):t('所需能力均已加载')}}</span><span v-if="paramMissing" class="chip err">{{t('缺失参数 {0}（红框节点）',paramMissing)}}</span><span v-if="mismatched" class="chip err">{{t('连线类型不匹配 {0}（红虚线）',mismatched)}}</span></div>
  <CanvasDock :missing-count="missing.length" :side-open="sideOpen"
   :stack-length="stack.length" @templates="emit('templates')"
   @example="emit('example')" @run="emit('run')"
@@ -496,10 +496,10 @@ function doSearch(){const q=search.value.trim();if(!q)return
    @click="exitSubgraph">
    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg>
   </button>
-  <span class="muted small">{{stack[stack.length-1].kind==='package'?'Package 内部':'子图编辑中'}}：{{stack.map(x=>x.name).join(' / ')}}（对外只暴露接口，细节藏在里面）</span>
+  <span class="muted small">{{t(stack[stack.length-1].kind==='package'?'Package 内部':'子图编辑中')}}：{{stack.map(x=>x.name).join(' / ')}}{{t('（对外只暴露接口，细节藏在里面）')}}</span>
   <template v-if="stack[stack.length-1].kind==='package'&&stack[stack.length-1].params?.length">
    <span v-for="f in stack[stack.length-1].params" :key="f.name" class="crumb-param">
-    <label>{{f.label||f.name}}</label>
+    <label>{{t(f.label||f.name)}}</label>
     <select v-if="f.type==='select'" class="inp" v-model="stack[stack.length-1].paramValues[f.name]">
      <option v-for="o in (f.options||[])" :key="o" :value="o">{{o}}</option></select>
     <input v-else-if="f.type==='boolean'" type="checkbox"
@@ -511,7 +511,7 @@ function doSearch(){const q=search.value.trim();if(!q)return
  </div>
  <div v-if="mode==='graph'" class="grapharea" @dragover.prevent @drop="onDrop" @pointerdown="nodePointerDown" @pointermove="nodePointerMove" @pointerup="nodePointerUp">
   <div class="palette">
-    <input class="inp search" v-model="search" placeholder="定位节点名称、类型…" @keyup.enter="doSearch">
+    <input class="inp search" v-model="search" :placeholder="t('定位节点名称、类型…')" @keyup.enter="doSearch">
   </div>
   <VueFlow v-model:nodes="flowNodes" v-model:edges="flowEdges" :node-types="{card:NodeCard}"
     :delete-key-code="null"
@@ -522,84 +522,87 @@ function doSearch(){const q=search.value.trim();if(!q)return
    <Controls position="bottom-right"/>
    <MiniMap position="bottom-left" pannable zoomable/>
   </VueFlow>
-  <div v-if="legendOpen" class="legend">连线颜色即数据类型：
-   <span v-for="(c,k) in PORT_COLOR" :key="k" class="chip" :style="{color:c}">{{PORT_LABEL[k]}}</span>
-   <span class="muted">拖端口连线（条件真/假、分类每类一个出口） · 点连线删除 · Delete/Backspace 删除选中节点 · 拖入配方 JSON 只预览不执行 · 串行执行</span>
-   <button class="legendx" aria-label="关闭图例" title="关闭图例" @click="setLegend(false)">✕</button></div>
-  <button v-else class="legendmini" aria-label="显示图例" @click="setLegend(true)">图例</button>
+  <!-- legend yields while an approval card is docked at the
+       bottom centre, instead of being sliced in half by it -->
+  <div v-if="legendOpen&&!approvalOpen" class="legend">
+   <span class="legend-row">{{t('连线颜色即数据类型：')}}
+    <span v-for="(c,k) in PORT_COLOR" :key="k" class="legend-type" :style="{color:c}">{{t(PORT_LABEL[k])}}</span>
+    <button class="legendx" :aria-label="t('关闭图例')" :title="t('关闭图例')" @click="setLegend(false)">✕</button></span>
+   <span class="legend-hint muted">{{t('拖端口连线（条件真/假、分类每类一个出口） · 点连线删除 · Delete/Backspace 删除选中节点 · 拖入配方 JSON 只预览不执行 · 串行执行')}}</span></div>
+  <button v-else-if="!approvalOpen" class="legendmini" :aria-label="t('显示图例')" @click="setLegend(true)">{{t('图例')}}</button>
  </div>
  <div v-else class="formarea">
   <div class="formcol">
-   <p class="muted small">几十个节点收成一张清爽表单——只露标记「暴露」的关键参数，改动同步回节点。</p>
+   <p class="muted small">{{t('几十个节点收成一张清爽表单——只露标记「暴露」的关键参数，改动同步回节点。')}}</p>
    <div v-for="n in nodes.filter(n=>n.exposed)" :key="n.id" class="card u-mb-12">
     <div class="row"><span class="dot" :style="{background:NODE_TYPES[n.type]?.color||'var(--muted)'}"></span>
      <b>{{n.name}}</b><span class="muted small">{{t(NODE_TYPES[n.type]?.label||n.type)}}<span v-if="n.preset"> · {{n.preset}}</span></span></div>
     <div class="u-mt-10"><NodeParams :node="n" compact/></div>
    </div>
-   <p v-if="!nodes.some(n=>n.exposed)" class="muted">没有暴露参数的节点，去节点图里勾选。</p>
+   <p v-if="!nodes.some(n=>n.exposed)" class="muted">{{t('没有暴露参数的节点，去节点图里勾选。')}}</p>
   </div>
-  <aside class="card formside"><h3>运行状态</h3>
-   <p class="muted small">调整左侧参数后点「运行工作流」，节点状态实时回到节点图与任务中心。缺失能力未补齐时运行禁用。</p>
-   <p><span class="chip" :class="missing.length?'err':'ok'">{{missing.length?`缺失 ${missing.length} 项`:'可以运行'}}</span></p>
+  <aside class="card formside"><h3>{{t('运行状态')}}</h3>
+   <p class="muted small">{{t('调整左侧参数后点「运行工作流」，节点状态实时回到节点图与任务中心。缺失能力未补齐时运行禁用。')}}</p>
+   <p><span class="chip" :class="missing.length?'err':'ok'">{{missing.length?t('缺失 {0} 项',missing.length):t('可以运行')}}</span></p>
    <button class="btn primary" :disabled="missing.length>0"
-    @click="stack.length?emit('toast','先返回上层保存子图再运行'):emit('run')">{{t('运行工作流')}}</button>
+    @click="stack.length?emit('toast',t('先返回上层保存子图再运行')):emit('run')">{{t('运行工作流')}}</button>
   </aside>
  </div>
 
  <div v-if="importOpen" class="modal-bg" @click.self="importOpen=false">
   <div class="modal">
    <h3 class="u-mt-0">{{t('导入配方')}}</h3>
-   <p class="muted small">选择「导出配方」生成的 recipe.json、含多个工作流的 .zip 包，或粘贴配方 JSON。zip 会逐个预览，勾选后批量存入配方库（不载入画布、不执行）。导入前会校验版本/节点类型/连线，剥离密钥与 approved 等保留字段，先预览、确认后才载入画布（不自动执行）。</p>
-   <div class="field"><label>配方文件（.json ≤1MB / .zip ≤20MB）</label>
+   <p class="muted small">{{t('选择「导出配方」生成的 recipe.json、含多个工作流的 .zip 包，或粘贴配方 JSON。zip 会逐个预览，勾选后批量存入配方库（不载入画布、不执行）。导入前会校验版本/节点类型/连线，剥离密钥与 approved 等保留字段，先预览、确认后才载入画布（不自动执行）。')}}</p>
+   <div class="field"><label>{{t('配方文件（.json ≤1MB / .zip ≤20MB）')}}</label>
     <input class="inp" type="file" accept=".json,.zip,application/json,application/zip" @change="onImportFile"></div>
-   <div class="field"><label>或粘贴配方 JSON</label>
+   <div class="field"><label>{{t('或粘贴配方 JSON')}}</label>
     <textarea class="inp num" rows="7" v-model="importText" @input="importPreview=null;importErr=''" placeholder='{"name":"workflow","version":1,"nodes":[...],"edges":[...]}'></textarea></div>
-   <div class="row"><button class="btn" :disabled="importBusy" @click="previewRecipe(importText)">{{importBusy?'校验中…':'解析预览'}}</button>
-    <button v-if="importBusy" class="btn" @click="cancelImport">取消校验</button>
-    <button class="btn" @click="importOpen=false">关闭</button></div>
-   <p v-if="importBusy" class="small importstage" role="status"><span class="importspin"></span>{{importStage||'处理中…'}}</p>
+   <div class="row"><button class="btn" :disabled="importBusy" @click="previewRecipe(importText)">{{t(importBusy?'校验中…':'解析预览')}}</button>
+    <button v-if="importBusy" class="btn" @click="cancelImport">{{t('取消校验')}}</button>
+    <button class="btn" @click="importOpen=false">{{t('关闭')}}</button></div>
+   <p v-if="importBusy" class="small importstage" role="status"><span class="importspin"></span>{{importStage||t('处理中…')}}</p>
    <p v-if="importErr" class="small u-text-danger">{{importErr}}</p>
    <div v-if="zipItems" class="card u-mt-14">
-    <b>zip 预览：{{zipPkg?.filename||zipFile?.name}}</b>
-    <span class="chip info">{{zipPkg?.ok_count??zipOkCount}} 可导入</span>
-    <span class="chip" v-if="zipPkg?.invalid_count">{{zipPkg.invalid_count}} 无效</span>
-    <span class="chip" v-if="zipPkg?.skipped_count">{{zipPkg.skipped_count}} 跳过</span>
+    <b>{{t('zip 预览：')}}{{zipPkg?.filename||zipFile?.name}}</b>
+    <span class="chip info">{{zipPkg?.ok_count??zipOkCount}} {{t('可导入')}}</span>
+    <span class="chip" v-if="zipPkg?.invalid_count">{{zipPkg.invalid_count}} {{t('无效')}}</span>
+    <span class="chip" v-if="zipPkg?.skipped_count">{{zipPkg.skipped_count}} {{t('跳过')}}</span>
     <div class="u-scroll-300 u-mt-10">
      <div v-for="it in zipItems" :key="it.path" class="row u-items-start u-gap-8 u-rowline-faint">
       <input class="u-mt-3" type="checkbox" :disabled="it.status!=='ok'||!!zipResult" v-model="zipSel[it.path]">
       <div class="u-flex-1 u-minw-0">
        <div><b>{{it.name||it.path}}</b>
-        <span class="chip" :class="it.status==='ok'?'info':''">{{it.status==='ok'?'可导入':it.status==='invalid'?'无效':'跳过'}}</span>
-        <span class="chip" v-if="it.status==='ok'">{{it.node_count}} 节点</span>
-        <span class="chip" v-if="it.status==='ok'">{{it.edge_count}} 连线</span></div>
+        <span class="chip" :class="it.status==='ok'?'info':''">{{t(it.status==='ok'?'可导入':it.status==='invalid'?'无效':'跳过')}}</span>
+        <span class="chip" v-if="it.status==='ok'">{{it.node_count}} {{t('节点')}}</span>
+        <span class="chip" v-if="it.status==='ok'">{{it.edge_count}} {{t('连线')}}</span></div>
        <div class="muted small num u-break-all">{{it.path}}</div>
        <div v-if="it.reason" class="small" :class="it.status==='invalid'?'u-text-danger':'u-text-muted'">{{it.reason}}</div>
-       <div v-if="it.preview?.stripped?.length" class="muted small">已剥离秘密/保留字段：{{it.preview.stripped.join(', ')}}</div>
+       <div v-if="it.preview?.stripped?.length" class="muted small">{{t('已剥离秘密/保留字段：')}}{{it.preview.stripped.join(', ')}}</div>
       </div>
      </div>
     </div>
     <div v-if="zipResult" class="small u-mt-10">
-     <div>已存入配方库 {{zipResult.saved?.length||0}} 个<span v-if="zipResult.saved?.length">：{{zipResult.saved.map(x=>x.recipe?.name||x.path).join('、')}}</span>（未执行，在配方库中载入画布）</div>
-     <div class="u-text-danger" v-for="fl in (zipResult.failed||[])" :key="fl.path">失败 {{fl.path}}：{{fl.reason||fl.code}}</div>
+     <div>{{t('已存入配方库 {0} 个',zipResult.saved?.length||0)}}<span v-if="zipResult.saved?.length">：{{zipResult.saved.map(x=>x.recipe?.name||x.path).join('、')}}</span>{{t('（未执行，在配方库中载入画布）')}}</div>
+     <div class="u-text-danger" v-for="fl in (zipResult.failed||[])" :key="fl.path">{{t('失败')}} {{fl.path}}：{{fl.reason||fl.code}}</div>
     </div>
     <div class="row u-mt-10">
-     <button v-if="!zipResult" class="btn primary" :disabled="importBusy||!zipSelCount" @click="confirmZipImport">{{importBusy?'处理中…':'批量存入配方库（'+zipSelCount+' 个）'}}</button>
-     <button class="btn" @click="zipResult?importOpen=false:resetZip()">{{zipResult?'完成':'重新选择'}}</button></div>
+     <button v-if="!zipResult" class="btn primary" :disabled="importBusy||!zipSelCount" @click="confirmZipImport">{{importBusy?t('处理中…'):t('批量存入配方库（{0} 个）',zipSelCount)}}</button>
+     <button class="btn" @click="zipResult?importOpen=false:resetZip()">{{t(zipResult?'完成':'重新选择')}}</button></div>
    </div>
    <div v-if="importPreview" class="card u-mt-14">
-    <b>预览：{{importPreview.name}}</b>
+    <b>{{t('预览：')}}{{importPreview.name}}</b>
     <span class="chip info">v{{importPreview.version}}</span>
-    <span class="chip">{{importPreview.nodes.length}} 节点</span>
-    <span class="chip">{{(importPreview.edges||[]).length}} 连线</span>
-    <div class="muted small u-mt-8">{{importPreview.nodes.map(n=>(NODE_TYPES[n.type]?.label||n.type)+'「'+n.name+'」').join(' · ')}}</div>
-    <div v-if="importPreview.models?.length" class="muted small">引用模型：{{importPreview.models.join(', ')}}</div>
-    <div v-if="importPreview.dependencies?.length" class="muted small">依赖：{{importPreview.dependencies.map(d=>d.name||d).join(', ')}}（缺失会在画布右侧提示）</div>
-    <div v-for="w in (importPreview.warnings||[])" :key="w" class="small u-text-warn">警告：{{w}}</div>
-    <div v-if="importPreview.stripped?.length" class="muted small">已剥离秘密/保留字段：{{importPreview.stripped.join(', ')}}</div>
-    <p v-if="nodes.length" class="small u-text-warn">确认导入将替换当前画布的 {{nodes.length}} 个节点（未保存的改动会丢失）。</p>
+    <span class="chip">{{importPreview.nodes.length}} {{t('节点')}}</span>
+    <span class="chip">{{(importPreview.edges||[]).length}} {{t('连线')}}</span>
+    <div class="muted small u-mt-8">{{importPreview.nodes.map(n=>t(NODE_TYPES[n.type]?.label||n.type)+'「'+n.name+'」').join(' · ')}}</div>
+    <div v-if="importPreview.models?.length" class="muted small">{{t('引用模型：')}}{{importPreview.models.join(', ')}}</div>
+    <div v-if="importPreview.dependencies?.length" class="muted small">{{t('依赖：')}}{{importPreview.dependencies.map(d=>d.name||d).join(', ')}}{{t('（缺失会在画布右侧提示）')}}</div>
+    <div v-for="w in (importPreview.warnings||[])" :key="w" class="small u-text-warn">{{t('警告：')}}{{w}}</div>
+    <div v-if="importPreview.stripped?.length" class="muted small">{{t('已剥离秘密/保留字段：')}}{{importPreview.stripped.join(', ')}}</div>
+    <p v-if="nodes.length" class="small u-text-warn">{{t('确认导入将替换当前画布的 {0} 个节点（未保存的改动会丢失）。',nodes.length)}}</p>
     <div class="row u-mt-10">
-     <button class="btn primary" :disabled="importBusy" @click="confirmImport">{{importBusy?'处理中…':'确认导入到画布'}}</button>
-     <button class="btn" @click="importPreview=null">重新选择</button></div>
+     <button class="btn primary" :disabled="importBusy" @click="confirmImport">{{t(importBusy?'处理中…':'确认导入到画布')}}</button>
+     <button class="btn" @click="importPreview=null">{{t('重新选择')}}</button></div>
    </div>
   </div>
  </div>
@@ -649,23 +652,37 @@ background:color-mix(in srgb,var(--surface) 78%,transparent);backdrop-filter:var
 .dock-bottom :deep(.vue-flow__controls){bottom:var(--dockoff)}
 .dock-left :deep(.vue-flow__minimap){left:var(--dockoff)}
 .dock-bottom :deep(.vue-flow__minimap){bottom:var(--dockoff)}
-.legend{position:absolute;left:50%;transform:translateX(-50%);bottom:12px;z-index:var(--z-10);
-display:flex;gap:var(--sp-8);align-items:center;flex-wrap:nowrap;justify-content:center;max-width:92%;
-padding:var(--sp-7) var(--sp-10) var(--sp-7) var(--sp-16);border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);
-border-radius:var(--radius-999);color:var(--muted);font-size:var(--text-12);background:var(--glass);
-backdrop-filter:var(--glass-filter-pill);white-space:nowrap;overflow-x:auto;box-shadow:var(--shadow);
+/* Legend sits in the strip between the minimap (bottom-left,
+   ~200px wide) and the dock/controls, centred in that strip;
+   labels on one row, the hint wraps on its own row below —
+   never one nowrap pill sliding under the minimap or clipping
+   its tail at the right edge. */
+.legend{position:absolute;left:232px;right:calc(var(--dockoff) + 12px);
+bottom:12px;z-index:var(--z-10);width:fit-content;max-width:calc(100% - 244px - var(--dockoff));
+margin-inline:auto;display:flex;flex-direction:column;gap:var(--sp-2);align-items:center;
+padding:var(--sp-7) var(--sp-14);border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);
+border-radius:var(--radius-18);color:var(--muted);font-size:var(--text-12);background:var(--glass);
+backdrop-filter:var(--glass-filter-pill);box-shadow:var(--shadow);
 animation:legendIn var(--dur-500) var(--apple) both}
-@keyframes legendIn{from{opacity:0;transform:translate(-50%,14px) scale(.97)}}
+.legend-row{display:flex;gap:var(--sp-10);align-items:center;flex-wrap:wrap;justify-content:center}
+.legend-type{font-weight:650;white-space:nowrap}
+.legend-hint{text-align:center;line-height:1.45}
+@keyframes legendIn{from{opacity:0;transform:translateY(14px) scale(.97)}}
+.dock-left .legend{left:calc(var(--dockoff) + 220px);right:12px;
+ max-width:calc(100% - var(--dockoff) - 232px)}
 .dock-bottom .legend{bottom:var(--dockoff)}
+.dock-top .legend{right:12px;max-width:calc(100% - 244px)}
 .legendx{flex:none;width:22px;height:22px;border:0;border-radius:var(--radius-round);display:grid;place-items:center;
 background:color-mix(in srgb,var(--ink) 9%,transparent);color:var(--muted);font-size:var(--text-11);line-height:1;
 transition:background var(--dur-250),color var(--dur-250),transform var(--dur-350) var(--spring-140)}
 .legendx:hover{background:var(--err);color:var(--white);filter:brightness(.94);transform:scale(1.12) rotate(90deg)}
-.legendmini{position:absolute;left:50%;transform:translateX(-50%);bottom:12px;z-index:var(--z-10);
+.legendmini{position:absolute;left:232px;right:calc(var(--dockoff) + 12px);
+width:fit-content;margin-inline:auto;bottom:12px;z-index:var(--z-10);
 padding:var(--sp-6) var(--sp-16);border-radius:var(--radius-999);border:1px solid color-mix(in srgb,var(--ink) 10%,transparent);
 background:var(--glass);backdrop-filter:var(--glass-filter-pill);color:var(--muted);
 font-size:var(--text-12);font-weight:650;box-shadow:var(--shadow);
 animation:legendIn var(--dur-450) var(--apple) both;transition:filter var(--dur-250),color var(--dur-250)}
+.dock-left .legendmini{left:calc(var(--dockoff) + 220px);right:12px}
 .dock-bottom .legendmini{bottom:var(--dockoff)}
 .legendmini:hover{filter:brightness(.94);color:var(--ink)}
 .formarea{flex:1;min-height:0;overflow:auto;display:flex;gap:var(--sp-16);align-items:flex-start;
@@ -687,9 +704,9 @@ padding:var(--sp-76) calc(var(--dockoff) + var(--sp-6)) var(--sp-18) var(--sp-18
 @media(max-width:900px){
  .grapharea{overflow:auto;display:flex;flex-direction:column}
  .grapharea .vue-flow{position:relative;flex:none;height:55dvh;min-height:min(380px,60dvh);width:100%}
- .legend{position:static;transform:none;margin:var(--sp-0) var(--dockoff) var(--sp-12) var(--sp-12);border-radius:var(--radius-14);animation:none;max-width:none}
+ .legend{position:static;left:auto;right:auto;width:auto;margin:var(--sp-0) var(--dockoff) var(--sp-12) var(--sp-12);border-radius:var(--radius-14);animation:none;max-width:none}
  .dock-left .legend{margin-left:var(--dockoff);margin-right:var(--sp-12)}
- .legendmini{position:static;transform:none;margin:var(--sp-0) auto var(--sp-12);animation:none}
+ .legendmini{position:static;left:auto;right:auto;margin:var(--sp-0) auto var(--sp-12);animation:none}
  .palette{width:min(230px,calc(100% - var(--dockoff) - 24px))}
  .titlepill{max-width:calc(100% - var(--dockoff) - 12px)}
  .titlepill .num{display:none}

@@ -33,12 +33,15 @@ type UsageReporter interface {
 }
 
 type SubmitRequest struct {
-	Role           string
-	Title          string
-	Objective      string
-	Context        string
-	ParentID       string
-	WorkflowID     string
+	Role       string
+	Title      string
+	Objective  string
+	Context    string
+	ParentID   string
+	WorkflowID string
+	// ConversationID binds the dispatch to its main-agent
+	// conversation (Phase 1); empty = unbound/legacy.
+	ConversationID string
 	IdempotencyKey string
 	TimeoutMs      int
 }
@@ -224,7 +227,8 @@ func (s *Service) submit(req SubmitRequest, preApproved bool) (*storage.Task, er
 		ID: newID("task-"), Role: req.Role, Title: req.Title,
 		Objective: req.Objective, Context: req.Context,
 		ParentID: req.ParentID, WorkflowID: req.WorkflowID,
-		Status: string(StatusQueued), IdempotencyKey: req.IdempotencyKey,
+		ConversationID: req.ConversationID,
+		Status:         string(StatusQueued), IdempotencyKey: req.IdempotencyKey,
 		TimeoutMs: req.TimeoutMs, Approved: approved,
 	}
 	created, err := s.store.CreateTask(t)
@@ -390,10 +394,10 @@ func (s *Service) Result(id string) (Envelope, *storage.Task, error) {
 	switch Status(t.Status) {
 	case StatusWaitingApproval:
 		env.Status = EnvelopeNeedsApproval
-		env.Summary = "任务等待人工审批"
+		env.Summary = "Task is waiting for human approval"
 	case StatusCompleted:
 		env.Status = EnvelopeOK
-		env.Summary = "任务已完成"
+		env.Summary = "Task completed"
 	case StatusFailed, StatusCancelled, StatusUnknown:
 		env.Status = EnvelopeFailed
 		code := t.ErrorCode
@@ -404,15 +408,15 @@ func (s *Service) Result(id string) (Envelope, *storage.Task, error) {
 				string(StatusUnknown):   "interrupted",
 			}[t.Status]
 		}
-		env.Summary = "任务" + map[string]string{
-			string(StatusFailed): "失败", string(StatusCancelled): "已取消",
-			string(StatusUnknown): "结果待确认（执行被中断，未自动重跑）",
-		}[t.Status] + "（" + code + "）"
+		env.Summary = "Task " + map[string]string{
+			string(StatusFailed): "failed", string(StatusCancelled): "cancelled",
+			string(StatusUnknown): "outcome unconfirmed (execution interrupted, not auto-rerun)",
+		}[t.Status] + " (" + code + ")"
 		env.Data = map[string]any{"error_code": code, "error": env.Summary}
 	default:
 		env.Status = EnvelopeFailed
-		env.Summary = "任务尚未完成，当前状态：" + t.Status
-		env.NextHint = "用 wait 等待或 status 查询"
+		env.Summary = "Task not finished yet, current status: " + t.Status
+		env.NextHint = "Use wait to block or status to query"
 	}
 	return env, t, nil
 }
@@ -456,8 +460,8 @@ func (s *Service) Cancel(id string) error {
 	if Status(t.Status).Terminal() {
 		return fmt.Errorf("task: %s already %s", id, Status(t.Status))
 	}
-	env := Failed("任务已取消", "")
-	env.Data = map[string]any{"error_code": errcode.Cancelled, "error": "任务已取消"}
+	env := Failed("Task cancelled", "")
+	env.Data = map[string]any{"error_code": errcode.Cancelled, "error": "Task cancelled"}
 	env.TaskID = id
 	transitioned := false
 	err = s.store.InTx(func(tx *storage.Tx) error {
@@ -602,7 +606,7 @@ func (s *Service) Approve(id string, approved bool, by string) error {
 			}
 			return tx.AppendEvent(id, "", "task_approved", by)
 		}
-		env := Failed("审批被拒绝，任务终止", "如需继续请重新派发并说明")
+		env := Failed("Approval rejected, task terminated", "Re-dispatch with an explanation if this should continue")
 		env.TaskID = id
 		if err := CheckTransition(StatusWaitingApproval, StatusFailed); err != nil {
 			return err
@@ -823,8 +827,8 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 			// Cancelled while waiting: never execute. Cancel()
 			// may already have CAS'd planning->cancelled.
 			if Status(fresh.Status) == StatusPlanning {
-				env := Failed("任务已取消", "")
-				env.Data = map[string]any{"error_code": errcode.Cancelled, "error": "任务已取消"}
+				env := Failed("Task cancelled", "")
+				env.Data = map[string]any{"error_code": errcode.Cancelled, "error": "Task cancelled"}
 				s.finish(id, StatusCancelled, env, "cancelled", "")
 			}
 			return
@@ -850,8 +854,8 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 		t = fresh
 		if fresh.CancelRequested || Status(fresh.Status) == StatusCancelled {
 			if Status(fresh.Status) == StatusPlanning {
-				env := Failed("任务已取消", "")
-				env.Data = map[string]any{"error_code": errcode.Cancelled, "error": "任务已取消"}
+				env := Failed("Task cancelled", "")
+				env.Data = map[string]any{"error_code": errcode.Cancelled, "error": "Task cancelled"}
 				s.finish(id, StatusCancelled, env, "cancelled", "")
 			}
 			return
@@ -870,9 +874,9 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 			Status(fresh.Status) == StatusCancelled {
 			return
 		}
-		msg := fmt.Sprintf("子 Agent 未启动：状态迁移 planning->running 失败 ok=%v err=%v", ok, err)
+		msg := fmt.Sprintf("Sub-agent did not start: state transition planning->running failed ok=%v err=%v", ok, err)
 		s.log.Error("task_running_transition_failed", "task", id, "err", msg)
-		env := Failed(msg, "检查存储是否可写后重新派发")
+		env := Failed(msg, "Check the store is writable, then re-dispatch")
 		env.TaskID = id
 		env.Data = map[string]any{"error_code": errcode.StateTransitionFailed, "error": msg}
 		_, _ = s.transition(id, StatusPlanning, StatusFailed,
@@ -894,8 +898,8 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 	if mode, gated := s.permissionMode(); gated {
 		switch {
 		case mode == "readonly" && roleWrites(preset):
-			msg := fmt.Sprintf("只读权限模式拒绝写角色 %q 的任务（未执行）", t.Role)
-			env := Failed(msg, "切换权限模式后重新派发")
+			msg := fmt.Sprintf("Read-only permission mode rejects write-role %q tasks (not executed)", t.Role)
+			env := Failed(msg, "Switch the permission mode, then re-dispatch")
 			env.Data = map[string]any{"error_code": errcode.PolicyDenied, "error": msg}
 			s.finish(id, StatusFailed, env, "policy_denied", "")
 			return
@@ -1039,14 +1043,14 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 		// lease until the goroutine truly returns; the heartbeat
 		// goroutine stays alive for exactly that. Only then is
 		// the lease released to the next task/chat.
-		cause := "取消"
+		cause := "cancellation"
 		if ctx.Err() != nil {
-			cause = "服务停止"
+			cause = "service stop"
 		} else if timedOut {
-			cause = fmt.Sprintf("超时（timeout_ms=%d）", timeout)
+			cause = fmt.Sprintf("timeout (timeout_ms=%d)", timeout)
 		}
-		msg := fmt.Sprintf("子 Agent %s后未在宽限期内确认停止，结果待确认（executor_unresponsive）；模型租约保留至其真正退出，不自动重跑", cause)
-		env = Failed(msg, "人工核对副作用后再决定是否重新派发；检查 dsh/模型是否卡死")
+		msg := fmt.Sprintf("Sub-agent did not confirm stopping within the grace period after %s; outcome unconfirmed (executor_unresponsive); the model lease is held until it really exits and nothing is auto-rerun", cause)
+		env = Failed(msg, "Check side effects manually before deciding whether to re-dispatch; check whether dsh/the model is stuck")
 		env.Data = map[string]any{"error_code": errcode.ExecutorUnresponsive, "error": msg}
 		leaseHeld = false // release deferred to zombie waiter below
 		s.finishKeepLease(id, StatusUnknown, env, "executor_unresponsive", usage)
@@ -1058,12 +1062,12 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 			s.event(id, "zombie_executor_returned", "executor finally returned; model lease released")
 		}()
 	case cancelled && ctx.Err() == nil:
-		env = Failed("任务已取消", "")
-		env.Data = map[string]any{"error_code": errcode.Cancelled, "error": "任务已取消"}
+		env = Failed("Task cancelled", "")
+		env.Data = map[string]any{"error_code": errcode.Cancelled, "error": "Task cancelled"}
 		s.finish(id, StatusCancelled, env, "cancelled", usage)
 	case timedOut:
-		msg := fmt.Sprintf("任务超时（timeout_ms=%d），已终止执行", timeout)
-		env = Failed(msg, "可缩小任务范围后重新派发")
+		msg := fmt.Sprintf("Task timed out (timeout_ms=%d); execution terminated", timeout)
+		env = Failed(msg, "Shrink the task scope and re-dispatch")
 		env.Data = map[string]any{"error_code": errcode.Timeout, "error": msg}
 		s.finish(id, StatusFailed, env, "timeout", usage)
 	default:
@@ -1076,7 +1080,7 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 			if strings.Contains(execErr.Error(), "executor panic:") {
 				code = errcode.ExecutorPanic
 			}
-			msg := "执行失败：" + truncate(execErr.Error(), 4000)
+			msg := "Execution failed: " + truncate(execErr.Error(), 4000)
 			env = Failed(msg, "")
 			env.Data = map[string]any{"error_code": code, "error": msg}
 			s.finish(id, StatusFailed, env, code, usage)
@@ -1089,7 +1093,12 @@ func (s *Service) executeOne(ctx context.Context, id string) {
 				Level: preset.PermissionLevel, Subject: env.Summary}, env)
 			return
 		}
-		if env.Status == EnvelopeOK {
+		if env.Status == EnvelopeOK || env.Status == EnvelopePartial {
+			// Partial success is a terminal return, not a
+			// failure: the task completes and the envelope
+			// keeps status=partial so the main-agent review
+			// and the task centre report it as partial
+			// (Phase 4), never rounded up to ok.
 			s.finish(id, StatusCompleted, env, "", usage)
 		} else {
 			// Preserve the executor's specific error_code
@@ -1157,9 +1166,9 @@ func (s *Service) suspendForApproval(id string, t *storage.Task, req ApprovalReq
 		return tx.AppendEvent(id, "", "task_waiting_approval", detail)
 	})
 	if err != nil {
-		msg := fmt.Sprintf("挂起等待审批失败（err=%v），任务已标记失败而非卡在 running", err)
+		msg := fmt.Sprintf("Suspending for approval failed (err=%v); the task is marked failed instead of stuck in running", err)
 		s.log.Error("task_suspend_failed", "task", id, "err", msg)
-		fenv := Failed(msg, "检查存储后重新派发")
+		fenv := Failed(msg, "Check the store, then re-dispatch")
 		fenv.Data = map[string]any{"error_code": errcode.StateTransitionFailed, "error": msg}
 		s.finish(id, StatusFailed, fenv, "state_transition_failed", "")
 		return

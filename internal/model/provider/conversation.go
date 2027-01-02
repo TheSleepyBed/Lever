@@ -19,6 +19,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"lever/internal/kernel"
 )
 
 // ConvMessage is one conversation turn. Images holds data: URLs
@@ -44,11 +46,15 @@ type ConvOptions struct {
 }
 
 // ConvEvent is one detected stream-activity event. Type is one of
-// phase | reasoning_delta | text_delta | tool_call | retry. Phase
-// is connecting | waiting_first_token | thinking | answering |
-// tool_call | retrying. Char counts are cumulative for the attempt.
+// phase | reasoning_delta | text_delta | tool_call | retry. Kind
+// is the Phase 4 classification (content_delta | reasoning_delta
+// | tool_call | status | ...) the frontend renders by; Type is
+// kept for wire compatibility. Phase is connecting |
+// waiting_first_token | thinking | answering | tool_call |
+// retrying. Char counts are cumulative for the attempt.
 type ConvEvent struct {
 	Type           string `json:"type"`
+	Kind           string `json:"kind,omitempty"`
 	Phase          string `json:"phase,omitempty"`
 	Delta          string `json:"delta,omitempty"`
 	ReasoningChars int    `json:"reasoning_chars,omitempty"`
@@ -59,19 +65,32 @@ type ConvEvent struct {
 }
 
 func (o ConvOptions) emit(ev ConvEvent) {
+	if ev.Kind == "" {
+		ev.Kind = kernel.StreamKindForType(ev.Type)
+	}
 	if o.OnEvent != nil {
 		o.OnEvent(ev)
 	}
 }
 
 // ConvResult is the assistant reply plus separated reasoning text
-// (reasoning_content), when the server exposes it.
+// (reasoning_content), when the server exposes it. Phase 4:
+// tool calls, finish reason, model and degradation state are
+// separate fields too — see Response() for the unified
+// kernel.ModelResponse projection. Raw is the capped raw
+// payload record (diagnostics only, never rendered).
 type ConvResult struct {
 	Text             string
 	Reasoning        string
+	ToolCalls        []kernel.ToolCall
+	FinishReason     string
+	Model            string
 	PromptTokens     int
 	CompletionTokens int
 	DurationMs       int64
+	Degraded         bool
+	DegradeNote      string
+	Raw              string
 }
 
 var thinkingBudget = map[string]int{
@@ -171,8 +190,10 @@ func (c *Client) ChatConversation(ctx context.Context, system string, msgs []Con
 	}
 	recovered := false
 	if err != nil && res.Text != "" && !errors.Is(err, context.Canceled) {
-		res.Text += "\n\n（回复中断：" + err.Error() +
-			"；以上为已收到的部分内容，可重新发送继续。）"
+		// English: this suffix enters model history as well as
+		// the user-visible reply.
+		res.Text += "\n\n(reply interrupted: " + err.Error() +
+			"; the above is the partial content received — resend to continue.)"
 		err = nil
 		recovered = true
 	}
@@ -196,13 +217,66 @@ func (c *Client) ChatConversation(ctx context.Context, system string, msgs []Con
 	return res, err
 }
 
+// httpStatusError is a non-2xx model-endpoint response. The
+// raw upstream body is kept in body for internal classification
+// only (context-too-long phrasing, retry policy): it is never
+// part of Error(), because Error() flows into user-visible
+// summary/content/error_message fields and an upstream 502 page
+// (proxy HTML, stack traces, echoed request data, tokens in
+// URLs) must not land there verbatim. Only the status code and
+// a sanitised structured error type/code identifier surface.
 type httpStatusError struct {
 	code int
 	body string
 }
 
 func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("provider: chat completions HTTP %d: %s", e.code, e.body)
+	return upstreamHTTPMessage("provider: chat completions", e.code, e.body)
+}
+
+// upstreamHTTPMessage renders a normalized upstream HTTP error:
+// status code plus, when the body is structured JSON, the
+// error type/code identifiers (identifier characters only,
+// capped). The body text itself is always omitted.
+func upstreamHTTPMessage(what string, code int, body string) string {
+	msg := fmt.Sprintf("%s HTTP %d (upstream error body omitted; check the model service / proxy status)", what, code)
+	var parsed struct {
+		Error struct {
+			Type string `json:"type"`
+			Code any    `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &parsed) == nil {
+		var ids []string
+		if t := sanitizeErrorID(parsed.Error.Type); t != "" {
+			ids = append(ids, "type="+t)
+		}
+		if c, ok := parsed.Error.Code.(string); ok {
+			if c = sanitizeErrorID(c); c != "" {
+				ids = append(ids, "code="+c)
+			}
+		}
+		if len(ids) > 0 {
+			msg += " [" + strings.Join(ids, " ") + "]"
+		}
+	}
+	return msg
+}
+
+// sanitizeErrorID keeps only identifier-shaped error type/code
+// values; anything else (free text, URLs, secrets) is dropped.
+func sanitizeErrorID(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 64 {
+		return ""
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '_' || r == '-' || r == '.') {
+			return ""
+		}
+	}
+	return s
 }
 
 func isBadRequest(err error) bool {
@@ -323,6 +397,12 @@ type toolCallDelta struct {
 
 // readConvStream is readChatStream plus reasoning_content capture
 // and real activity events (deltas / tool-call fragments).
+// Phase 4 adaptation: content, reasoning, tool calls, finish
+// reason, model and the raw record are captured separately;
+// malformed chunks are counted and recorded (never silently
+// dropped), readable text is recovered from unexpected
+// shapes, and a payload with nothing recoverable returns an
+// explicit error carrying the raw excerpt.
 func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 	br := bufio.NewReaderSize(body, 64<<10)
 	peek, _ := br.Peek(1)
@@ -332,12 +412,14 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 			return ConvResult{}, fmt.Errorf("provider: read response: %w (%w)", err, errStreamInterrupted)
 		}
 		var cr struct {
+			Model   string `json:"model"`
 			Choices []struct {
 				Message struct {
 					Content          json.RawMessage `json:"content"`
 					ReasoningContent string          `json:"reasoning_content"`
 					ToolCalls        []toolCallDelta `json:"tool_calls"`
 				} `json:"message"`
+				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
 			Error *struct {
 				Message string `json:"message"`
@@ -345,23 +427,47 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 			Usage *usageT `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &cr); err != nil {
-			return ConvResult{}, fmt.Errorf("provider: decode response: %w (%w)", err, errTransientServer)
+			// Degrade: record raw, recover readable text if
+			// any, else explicit error (never silent).
+			if text, ok := kernel.ExtractReadableText(string(raw)); ok {
+				res := ConvResult{Text: text, Raw: capRaw(string(raw)),
+					Degraded: true, DegradeNote: "malformed response format; readable body extracted"}
+				opts.emit(ConvEvent{Type: "text_delta", Phase: "answering",
+					Delta: text, TextChars: len([]rune(text))})
+				return res, nil
+			}
+			return ConvResult{Raw: capRaw(string(raw)), Degraded: true,
+					DegradeNote: "malformed response format and no readable body could be extracted"},
+				fmt.Errorf("provider: decode response: %w (%w)", err, errTransientServer)
 		}
 		if cr.Error != nil && cr.Error.Message != "" {
-			return ConvResult{}, fmt.Errorf("provider: server error: %s (%w)", truncate(cr.Error.Message, 512), errTransientServer)
+			return ConvResult{Raw: capRaw(string(raw))},
+				fmt.Errorf("provider: server error: %s (%w)", truncate(cr.Error.Message, 512), errTransientServer)
 		}
 		if len(cr.Choices) == 0 {
-			return ConvResult{}, fmt.Errorf("provider: response has no choices (%w)", errEmptyContent)
+			if text, ok := kernel.ExtractReadableText(string(raw)); ok {
+				return ConvResult{Text: text, Model: cr.Model, Raw: capRaw(string(raw)),
+					Degraded: true, DegradeNote: "response had no choices; readable body extracted"}, nil
+			}
+			return ConvResult{Raw: capRaw(string(raw))},
+				fmt.Errorf("provider: response has no choices (%w)", errEmptyContent)
 		}
-		text, err := decodeContent(cr.Choices[0].Message.Content)
-		res := ConvResult{Text: text, Reasoning: cr.Choices[0].Message.ReasoningContent}
+		choice := cr.Choices[0]
+		text, hasText := decodeContentText(choice.Message.Content)
+		res := ConvResult{Text: text, Reasoning: choice.Message.ReasoningContent,
+			FinishReason: choice.FinishReason, Model: cr.Model, Raw: capRaw(string(raw))}
+		asm := &toolCallAssembler{}
+		for _, tc := range choice.Message.ToolCalls {
+			asm.add(tc)
+		}
+		res.ToolCalls = asm.calls()
 		if res.Reasoning != "" {
 			opts.emit(ConvEvent{Type: "reasoning_delta", Phase: "thinking",
 				Delta: res.Reasoning, ReasoningChars: len([]rune(res.Reasoning))})
 		}
-		for _, tc := range cr.Choices[0].Message.ToolCalls {
-			opts.emit(ConvEvent{Type: "tool_call", Phase: "tool_call",
-				ToolName: tc.Function.Name, Delta: tc.Function.Arguments})
+		for _, tc := range res.ToolCalls {
+			// Tool activity only: name, never arguments.
+			opts.emit(ConvEvent{Type: "tool_call", Phase: "tool_call", ToolName: tc.Name})
 		}
 		if text != "" {
 			opts.emit(ConvEvent{Type: "text_delta", Phase: "answering",
@@ -370,13 +476,18 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 		if cr.Usage != nil {
 			res.PromptTokens, res.CompletionTokens = cr.Usage.PromptTokens, cr.Usage.CompletionTokens
 		}
-		return res, err
+		if !hasText && len(res.ToolCalls) == 0 {
+			return res, fmt.Errorf("provider: empty message content (%w)", errEmptyContent)
+		}
+		return res, nil
 	}
 	var out, reasoning strings.Builder
 	var usage *usageT
-	finish := ""
+	finish, model := "", ""
 	sawDone := false
-	toolNames := map[int]string{}
+	asm := &toolCallAssembler{}
+	malformed := 0
+	rawExcerpt := ""
 	sc := bufio.NewScanner(br)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
@@ -390,6 +501,7 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 			break
 		}
 		var chunk struct {
+			Model   string `json:"model"`
 			Choices []struct {
 				Delta struct {
 					Content          json.RawMessage `json:"content"`
@@ -404,13 +516,27 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 			Usage *usageT `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			// Keep-alive / partial frames exist, but a chunk
+			// that does not decode is recorded, not silently
+			// dropped: counted, first excerpt kept, and the
+			// result is marked degraded (or errors explicitly
+			// when nothing readable arrived at all).
+			malformed++
+			if rawExcerpt == "" {
+				rawExcerpt = capRaw(payload)
+			}
 			continue
+		}
+		if chunk.Model != "" {
+			model = chunk.Model
 		}
 		if chunk.Usage != nil {
 			usage = chunk.Usage
 		}
 		if chunk.Error != nil && chunk.Error.Message != "" {
-			return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
+			return ConvResult{Text: out.String(), Reasoning: reasoning.String(),
+					ToolCalls: asm.calls(), FinishReason: finish, Model: model,
+					Raw: rawExcerpt},
 				fmt.Errorf("provider: server error: %s (%w)", truncate(chunk.Error.Message, 512), errTransientServer)
 		}
 		for _, ch := range chunk.Choices {
@@ -424,21 +550,32 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 					ReasoningChars: len([]rune(reasoning.String()))})
 			}
 			for _, tc := range ch.Delta.ToolCalls {
-				toolNames[tc.Index] += tc.Function.Name
+				asm.add(tc)
+				// Activity only: the assembled name so far,
+				// never the argument fragments.
+				name := ""
+				if cur := asm.byIndex[tc.Index]; cur != nil {
+					name = cur.Name
+				}
 				opts.emit(ConvEvent{Type: "tool_call", Phase: "tool_call",
-					ToolName: toolNames[tc.Index], Delta: tc.Function.Arguments,
+					ToolName:       name,
 					ReasoningChars: len([]rune(reasoning.String())),
 					TextChars:      len([]rune(out.String()))})
 			}
 			if len(ch.Delta.Content) == 0 || string(ch.Delta.Content) == "null" {
 				continue
 			}
-			part, err := decodeContent(ch.Delta.Content)
-			if err != nil {
+			part, ok := decodeContentText(ch.Delta.Content)
+			if !ok {
+				malformed++
+				if rawExcerpt == "" {
+					rawExcerpt = capRaw(string(ch.Delta.Content))
+				}
 				continue
 			}
 			if out.Len()+len(part) > maxStreamBytes {
-				return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
+				return ConvResult{Text: out.String(), Reasoning: reasoning.String(),
+						ToolCalls: asm.calls(), FinishReason: finish, Model: model},
 					errors.New("provider: streamed reply exceeds 64MiB cap")
 			}
 			out.WriteString(part)
@@ -449,25 +586,34 @@ func readConvStream(body io.Reader, opts ConvOptions) (ConvResult, error) {
 			}
 		}
 	}
+	res := ConvResult{Text: out.String(), Reasoning: reasoning.String(),
+		ToolCalls: asm.calls(), FinishReason: finish, Model: model, Raw: rawExcerpt}
+	if usage != nil {
+		res.PromptTokens, res.CompletionTokens = usage.PromptTokens, usage.CompletionTokens
+	}
+	if malformed > 0 {
+		res.Degraded = true
+		res.DegradeNote = fmt.Sprintf("streamed response had %d malformed fragments; skipped, raw fragments recorded", malformed)
+	}
 	if err := sc.Err(); err != nil {
-		return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
-			fmt.Errorf("provider: read stream: %w (%w)", err, errStreamInterrupted)
+		return res, fmt.Errorf("provider: read stream: %w (%w)", err, errStreamInterrupted)
 	}
 	if !sawDone && finish == "" {
 		// Clean EOF, no [DONE]/finish_reason: truncated reply,
 		// not a complete one (R04-07). Partial text/reasoning
 		// ride along; ChatConversation retries, then keeps the
 		// longest partial with an interruption note.
-		return ConvResult{Text: out.String(), Reasoning: reasoning.String()},
-			fmt.Errorf("provider: stream ended without [DONE]/finish_reason (%w)", errStreamInterrupted)
+		return res, fmt.Errorf("provider: stream ended without [DONE]/finish_reason (%w)", errStreamInterrupted)
 	}
-	if out.Len() == 0 {
-		return ConvResult{Reasoning: reasoning.String()},
-			fmt.Errorf("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited) (%w)", errEmptyContent)
-	}
-	res := ConvResult{Text: out.String(), Reasoning: reasoning.String()}
-	if usage != nil {
-		res.PromptTokens, res.CompletionTokens = usage.PromptTokens, usage.CompletionTokens
+	if out.Len() == 0 && len(res.ToolCalls) == 0 {
+		if malformed > 0 {
+			// Nothing readable and the stream was malformed:
+			// explicit error with the raw record, not a
+			// silent empty reply.
+			return res, fmt.Errorf("provider: malformed stream (%d bad chunks), no readable content (%w)",
+				malformed, errTransientServer)
+		}
+		return res, fmt.Errorf("provider: empty message content (reasoning may have consumed the whole budget; max_output_tokens=0 means unlimited) (%w)", errEmptyContent)
 	}
 	return res, nil
 }

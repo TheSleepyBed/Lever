@@ -3,6 +3,7 @@
    CUSTOM_NODE_COLOR is persisted in custom-node definitions
    and fed to <input type="color">, so it stays a hex string
    mirroring --cat-custom. */
+import {t} from './i18n.js'
 export const CUSTOM_NODE_COLOR="#38bdf8";
 export const NODE_TYPES={
  llm:{label:"LLM 推理",desc:"调用模型推理/生成文本",color:"var(--node-llm)",out:"envelope",inn:"text"},
@@ -53,9 +54,10 @@ export const PORT_LABEL={envelope:"信封",text:"文本",image:"图片",file:"�
 export function portText(port){
  const type=PORT_LABEL[port?.kind]||port?.kind||''
  const label=String(port?.label||'').trim()
- if(!label||label===type||label===type+'·'+type||label===type+' · '+type)return type||label
- if(label.endsWith('·'+type)||label.endsWith(' · '+type))return label
- return label+'·'+type}
+ if(!label||label===type||label===type+'·'+type||label===type+' · '+type)return t(type)||label
+ if(label.endsWith('·'+type)||label.endsWith(' · '+type))
+  return label.slice(0,label.length-type.length)+t(type)
+ return t(label)+'·'+t(type)}
 /* Canvas port pill: one character per type keeps rows aligned and
    uncrowded; the full name stays in the title tooltip and in the
    parameter panel (portText). Distinct labels (真/假, categories,
@@ -64,8 +66,9 @@ export const PORT_SHORT={envelope:"封",text:"文",image:"图",file:"件",url:"�
 export function portShort(port){
  const type=PORT_LABEL[port?.kind]||port?.kind||''
  const label=String(port?.label||'').trim()
- if(!label||label===type||label===type+'·'+type)return PORT_SHORT[port?.kind]||type
- return label}
+ if(!label||label===type||label===type+'·'+type)
+  return t(PORT_SHORT[port?.kind]||type)
+ return t(label)}
 /* Independent typed ports per node type: text / image / file /
    url / json / code are separate handles, never fused into one.
    A line only connects same-kind ports (envelope to envelope). */
@@ -211,13 +214,13 @@ export const DEMO={
    Mirrors its contract: version, node types, edges, secret and
    reserved-field (approved etc.) stripping, preview only. */
 export function parseRecipeLocal(text){
- let root;try{root=JSON.parse(text)}catch(e){return{err:'不是合法的配方 JSON：'+e.message}}
+ let root;try{root=JSON.parse(text)}catch(e){return{err:t('不是合法的配方 JSON：{0}',e.message)}}
  if(root&&!Array.isArray(root.nodes)){const inner=root.recipe||root.workflow;if(inner)root=inner}
  if(!root||!Array.isArray(root.nodes)||!root.nodes.length)
-  return{err:'配方没有 nodes：请确认这是「导出配方」生成的 JSON（需含 nodes 数组）'}
+  return{err:t('配方没有 nodes：请确认这是「导出配方」生成的 JSON（需含 nodes 数组）')}
  const warnings=[],stripped=[]
- if(root.version===undefined)warnings.push('配方未标注 version，按 v1 导入')
- else if(+root.version!==1)return{err:'配方 version='+root.version+' 不受支持（本机支持 v1）'}
+ if(root.version===undefined)warnings.push(t('配方未标注 version，按 v1 导入'))
+ else if(+root.version!==1)return{err:t('配方 version={0} 不受支持（本机支持 v1）',root.version)}
  const secret=/api[_-]?key|password|passwd|secret|token|authorization|cookie|private[_-]?key|access[_-]?key|credential/i
  const reserved=new Set(['approved','_approved','_loop_depth','_prompt_stack','_workflow_id','permissions','side_effect','sideeffect','status'])
  const strip=(v,path)=>{if(Array.isArray(v))return v.map((x,i)=>strip(x,path+'['+i+']'))
@@ -228,9 +231,9 @@ export function parseRecipeLocal(text){
    o[k]=strip(val,path+'.'+k)}return o}return v}
  const ids=new Set(),nodes=[]
  for(let i=0;i<root.nodes.length;i++){const n=strip(root.nodes[i],'nodes['+i+']')
-  if(!NODE_TYPES[n.type])return{err:'第 '+(i+1)+' 个节点 type='+JSON.stringify(n.type)+' 不是已知节点类型，已拒绝导入'}
-  const id=n.id||('n'+(i+1));if(!n.id)warnings.push('第 '+(i+1)+' 个节点缺 id，已自动编号 '+id)
-  if(ids.has(id))return{err:'节点 id '+JSON.stringify(id)+' 重复，已拒绝导入'};ids.add(id)
+  if(!NODE_TYPES[n.type])return{err:t('第 {0} 个节点 type={1} 不是已知节点类型，已拒绝导入',i+1,JSON.stringify(n.type))}
+  const id=n.id||('n'+(i+1));if(!n.id)warnings.push(t('第 {0} 个节点缺 id，已自动编号 {1}',i+1,id))
+  if(ids.has(id))return{err:t('节点 id {0} 重复，已拒绝导入',JSON.stringify(id))};ids.add(id)
   nodes.push({id,type:n.type,name:n.name||n.title||id,x:n.x??40+i*300,y:n.y??160,
    status:'queued',objective:n.objective||n.goal||n.config?.prompt||'',preset:n.preset||'',
    config:n.config||{},outputs:n.outputs||undefined,exposed:n.exposed!==false,meta:'',error_code:n.error_code||n.error?.code||'',error_message:n.error_message||n.error?.message||'',next_hint:n.next_hint||'',
@@ -244,8 +247,8 @@ export function parseRecipeLocal(text){
  const rawEdges=(root.edges&&root.edges.length)?root.edges:
   root.nodes.flatMap(n=>(n.depends_on||[]).map(d=>({from:d,to:n.id})))
  for(const e of rawEdges){const from=e.from||e.source,to=e.to||e.target
-  if(!ids.has(from)||!ids.has(to))return{err:'连线 '+from+' → '+to+' 指向不存在的节点，已拒绝导入'}
-  if(from===to)return{err:'节点 '+from+' 不能连自己'}
+  if(!ids.has(from)||!ids.has(to))return{err:t('连线 {0} → {1} 指向不存在的节点，已拒绝导入',from,to)}
+  if(from===to)return{err:t('节点 {0} 不能连自己',from)}
   /* Only condition/classifier handles are routing branches;
      typed ports (text/envelope/...) must not become branch gates
      or the downstream node waits forever for a branch value. */
@@ -253,7 +256,7 @@ export function parseRecipeLocal(text){
   const branch=(srcType==='condition'||srcType==='classifier')
    ?(e.branch||e.source_port||(e.sourceHandle&&e.sourceHandle!=='out'?e.sourceHandle:'')):''
   const key=from+'→'+to+'→'+branch+'→'+(e.kind||'')+'→'+(e.sourceHandle||'')+'→'+(e.targetHandle||'')
-  if(seen.has(key)){warnings.push('重复连线 '+from+'→'+to+' 已忽略');continue}
+  if(seen.has(key)){warnings.push(t('重复连线 {0}→{1} 已忽略',from,to));continue}
   seen.add(key);edges.push({from,to,kind:e.kind||'',
    ...(branch?{branch,source_port:branch}:{}),
    ...(e.sourceHandle?{sourceHandle:e.sourceHandle}:branch?{sourceHandle:branch}:{}),
@@ -268,7 +271,7 @@ export function parseRecipeLocal(text){
    ...(p.description?{description:p.description}:{}),
    ...(p.default!==undefined?{default:strip(p.default,'params.'+p.name+'.default')}:{}),
    ...(Array.isArray(p.enum)?{enum:p.enum.filter(e=>typeof e==='string')}:{})}))
- return{preview:{name:root.name||root.title||'导入的配方',version:1,nodes,edges,
+ return{preview:{name:root.name||root.title||t('导入的配方'),version:1,nodes,edges,
   ...(params.length?{params}:{}),
   models:(root.models||[]).filter(m=>typeof m==='string'),
   dependencies:root.dependencies||[],warnings,stripped}}}
@@ -304,7 +307,7 @@ export function templateToCanvas(tpl){
     if(m.config[k]===undefined)m.config[k]=v
   return m})
  const parsed=parseRecipeLocal(JSON.stringify({version:1,
-  name:tpl?.name||tpl?.title||tpl?.id||'模板',nodes,edges:tpl?.edges||[],params}))
+  name:tpl?.name||tpl?.title||tpl?.id||t('模板'),nodes,edges:tpl?.edges||[],params}))
  if(parsed.err)return parsed
  for(const n of parsed.preview.nodes){
   const miss=missingByNode[n.id]

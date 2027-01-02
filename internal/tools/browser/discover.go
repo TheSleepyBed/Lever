@@ -59,7 +59,7 @@ func FindBrowserCandidates(explicit string) (candidates, searched []string, err 
 			return []string{explicit}, searched, nil
 		}
 		return nil, searched, &Error{Code: errcode.BrowserNotFound,
-			Message: fmt.Sprintf("configured browser executable %q does not exist（检查 config.toml 的 browser.executable，或清空它让程序自动检测 Edge/Chrome）", explicit)}
+			Message: fmt.Sprintf("configured browser executable %q does not exist (check browser.executable in config.toml, or clear it to auto-detect Edge/Chrome)", explicit)}
 	}
 	explicitEnv := env.First(env.LeverBrowser, env.PrivateAgentBrow)
 	if explicitEnv != "" {
@@ -88,6 +88,11 @@ func FindBrowserCandidates(explicit string) (candidates, searched []string, err 
 	for _, p := range knownBrowserPaths() {
 		add(p)
 	}
+	// Playwright-downloaded Chromium (on-demand install from
+	// the mini-browser page) is a first-class kernel too, so
+	// the CDP runtime and detection see it, not only the
+	// Playwright worker launch path.
+	add(bundledChromiumPath())
 	for _, name := range []string{"msedge", "microsoft-edge", "microsoft-edge-stable",
 		"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"} {
 		searched = append(searched, "PATH:"+name)
@@ -104,10 +109,151 @@ func FindBrowserCandidates(explicit string) (candidates, searched []string, err 
 	}
 	if len(candidates) == 0 {
 		return nil, searched, &Error{Code: errcode.BrowserNotFound,
-			Message: "未找到 Edge/Chrome/Chromium：请安装 Microsoft Edge 或 Google Chrome，或在 config.toml 设置 browser.executable 指向 msedge.exe/chrome.exe（已搜索: " +
+			Message: "No Edge/Chrome/Chromium found: install Microsoft Edge or Google Chrome, or set browser.executable in config.toml to msedge.exe/chrome.exe (searched: " +
 				strings.Join(searched, ", ") + ")"}
 	}
 	return candidates, searched, nil
+}
+
+// Kernel names for browser.kernel / the settings page picker.
+const (
+	KernelAuto     = "auto"
+	KernelEdge     = "edge"
+	KernelChrome   = "chrome"
+	KernelChromium = "chromium"
+)
+
+// ClassifyKernel names the browser family an executable path
+// belongs to ("edge"|"chrome"|"chromium"|"" unknown). Path
+// segments decide ambiguous chrome.exe installs (Chromium's
+// chrome.exe lives under a Chromium directory).
+func ClassifyKernel(path string) string {
+	low := strings.ToLower(strings.ReplaceAll(path, "\\", "/"))
+	base := low[strings.LastIndex(low, "/")+1:]
+	switch {
+	case strings.Contains(base, "msedge") || strings.Contains(base, "microsoft-edge") ||
+		strings.Contains(low, "microsoft/edge") || strings.Contains(low, "microsoft edge"):
+		return KernelEdge
+	case strings.Contains(low, "chromium"):
+		return KernelChromium
+	case strings.Contains(base, "chrome") || strings.Contains(low, "google/chrome") ||
+		strings.Contains(low, "google chrome"):
+		return KernelChrome
+	}
+	return ""
+}
+
+// KernelDisplayName is the human label for a kernel id.
+func KernelDisplayName(kernel string) string {
+	switch kernel {
+	case KernelEdge:
+		return "Microsoft Edge"
+	case KernelChrome:
+		return "Google Chrome"
+	case KernelChromium:
+		return "Chromium"
+	case KernelAuto:
+		return "自动检测"
+	}
+	return kernel
+}
+
+// Detection is the settings-page kernel report: what would
+// actually launch right now, and why not when nothing would.
+type Detection struct {
+	Kernel     string   `json:"kernel"`      // configured choice
+	Actual     string   `json:"actual"`      // detected family ("" = none)
+	ActualName string   `json:"actual_name"` // display label
+	Path       string   `json:"path"`        // executable that would launch
+	Searched   []string `json:"searched"`    // every place looked
+	Error      string   `json:"error,omitempty"`
+	Hint       string   `json:"hint,omitempty"`
+}
+
+// kernelScan is the single kernel-detection pass both views
+// (settings Detection, mini-browser KernelAvailability) are
+// derived from, so they can never disagree about what exists
+// on the machine. One candidate scan, two views.
+type kernelScan struct {
+	candidates   []string
+	searched     []string
+	err          error
+	availability KernelAvailability
+}
+
+func scanKernel(kernel, explicit string) kernelScan {
+	if kernel == "" {
+		kernel = KernelAuto
+	}
+	candidates, searched, err := FindBrowserCandidates(explicit)
+	return kernelScan{
+		candidates: candidates, searched: searched, err: err,
+		availability: detectKernelAvailability(kernel, explicit, bundledChromiumPath(), candidates),
+	}
+}
+
+// DetectKernel resolves kernel+explicit to the executable that
+// would launch, without launching anything.
+func DetectKernel(kernel, explicit string) Detection {
+	if kernel == "" {
+		kernel = KernelAuto
+	}
+	scan := scanKernel(kernel, explicit)
+	candidates, searched := scan.candidates, scan.searched
+	if explicit == "" && kernel != KernelAuto {
+		var filtered []string
+		for _, c := range candidates {
+			if ClassifyKernel(c) == kernel {
+				filtered = append(filtered, c)
+			}
+		}
+		candidates = filtered
+	}
+	d := Detection{Kernel: kernel, Searched: searched}
+	if scan.err != nil || len(candidates) == 0 {
+		if scan.err != nil {
+			d.Error = scan.err.Error()
+		} else {
+			d.Error = (&Error{Code: errcode.BrowserNotFound,
+				Message: "未找到所选浏览器内核 " + KernelDisplayName(kernel) +
+					"：请安装它，或在设置页改选「自动检测」/其他内核，或填 browser.executable 全路径（已搜索: " +
+					strings.Join(searched, ", ") + ")"}).Error()
+		}
+		d.Hint = "安装所选浏览器，或改选「自动检测」，或在 browser.executable 填 msedge.exe/chrome.exe 全路径"
+		return d
+	}
+	d.Path = candidates[0]
+	d.Actual = ClassifyKernel(d.Path)
+	d.ActualName = KernelDisplayName(d.Actual)
+	if d.ActualName == "" {
+		d.ActualName = "未知内核"
+	}
+	return d
+}
+
+// FindBrowserCandidatesForKernel is FindBrowserCandidates with a
+// family filter: kernel=edge|chrome|chromium only returns that
+// family (fail-closed with the searched list when absent —
+// silently launching a different browser than chosen would be
+// worse). An explicit path always wins over the kernel choice.
+func FindBrowserCandidatesForKernel(explicit, kernel string) ([]string, []string, error) {
+	candidates, searched, err := FindBrowserCandidates(explicit)
+	if err != nil || explicit != "" || kernel == "" || kernel == KernelAuto {
+		return candidates, searched, err
+	}
+	var filtered []string
+	for _, c := range candidates {
+		if ClassifyKernel(c) == kernel {
+			filtered = append(filtered, c)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, searched, &Error{Code: errcode.BrowserNotFound,
+			Message: "Selected browser kernel not found: " + KernelDisplayName(kernel) +
+				". Install it, pick auto-detect/another kernel on the settings page, or set the full browser.executable path (searched: " +
+				strings.Join(searched, ", ") + ")"}
+	}
+	return filtered, searched, nil
 }
 
 func knownBrowserPaths() []string {
@@ -277,11 +423,11 @@ func resolveProfileDir(dir string) (string, error) {
 	abs = filepath.Clean(abs)
 	if isDailyProfilePath(abs, dailyProfileRoots()) {
 		return "", &Error{Code: errcode.BrowserProfileIsDaily,
-			Message: fmt.Sprintf("拒绝启动：browser profile 目录 %q 是日常浏览器（Edge/Chrome）的 profile，极简浏览器必须用独立目录（默认 data/browser-profile），不会接管日常浏览器。请把 config.toml 的 browser.profile_dir 改回空或独立目录", abs)}
+			Message: fmt.Sprintf("Refusing to start: browser profile directory %q is the daily browser's (Edge/Chrome) profile; the mini browser must use an isolated directory (default data/browser-profile) and never takes over the daily browser. Set browser.profile_dir in config.toml back to empty or an isolated directory", abs)}
 	}
 	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return "", &Error{Code: errcode.BrowserProfileFailed,
-			Message: fmt.Sprintf("cannot create isolated browser profile dir %q: %v（检查目录权限/磁盘空间）", abs, err)}
+			Message: fmt.Sprintf("cannot create isolated browser profile dir %q: %v (check directory permissions/disk space)", abs, err)}
 	}
 	sentinel := filepath.Join(abs, ".lever-profile")
 	if _, err := os.Stat(sentinel); os.IsNotExist(err) {
@@ -293,7 +439,12 @@ func resolveProfileDir(dir string) (string, error) {
 // buildLaunchArgs assembles the Chromium command line. The isolated
 // profile and loopback CDP bind are non-negotiable: ExtraArgs that
 // try to override them (or smuggle a positional URL) are stripped.
-func buildLaunchArgs(profile string, port int, cfg Config) []string {
+// No startup URL/window flag: an unconditional about:blank tab used
+// to survive next to the navigated one (double-tab report). The
+// session layer claims the browser's own initial window target, or
+// creates one (headed: that also creates the window) — see
+// claimMainTarget/createSessionTarget.
+func buildLaunchArgs(profile string, port int, cfg Config) ([]string, error) {
 	args := []string{
 		"--remote-debugging-address=127.0.0.1", // CDP loopback only, always
 		fmt.Sprintf("--remote-debugging-port=%d", port),
@@ -313,33 +464,54 @@ func buildLaunchArgs(profile string, port int, cfg Config) []string {
 	if cfg.NoSandbox {
 		args = append(args, "--no-sandbox")
 	}
-	if cfg.ProxyURL != "" {
-		args = append(args, "--proxy-server="+cfg.ProxyURL)
+	proxy, err := parseProxyURL(cfg.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if proxy != nil {
+		// scheme://host:port only — credentials in argv both break
+		// Chrome's proxy parser (ERR_NO_SUPPORTED_PROXIES) and leak
+		// via the process list; they are answered over CDP (proxy.go).
+		args = append(args, "--proxy-server="+proxy.server)
 	}
 	args = append(args, sanitiseExtraArgs(cfg.ExtraArgs)...)
-	// A brand-new window in the isolated profile, never a tab handed
-	// to an already-running daily instance.
-	args = append(args, "--new-window", "about:blank")
-	return args
+	return args, nil
 }
 
 var forbiddenExtraArgPrefixes = []string{
 	"--user-data-dir", "--profile-directory",
 	"--remote-debugging-address", "--remote-debugging-port",
 	"--remote-debugging-pipe", "--headless", "--proxy-server",
+	// Window/tab creation belongs to the session layer; an extra
+	// --new-window/--new-tab would resurrect the stray blank tab.
+	"--new-window", "--new-tab",
+	// Phase 5: extra_args must not weaken the security model —
+	// no disabling TLS verification or web security, no DNS
+	// remapping around the private-network guard, no proxy
+	// bypass, no extension/sideload or download redirection.
+	"--ignore-certificate-errors", "--allow-insecure-localhost",
+	"--disable-web-security", "--disable-site-isolation-trials",
+	"--host-resolver-rules", "--proxy-bypass-list", "--no-proxy-server",
+	"--load-extension", "--disable-extensions-except",
+	"--download-default-directory", "--allow-running-insecure-content",
+	"--unsafely-treat-insecure-origin-as-secure",
+	"--disable-features", // too broad: can disable site isolation etc.
 }
 
 func sanitiseExtraArgs(extra []string) []string {
 	var out []string
 	for _, a := range extra {
 		a = strings.TrimSpace(a)
-		if a == "" || !strings.HasPrefix(a, "--") {
+		if a == "" || !strings.HasPrefix(a, "-") {
 			continue // positional args would open URLs/profiles we did not choose
 		}
 		name := a
 		if i := strings.Index(a, "="); i >= 0 {
 			name = a[:i]
 		}
+		// Chromium accepts single-dash spellings too; compare
+		// the canonical double-dash form.
+		name = "--" + strings.TrimLeft(name, "-")
 		forbidden := false
 		for _, p := range forbiddenExtraArgPrefixes {
 			if name == p {

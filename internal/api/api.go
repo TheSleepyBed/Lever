@@ -136,6 +136,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/settings/model", s.requireAuth(s.handlePutModelSettings))
 	mux.HandleFunc("POST /api/settings/model", s.requireAuth(s.handlePutModelSettings))
 	mux.HandleFunc("POST /api/settings/model/test", s.requireAuth(s.handleTestModelSettings))
+	mux.HandleFunc("GET /api/settings/config", s.requireAuth(s.handleGetConfigSettings))
+	mux.HandleFunc("PUT /api/settings/config", s.requireAuth(s.handlePutConfigSettings))
+	mux.HandleFunc("POST /api/settings/config", s.requireAuth(s.handlePutConfigSettings))
 	mux.HandleFunc("GET /api/settings/browser", s.requireAuth(s.handleGetBrowserSettings))
 	mux.HandleFunc("PUT /api/settings/browser", s.requireAuth(s.handlePutBrowserSettings))
 	mux.HandleFunc("POST /api/settings/browser", s.requireAuth(s.handlePutBrowserSettings))
@@ -342,7 +345,25 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	// Known Chinese messages get the dual-field split
+	// (message=English, user_message=Chinese) so English mode
+	// toasts are English and Chinese mode is unchanged.
+	if en := translateErrMsg(msg); en != "" {
+		writeErrUser(w, status, code, en, msg)
+		return
+	}
 	writeJSON(w, status, map[string]any{"error": map[string]any{"code": code, "message": msg}})
+}
+
+// writeErrUser is writeErr with an audience split: message is the
+// English agent-facing text, user_message the Chinese UI wording
+// (the frontend renders user_message when present).
+func writeErrUser(w http.ResponseWriter, status int, code, msg, userMsg string) {
+	errObj := map[string]any{"code": code, "message": msg}
+	if userMsg != "" {
+		errObj["user_message"] = userMsg
+	}
+	writeJSON(w, status, map[string]any{"error": errObj})
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {

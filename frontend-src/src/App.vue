@@ -6,7 +6,7 @@
      status polling + SSE, canvas draft sync / run / templates,
      and the agent-ui bridge hook. -->
 <script setup>
-import {reactive,ref,computed,onMounted,onUnmounted,provide,watch} from 'vue'
+import {reactive,ref,computed,nextTick,onMounted,onUnmounted,provide,watch} from 'vue'
 import Canvas from './components/Canvas.vue'
 import ApprovalCard from './components/ApprovalCard.vue'
 import Chat from './components/Chat.vue'
@@ -22,9 +22,9 @@ import EnvPage from './pages/EnvPage.vue'
 import SystemPage from './pages/SystemPage.vue'
 import {asList,DEMO,templateToCanvas,previewToCanvas,NODE_TYPES,PORT_LABEL} from './lib.js'
 import {api,health,openEvents} from './api.js'
-import {SESSION_KEYS,STORAGE_KEYS,sessionGet,storageGet,storageSet} from './storage.js'
+import {SESSION_KEYS,STORAGE_KEYS,sessionGet,storageGet,storageRemove,storageSet} from './storage.js'
 import {validateNodeParams,portsFor,edgeBranch} from './nodeSchema.js'
-import {t} from './i18n.js'
+import {lang,setLang,t} from './i18n.js'
 import {AppStoreKey,createAppStore,createApprovals,createBackupActions,
  createEnvActions} from './store.js'
 const NAV=[['chat','对话中心','M4 5h16v11H9l-5 4z'],
@@ -53,12 +53,58 @@ const {params,S,theme,setTheme,sidePanelOpen,setSidePanelOpen,toastMsg,
  toast,dismissToast,modal,backendDown,canvasEpoch,canvasConflict,lease,queueN,
  curNode,syncModels,applyKnowledge,pushLog}=store
 const {decide,decideBusy,rejectReasons}=store.approvals
+/* Interface prefs -> config.toml [interface] (A1). Writes are
+   debounced per key (sliders); failures toast, never silently
+   fall back to localStorage. */
+const persistTimers={}
+store.setPersistInterface((key,value)=>{
+ clearTimeout(persistTimers[key])
+ persistTimers[key]=setTimeout(async()=>{
+  if(S.demo||!S.authed)return
+  const r=await api('/api/settings/config',{method:'PUT',
+   body:JSON.stringify({values:{[key]:value}})})
+  if(!r.ok)toast(t('界面偏好保存失败：{0}',r.error?.message||t('后端未响应')))},400)})
+/* One-time localStorage -> config migration for interface
+   prefs, then server values apply. Runs once per session. */
+let interfaceSynced=false
+async function syncInterfacePrefs(){
+ if(interfaceSynced||S.demo||!S.authed)return
+ interfaceSynced=true
+ const local={}
+ const grab=(storageKey,configKey,conv=v=>v)=>{
+  const v=storageGet(storageKey);if(v!==null&&v!==undefined)local[configKey]=conv(v)}
+ grab(STORAGE_KEYS.theme,'interface.theme')
+ grab(STORAGE_KEYS.font,'interface.font')
+ grab(STORAGE_KEYS.fontSize,'interface.font_size',v=>+v)
+ grab(STORAGE_KEYS.dockScale,'interface.dock_scale',v=>+v)
+ grab(STORAGE_KEYS.lang,'interface.language')
+ try{
+  if(Object.keys(local).length){
+   const r=await api('/api/settings/config',{method:'PUT',
+    body:JSON.stringify({values:local})})
+   if(r.ok){for(const k of[STORAGE_KEYS.theme,STORAGE_KEYS.font,
+     STORAGE_KEYS.fontSize,STORAGE_KEYS.dockScale,STORAGE_KEYS.lang])
+     storageRemove(k)
+    store.applyInterface(r.data?.config?.values)
+    if(r.data?.config?.values?.['interface.language'])
+     setLang(r.data.config.values['interface.language'])
+    return}
+  }
+  const r=await api('/api/settings/config')
+  if(r.ok){store.applyInterface(r.data?.values)
+   if(r.data?.values?.['interface.language'])
+    setLang(r.data.values['interface.language'])}
+ }catch(e){/* offline: keep seed values, retry next session */}}
 const {dshDownload,dshDecline}=store.envActions
-/* Dismissed canvas problems, keyed by message content: closing a
-   chip hides that exact problem; editing a param produces a new
-   message, which shows again. */
+/* Dismissed canvas problems, keyed by code+user_message: closing
+   a chip hides that exact problem; editing a param produces a
+   new user_message, which shows again. Audience split (Bug3):
+   the banner renders user_message only — message/fix are the
+   agent channel (fix is an internal-API repair instruction for
+   the self-repair loop) and never reach the UI. */
 const dismissedProblems=ref(new Set())
-const problemKey=p=>[p.severity||'',p.node_id||'',p.message||'',p.fix||''].join('\u0000')
+const problemKey=p=>[p.code||'',p.severity||'',p.node_id||'',p.user_message||''].join('\u0000')
+const problemText=p=>p.user_message||t('画布存在问题，请检查节点配置')
 const visibleProblems=computed(()=>S.canvasProblems.filter(p=>!dismissedProblems.value.has(problemKey(p))))
 function dismissProblem(p){dismissedProblems.value=new Set(dismissedProblems.value).add(problemKey(p))}
 /* Backend-down banner can be closed; it re-arms once the backend is
@@ -73,7 +119,7 @@ let healthTimer=null
 async function probeHealth(){
  try{const r=await health()
   if(r.ok){if(backendDown.value){backendDown.value=false
-    toast('后端已恢复连接');if(S.authed&&!S.demo)loadLive();else if(!S.demo)checkMe()}
+    toast(t('后端已恢复连接'));if(S.authed&&!S.demo)loadLive();else if(!S.demo)checkMe()}
    clearInterval(healthTimer);healthTimer=null;return}}catch(e){}
  if(!healthTimer)healthTimer=setInterval(probeHealth,3000)}
 addEventListener('lever:backend-down',()=>{if(S.demo)return
@@ -85,7 +131,7 @@ addEventListener('lever:backend-up',()=>{if(backendDown.value)probeHealth()})
 setInterval(async()=>{if(S.demo||!S.authed)return
  try{const r=await health()
   if(r.ok){if(backendDown.value){backendDown.value=false
-   toast('后端已恢复连接');loadLive()}}
+   toast(t('后端已恢复连接'));loadLive()}}
   else backendDown.value=true}
  catch(e){backendDown.value=true}},5000)
 /* Live-data jobs shared by loadLive (all) and refreshView (the
@@ -148,6 +194,7 @@ async function loadLive(){
    if(r.ok)fn(r.data);else failed++}catch(e){failed++}}))
  if(gen!==liveGen)return{ok:false,failed,total:jobs.length,superseded:true}
  liveLoadedOnce=true
+ syncInterfacePrefs()
  computeMissing();startEvents();startStatusPoll();restoreCanvasDraft()
  resumeWorkflowPoll()
  return{ok:failed===0,failed,total:jobs.length}}
@@ -177,12 +224,28 @@ function foldSubgraphToRoot(){
  if(!S.subgraphStack.length)return
  const rootId=S.subgraphStack[0].id,{nodes,edges}=foldedCanvas()
  S.nodes=nodes;S.edges=edges;S.subgraphStack=[];S.selected=rootId
- toast('子图已自动保存回容器节点')}
+ toast(t('子图已自动保存回容器节点'))}
 /* Leaving the canvas page auto-saves an open subgraph back into its
    container instead of losing the parent graph (P1-3). The stack
    itself lives in App state, so it also survives Canvas unmount. */
 watch(()=>S.view,(v,old)=>{if(old==='canvas'&&v!=='canvas')foldSubgraphToRoot()
  refreshStatus(true);refreshView(v)})
+/* Mobile bottom rail: keep the active page (e.g. 设置, far right)
+   scrolled into view and highlighted instead of leaving the user
+   on a rail that shows only the first pages. */
+const railEl=ref(null),railFadeL=ref(false),railFadeR=ref(false)
+function measureRailFade(){const rail=railEl.value;if(!rail)return
+ railFadeL.value=rail.scrollLeft>4
+ railFadeR.value=rail.scrollLeft<rail.scrollWidth-rail.clientWidth-4}
+function scrollRailToActive(behavior='smooth'){
+ if(innerWidth>820)return
+ nextTick(()=>{const rail=railEl.value,btn=rail?.querySelector('.navbtn.on')
+  if(!rail||!btn)return
+  rail.scrollTo({left:btn.offsetLeft-rail.clientWidth/2+btn.clientWidth/2,
+   behavior});setTimeout(measureRailFade,behavior==='smooth'?450:0)})}
+watch(()=>S.view,()=>scrollRailToActive())
+watch(()=>S.authed,v=>{if(v)scrollRailToActive()})
+addEventListener('resize',()=>{scrollRailToActive('auto');measureRailFade()})
 const canvasContent=()=>{const{nodes,edges}=foldedCanvas()
  return{name:S.workflowName,nodes,edges,params:S.workflowParams,source:'ui'}}
 async function restoreCanvasDraft(){
@@ -217,9 +280,9 @@ function resolveCanvasConflict(which){
   if(d.name)S.workflowName=d.name
   S.selected=S.nodes[0]?.id;canvasRev=d.rev??canvasRev
   canvasSyncHash=JSON.stringify(canvasContent())
-  toast('已载入服务端最新画布草稿')}
+  toast(t('已载入服务端最新画布草稿'))}
  else{canvasRev=c.server.rev??canvasRev;canvasSyncHash=''
-  toast('保留本地画布，将覆盖服务端草稿')}}
+  toast(t('保留本地画布，将覆盖服务端草稿'))}}
 /* Draft sync with optimistic concurrency (P1-2): PUT carries the last
    known rev; only one PUT in flight; hash is recorded only after a
    2xx (failures retry next tick); sync stays off until restore has
@@ -244,7 +307,7 @@ setInterval(async()=>{
     if(g.data.name)S.workflowName=g.data.name
     if(!S.nodes.some(n=>n.id===S.selected))S.selected=S.nodes[0]?.id
     canvasRev=rev;canvasSyncHash=JSON.stringify(canvasContent())
-    toast('画布已被 agent 更新，已同步最新版')}}
+    toast(t('画布已被 agent 更新，已同步最新版'))}}
   catch(e){/* retry next tick */}
   finally{canvasSyncInFlight=false}
   return}
@@ -260,8 +323,8 @@ setInterval(async()=>{
    if(g.ok){canvasConflict.value={server:{nodes:g.data.nodes||[],
      edges:g.data.edges||[],params:g.data.params||[],name:g.data.name,
      rev:g.data?.rev??g.data?.canvas?.rev??null}}
-    toast('画布草稿冲突：服务端已被 agent 或其他标签页更新，请选择保留哪一版')}
-   else toast('画布草稿冲突且拉取服务端版本失败（HTTP '+g.status+'），已暂停同步')}
+    toast(t('画布草稿冲突：服务端已被 agent 或其他标签页更新，请选择保留哪一版'))}
+   else toast(t('画布草稿冲突且拉取服务端版本失败（HTTP {0}），已暂停同步',g.status))}
   /* other HTTP errors: hash untouched, retried on the next tick */
  }catch(e){/* network error: hash untouched, retried next tick */}
  finally{canvasSyncInFlight=false}},2000)
@@ -324,7 +387,7 @@ const authForm=reactive({code:'',password:'',totp:'',err:''})
 async function doAuth(){
  const r=S.setup?await api('/api/setup',{method:'POST',body:JSON.stringify({code:authForm.code.trim(),password:authForm.password})})
   :await api('/api/login',{method:'POST',body:JSON.stringify({password:authForm.password,totp:authForm.totp.trim()})})
- if(r.ok){S.authed=true;await loadLive()}else authForm.err=r.error?.message||'失败（'+r.status+'）'}
+ if(r.ok){S.authed=true;await loadLive()}else authForm.err=r.error?.message||t('失败（{0}）',r.status)}
 async function logout(){if(!S.demo)try{await api('/api/logout',{method:'POST',body:'{}'})}catch(e){}
  eventSource?.close();eventSource=null;clearInterval(statusTimer);statusTimer=null
  S.authed=false}
@@ -337,8 +400,8 @@ function validateEdges(){
  const byId=new Map(S.nodes.map(n=>[n.id,n])),problems=[]
  for(const e of S.edges){
   const src=byId.get(e.from),dst=byId.get(e.to)
-  if(!src||!dst){problems.push('悬空连线 '+(src?src.name:e.from)+' → '+(dst?dst.name:e.to));continue}
-  if(e.from===e.to){problems.push('自环连线 '+src.name);continue}
+  if(!src||!dst){problems.push(t('悬空连线 {0} → {1}',src?src.name:e.from,dst?dst.name:e.to));continue}
+  if(e.from===e.to){problems.push(t('自环连线 {0}',src.name));continue}
   const outs=portsFor(src).outputs,ins=portsFor(dst).inputs
   const branch=e.branch||e.source_port||edgeBranch(src,e.sourceHandle)
   let sh=e.sourceHandle||(outs.some(o=>o.id===branch)?branch:null),th=e.targetHandle
@@ -350,8 +413,8 @@ function validateEdges(){
   sh=sh||outs[0]?.id;th=th||ins[0]?.id
   const out=outs.find(o=>o.id===sh)?.kind||NODE_TYPES[src.type]?.out
   const inn=ins.find(i=>i.id===th)?.kind||NODE_TYPES[dst.type]?.inn
-  if(out!==inn)problems.push('连线类型不匹配 '+src.name+'（'+(PORT_LABEL[out]||out)+'）→ '
-   +dst.name+'（'+(PORT_LABEL[inn]||inn)+'）')}
+  if(out!==inn)problems.push(t('连线类型不匹配 {0}（{1}）→ {2}（{3}）',
+   src.name,t(PORT_LABEL[out]||out),dst.name,t(PORT_LABEL[inn]||inn)))}
  const adj={};S.edges.forEach(e=>{if(byId.has(e.from)&&byId.has(e.to))(adj[e.from]??=[]).push(e.to)})
  const state={};let cycle=false
  const dfs=id=>{state[id]=1
@@ -359,7 +422,7 @@ function validateEdges(){
    if(!state[nx])dfs(nx);if(cycle)return}
   state[id]=2}
  for(const n of S.nodes){if(!state[n.id])dfs(n.id);if(cycle)break}
- if(cycle)problems.push('连线成环')
+ if(cycle)problems.push(t('连线成环'))
  return problems}
 const runBusy=ref(false)
 let pendingRunKey='',pendingRunHash=''
@@ -369,27 +432,27 @@ let pendingRunKey='',pendingRunHash=''
    error) reuses its idempotency key on retry (P1-8). */
 async function runWorkflow(){
  const fail=reason=>{toast(reason);return{ok:false,reason}}
- if(runBusy.value)return fail('工作流正在提交，请勿重复点击')
- if(S.subgraphStack.length)return fail('先返回上层保存子图再运行')
- if(!S.nodes.length)return fail('画布为空，先添加节点再运行')
- const bad=S.nodes.flatMap(n=>[...(n.missingParams||[]).map(m=>n.name+' 缺「'+(m.label||m.name)+'」'),
+ if(runBusy.value)return fail(t('工作流正在提交，请勿重复点击'))
+ if(S.subgraphStack.length)return fail(t('先返回上层保存子图再运行'))
+ if(!S.nodes.length)return fail(t('画布为空，先添加节点再运行'))
+ const bad=S.nodes.flatMap(n=>[...(n.missingParams||[]).map(m=>t('{0} 缺「{1}」',n.name,t(m.label||m.name))),
   ...validateNodeParams(n).map(e=>n.name+' '+e)])
- if(bad.length)return fail('还不能运行，缺失参数：'+[...new Set(bad)].join('；'))
+ if(bad.length)return fail(t('还不能运行，缺失参数：{0}',[...new Set(bad)].join('；')))
  const serverBad=(S.canvasProblems||[]).filter(p=>p.severity!=='warning')
- if(serverBad.length)return fail('还不能运行，参数校验未过：'+
-  serverBad.slice(0,4).map(p=>p.message).join('；'))
- if(S.missing.length)return fail('还不能运行，缺失能力：'+S.missing.map(m=>m.name).join('、')+'（见能力面板）')
+ if(serverBad.length)return fail(t('还不能运行，参数校验未过：{0}',
+  serverBad.slice(0,4).map(problemText).join('；')))
+ if(S.missing.length)return fail(t('还不能运行，缺失能力：{0}（见能力面板）',S.missing.map(m=>m.name).join('、')))
  const edgeProblems=validateEdges()
- if(edgeProblems.length)return fail('还不能运行，连线有问题：'+[...new Set(edgeProblems)].join('；'))
+ if(edgeProblems.length)return fail(t('还不能运行，连线有问题：{0}',[...new Set(edgeProblems)].join('；')))
  if(S.demo){/* mock run: sequential, real started/finished stamps */
   const seq=[...S.nodes];seq.forEach(n=>{n.status='queued';n.started_at=undefined;n.finished_at=undefined;n.duration_ms=undefined})
   let i=0;const step=()=>{if(i>0){const p=seq[i-1];p.status='completed';p.finished_at=new Date().toISOString();
     p.duration_ms=Date.parse(p.finished_at)-Date.parse(p.started_at)}
-   if(i>=seq.length)return toast('演示运行完成（mock）')
+   if(i>=seq.length)return toast(t('演示运行完成（mock）'))
    const n=seq[i++];n.status='running';n.started_at=new Date().toISOString();S.selected=n.id
    setTimeout(step,1400)};step()
-  toast('演示运行：节点逐个推进（mock）')
-  return{ok:true,reason:'演示运行已开始（mock）'}}
+  toast(t('演示运行：节点逐个推进（mock）'))
+  return{ok:true,reason:t('演示运行已开始（mock）')}}
  runBusy.value=true
  const hash=JSON.stringify({t:S.workflowName,n:S.nodes,e:S.edges})
  const idemKey=pendingRunKey&&pendingRunHash===hash?pendingRunKey
@@ -397,12 +460,12 @@ async function runWorkflow(){
  try{const r=await api('/api/workflows',{method:'POST',body:JSON.stringify(
    {title:S.workflowName,nodes:S.nodes,edges:S.edges,idempotency_key:idemKey})})
   pendingRunKey='';pendingRunHash=''
-  if(!r.ok)return fail(r.error?.message||'提交失败（HTTP '+r.status+'）')
-  toast('工作流已提交'+(r.data?.id?'：'+r.data.id:''))
+  if(!r.ok)return fail(r.error?.message||t('提交失败（HTTP {0}）',r.status))
+  toast(t('工作流已提交{0}',r.data?.id?'：'+r.data.id:''))
   refreshStatus(true);if(r.data?.id){storageSet(STORAGE_KEYS.lastWorkflow,r.data.id);pollWorkflow(r.data.id)}
-  return{ok:true,reason:'工作流已提交'+(r.data?.id?'：'+r.data.id:'')}}
+  return{ok:true,reason:t('工作流已提交{0}',r.data?.id?'：'+r.data.id:'')}}
  catch(e){pendingRunKey=idemKey;pendingRunHash=hash
-  return fail('提交结果未知（网络错误：'+e.message+'），重试将复用同一幂等键，不会重复提交')}
+  return fail(t('提交结果未知（网络错误：{0}），重试将复用同一幂等键，不会重复提交',e.message))}
  finally{runBusy.value=false}}
 /* Live node progress: poll the submitted workflow and merge only
    status/timing into canvas nodes (positions & edits untouched),
@@ -440,42 +503,42 @@ function resumeWorkflowPoll(){
  if(!id||S.demo)return
  const wf=S.workflows.find(w=>w.id===id)
  if(wf&&!['completed','failed','cancelled','unknown'].includes(wf.status))pollWorkflow(id)}
-async function installMissing(m){if(S.demo)return toast('演示模式不真装')
+async function installMissing(m){if(S.demo)return toast(t('演示模式不真装'))
  const r=await api('/api/capabilities/install',{method:'POST',body:JSON.stringify(m)})
- toast(r.ok?'已注册为待审批，去 Skills-MCP 批准锁定哈希':(r.error?.message||'安装失败'));loadLive()}
+ toast(r.ok?t('已注册为待审批，去 Skills-MCP 批准锁定哈希'):(r.error?.message||t('安装失败')));loadLive()}
 async function makeMissing(m){
- if(S.demo)return toast('演示：子 agent 将按契约现做，沙箱自测后进审批中心')
- const r=await api('/api/tasks',{method:'POST',body:JSON.stringify({title:'现做能力 '+m.name,role:'coder',
-  objective:'按节点契约生成 '+m.name+'，沙箱自测通过后提交审批，未批准不得启用'})})
- toast(r.ok?'已派子 agent 现做，完成后进审批中心':(r.error?.message||'派发失败'));loadLive()}
+ if(S.demo)return toast(t('演示：子 agent 将按契约现做，沙箱自测后进审批中心'))
+ const r=await api('/api/tasks',{method:'POST',body:JSON.stringify({title:t('现做能力 {0}',m.name),role:'coder',
+  objective:t('按节点契约生成 {0}，沙箱自测通过后提交审批，未批准不得启用',m.name)})})
+ toast(r.ok?t('已派子 agent 现做，完成后进审批中心'):(r.error?.message||t('派发失败')));loadLive()}
 function loadExample(){externalCanvasLoad();S.nodes=structuredClone(DEMO.nodes);S.edges=structuredClone(DEMO.edges);S.workflowParams=[]
- S.workflowName=DEMO.workflowName;toast('示例工作流已载入')}
+ S.workflowName=DEMO.workflowName;toast(t('示例工作流已载入'))}
 async function showTemplates(){
  if(!S.demo&&!S.templates.length){try{const r=await api('/api/templates')
    S.templates=asList(r.data,'templates')||[]}
-  catch(e){toast('模板列表加载失败：后端连接已断开，恢复后重试')}}
+  catch(e){toast(t('模板列表加载失败：后端连接已断开，恢复后重试'))}}
  modal.value={kind:'templates'}}
-async function runTemplate(t){
+async function runTemplate(tplIn){
  /* Direct load, no parameter prompt: defaults filled, required
     params left empty -> red-framed nodes with missing labels;
     missing capabilities summarized in toast + capability panel. */
- let tpl=t
- if(!S.demo){try{const d=await api('/api/templates/'+encodeURIComponent(t.id))
-   tpl=d.data?.template||t}
+ let tpl=tplIn
+ if(!S.demo){try{const d=await api('/api/templates/'+encodeURIComponent(tplIn.id))
+   tpl=d.data?.template||tplIn}
   catch(e){/* network down: list item already carries nodes/edges/params */
-   toast('后端连接异常，已用列表数据载入模板')}}
+   toast(t('后端连接异常，已用列表数据载入模板'))}}
  const r=templateToCanvas(tpl)
- if(r.err)return toast('模板载入失败：'+r.err)
+ if(r.err)return toast(t('模板载入失败：{0}',r.err))
  externalCanvasLoad();S.nodes=r.preview.nodes;S.edges=r.preview.edges
  S.workflowParams=structuredClone(r.preview.params||[])
  S.workflowName=r.preview.name;S.selected=S.nodes[0]?.id;S.view='canvas'
  modal.value=null
  const miss=computeMissing()
  const mp=r.preview.missingParams||[]
- const parts=['模板「'+r.preview.name+'」已载入画布']
- if(mp.length)parts.push('缺失参数 '+mp.length+' 处：'+
-  [...new Set(mp.map(m=>m.nodeName+' 缺「'+m.label+'」'))].join('；')+'（红框节点，点开在参数里填）')
- if(miss.length)parts.push('缺失能力 '+miss.length+' 项：'+miss.map(m=>m.name).join('、')+'（见能力面板）')
+ const parts=[t('模板「{0}」已载入画布',r.preview.name)]
+ if(mp.length)parts.push(t('缺失参数 {0} 处：{1}（红框节点，点开在参数里填）',mp.length,
+  [...new Set(mp.map(m=>t('{0} 缺「{1}」',m.nodeName,t(m.label))))].join('；')))
+ if(miss.length)parts.push(t('缺失能力 {0} 项：{1}（见能力面板）',miss.length,miss.map(m=>m.name).join('、')))
  toast(parts.join('。'))}
 function computeMissing(){
  const known=new Set(S.skills.filter(x=>x.approval==='已批准').map(x=>String(x.id).toLowerCase()))
@@ -485,11 +548,11 @@ function computeMissing(){
   if((n.type==='skill'||n.type==='mcp')&&n.preset&&!known.has(String(n.preset).toLowerCase()))
    add(n.type+':'+n.preset,n.type+': '+n.preset,n.type)
   if(n.type==='custom'&&!n.config?.custom_definition?.execution)
-   add('custom:'+(n.preset||n.name),'custom 定义缺失：'+(n.preset||n.name),'custom')
+   add('custom:'+(n.preset||n.name),t('custom 定义缺失：{0}',n.preset||n.name),'custom')
   if((n.type==='llm'||n.type==='subagent')&&!S.demo&&S.settings&&!S.settings.model_name)
-   add('model','模型未配置（设置页填 model_name）','model')
+   add('model',t('模型未配置（设置页填 model_name）'),'model')
   if(n.type==='subagent'&&!S.demo&&S.dsh&&S.dsh.found===false)
-   add('dsh','dsh 未安装（子 agent 需要，环境页可下载）','dsh')})
+   add('dsh',t('dsh 未安装（子 agent 需要，环境页可下载）'),'dsh')})
  S.missing=Object.values(miss);return S.missing}
 /* Agent UI control hook (docs/agent-ui-api.md): bridge forwards
    whitelisted /api/agent-ui commands; App owns the state they touch.
@@ -501,16 +564,16 @@ addEventListener('lever:agent-ui',async ev=>{
    selected_node:S.selected,node_count:S.nodes.length,edge_count:S.edges.length}}))
  try{
   if(action==='open_view'){
-   if(!NAV.some(n=>n[0]===params.view))return ack(false,'未知页面 '+params.view)
-   S.view=params.view;return ack(true,'已打开页面 '+params.view)}
+   if(!NAV.some(n=>n[0]===params.view))return ack(false,t('未知页面 {0}',params.view))
+   S.view=params.view;return ack(true,t('已打开页面 {0}',params.view))}
   if(action==='load_recipe'||action==='load_workflow'||action==='load_template'){
    let src=params.preview||params
-   if(!Array.isArray(src.nodes)||!src.nodes.length)return ack(false,'载入内容没有节点')
+   if(!Array.isArray(src.nodes)||!src.nodes.length)return ack(false,t('载入内容没有节点'))
    if(action!=='load_workflow'){const r=previewToCanvas(src)
-    if(r.err)return ack(false,'载入失败：'+r.err);src=r.preview}
+    if(r.err)return ack(false,t('载入失败：{0}',r.err));src=r.preview}
    externalCanvasLoad()
    S.nodes=structuredClone(src.nodes).map((n,i)=>({id:n.id||'n'+i,type:n.type||'llm',
-    name:n.name||n.title||n.id||'节点'+(i+1),x:n.x||40+i*300,y:n.y||160,
+    name:n.name||n.title||n.id||t('节点{0}',i+1),x:n.x||40+i*300,y:n.y||160,
     status:({succeeded:'completed',awaiting_approval:'waiting_approval',
      needs_approval:'waiting_approval',pending:'queued',ready:'queued'})[n.status]||n.status||'queued',
     objective:n.objective||n.goal||n.config?.prompt||'',inputs:n.inputs||{},role:n.role||'',timeout_ms:n.timeout_ms||0,
@@ -527,12 +590,12 @@ addEventListener('lever:agent-ui',async ev=>{
       running node glows and the params panel ticks (agent-ui path
       previously left every node stuck at 排队中). */
    if(action==='load_workflow'&&params.workflow_id)pollWorkflow(params.workflow_id)
-   return ack(true,'已载入画布（未运行）：'+S.workflowName)}
+   return ack(true,t('已载入画布（未运行）：{0}',S.workflowName))}
   if(action==='load_canvas'){
    if(!Array.isArray(params.nodes)||params.nodes.some(n=>!n||typeof n!=='object'))
-    return ack(false,'load_canvas 参数不合法：nodes 必须是节点对象数组')
+    return ack(false,t('load_canvas 参数不合法：nodes 必须是节点对象数组'))
    if(params.edges!==undefined&&!Array.isArray(params.edges))
-    return ack(false,'load_canvas 参数不合法：edges 必须是数组')
+    return ack(false,t('load_canvas 参数不合法：edges 必须是数组'))
    externalCanvasLoad()
    S.nodes=structuredClone(params.nodes);S.edges=structuredClone(params.edges||[])
    S.workflowParams=structuredClone(params.params||[]);if(params.name)S.workflowName=params.name
@@ -543,29 +606,29 @@ addEventListener('lever:agent-ui',async ev=>{
    try{const g=await api('/api/canvas')
     if(g.ok&&(g.data?.rev??g.data?.canvas?.rev)!=null)canvasRev=g.data?.rev??g.data?.canvas?.rev}catch(e){}
    canvasSyncHash=JSON.stringify(canvasContent())
-   return ack(true,'画布已按 API 草稿更新')}
+   return ack(true,t('画布已按 API 草稿更新'))}
   if(action==='run_current'){S.view='canvas';const r=await runWorkflow()
    return ack(r.ok,r.reason)}
   if(action==='select_node'){
-   if(!S.nodes.some(n=>n.id===params.node_id))return ack(false,'画布上没有节点 '+params.node_id)
-   S.view='canvas';S.selected=params.node_id;return ack(true,'已选中节点 '+params.node_id)}
-  if(action==='toast'){toast(params.message||'');return ack(true,'已提示')}
+   if(!S.nodes.some(n=>n.id===params.node_id))return ack(false,t('画布上没有节点 {0}',params.node_id))
+   S.view='canvas';S.selected=params.node_id;return ack(true,t('已选中节点 {0}',params.node_id))}
+  if(action==='toast'){toast(params.message||'');return ack(true,t('已提示'))}
   if(action==='refresh'){const r=await loadLive()
-   return ack(r.ok,r.ok?'已刷新数据':'刷新部分失败：'+r.failed+'/'+r.total+' 个接口失败')}
-  if(action==='snapshot')return ack(true,'结构化快照已回报')
-  ack(false,'不支持的动作 '+action)
- }catch(e){ack(false,'执行失败：'+e.message)}})
+   return ack(r.ok,r.ok?t('已刷新数据'):t('刷新部分失败：{0}/{1} 个接口失败',r.failed,r.total))}
+  if(action==='snapshot')return ack(true,t('结构化快照已回报'))
+  ack(false,t('不支持的动作 {0}',action))
+ }catch(e){ack(false,t('执行失败：{0}',e.message))}})
 async function checkMe(){
  try{const me=await api('/api/me')
   if(me.ok){backendDown.value=false;S.authed=true;await loadLive()
    return true}
   if(me.error?.code==='setup_required')S.setup=true
-  else if(me.status===401)authForm.err='未登录或登录已过期，请重新登录'
-  else authForm.err=me.error?.message||'后端返回异常（HTTP '+me.status+'）'
+  else if(me.status===401)authForm.err=t('未登录或登录已过期，请重新登录')
+  else authForm.err=me.error?.message||t('后端返回异常（HTTP {0}）',me.status)
  }catch(e){/* backend unreachable: stay on the login page with a
    disconnect banner + retry — never fall into demo mode (P1-7);
    demo is explicit only (?demo=1 or file:). */
-  backendDown.value=true;authForm.err='后端连接失败：服务可能未启动或已退出'
+  backendDown.value=true;authForm.err=t('后端连接失败：服务可能未启动或已退出')
   probeHealth()}
  return false}
 onMounted(async()=>{
@@ -580,21 +643,21 @@ onMounted(async()=>{
  <div class="card authcard">
   <div class="logo u-align-left">Lever<small>SMALL AGENTS</small></div>
   <p class="muted small u-m-2-0-0">Small agents. Big tasks. One coordinated system.</p>
-  <h2 class="u-m-6-0-4">{{S.setup?'首次初始化':'登录'}}</h2>
-  <p class="muted small">{{S.setup?'输入数据目录 setup-code.txt 里的一次性码，设置你的密码。':'本地控制台，密码只在本机校验。'}}</p>
+  <h2 class="u-m-6-0-4">{{t(S.setup?'首次初始化':'登录')}}</h2>
+  <p class="muted small">{{t(S.setup?'输入数据目录 setup-code.txt 里的一次性码，设置你的密码。':'本地控制台，密码只在本机校验。')}}</p>
   <div v-if="S.setup" class="field"><label>{{t('一次性码')}}</label><input class="inp" v-model="authForm.code"></div>
   <div class="field"><label>{{t('密码')}}</label><input class="inp" type="password" v-model="authForm.password" @keyup.enter="doAuth"></div>
-  <div v-if="!S.setup" class="field"><label>TOTP（已启用 2FA 时填）</label><input class="inp num" v-model="authForm.totp"></div>
+  <div v-if="!S.setup" class="field"><label>{{t('TOTP（已启用 2FA 时填）')}}</label><input class="inp num" v-model="authForm.totp"></div>
   <div v-if="backendDown&&!backendDownDismissed" class="backend-down u-m-8-0" role="alert">
-   后端连接已断开（服务可能未启动或已退出）。正在自动重连…
-   若长时间不恢复，请用 start-lever.bat 重新启动（崩溃原因见 lever-crash.log）。
-   <button class="btn sm" @click="checkMe">立即重试</button><button class="dismiss-x" :aria-label="t('关闭')" @click="backendDownDismissed=true"><span aria-hidden="true">×</span></button></div>
+   {{t('后端连接已断开（服务可能未启动或已退出）。正在自动重连…若长时间不恢复，请用 start-lever.bat 重新启动（崩溃原因见 lever-crash.log）。')}}
+   <button class="btn sm" @click="checkMe">{{t('立即重试')}}</button><button class="dismiss-x" :aria-label="t('关闭')" @click="backendDownDismissed=true"><span aria-hidden="true">×</span></button></div>
   <p class="u-text-err" v-if="authForm.err">{{authForm.err}}</p>
-  <button class="btn primary u-w-full" @click="doAuth">{{S.setup?'设置密码并进入':'登录'}}</button>
+  <button class="btn primary u-w-full" @click="doAuth">{{t(S.setup?'设置密码并进入':'登录')}}</button>
  </div>
 </div>
 <div v-else class="shell">
- <nav class="rail">
+ <nav class="rail" ref="railEl" :class="{'fade-l':railFadeL,'fade-r':railFadeR}"
+  @scroll.passive="measureRailFade">
   <div class="logo">Lever<small>SMALL AGENTS</small></div>
   <template v-for="[id,label,icon] in NAV" :key="id">
   <button class="navbtn" :class="{on:S.view===id}" @click="S.view=id">
@@ -610,30 +673,30 @@ onMounted(async()=>{
    <button class="btn sm" @click="setTheme(theme==='dark'?'light':'dark')">{{t(theme==='dark'?'浅色模式':'深色模式')}}</button>
    <button class="btn sm" @click="logout">{{t('退出登录')}}</button></header>
   <div v-if="backendDown&&!backendDownDismissed" class="backend-down" role="alert">
-   后端连接已断开（服务可能已退出或正在重启）。正在自动重连…
-   若长时间不恢复，请用 start-lever.bat 重新启动（崩溃原因见 lever-crash.log）。
-   <button class="btn sm" @click="probeHealth">立即重试</button><button class="dismiss-x" :aria-label="t('关闭')" @click="backendDownDismissed=true"><span aria-hidden="true">×</span></button></div>
+   {{t('后端连接已断开（服务可能已退出或正在重启）。正在自动重连…若长时间不恢复，请用 start-lever.bat 重新启动（崩溃原因见 lever-crash.log）。')}}
+   <button class="btn sm" @click="probeHealth">{{t('立即重试')}}</button><button class="dismiss-x" :aria-label="t('关闭')" @click="backendDownDismissed=true"><span aria-hidden="true">×</span></button></div>
 
   <div v-if="canvasConflict" class="backend-down canvas-conflict" role="alert">
-   画布草稿冲突：服务端草稿已被 agent 或其他标签页更新，本地同步已暂停（不会静默覆盖）。
-   <button class="btn sm" @click="resolveCanvasConflict('server')">载入服务端版</button>
-   <button class="btn sm" @click="resolveCanvasConflict('local')">保留本地版覆盖服务端</button></div>
+   {{t('画布草稿冲突：服务端草稿已被 agent 或其他标签页更新，本地同步已暂停（不会静默覆盖）。')}}
+   <button class="btn sm" @click="resolveCanvasConflict('server')">{{t('载入服务端版')}}</button>
+   <button class="btn sm" @click="resolveCanvasConflict('local')">{{t('保留本地版覆盖服务端')}}</button></div>
   <div v-if="S.view==='canvas'&&visibleProblems.length" class="canvas-problems">
    <div v-for="p in visibleProblems.slice(0,6)" :key="problemKey(p)" class="problem-chip"
     :class="p.severity==='warning'?'warn':'err'">
     <button class="problem-main"
-     :title="(p.fix||'')+(p.node_id?'（点击定位节点）':'')"
+     :title="p.node_id?t('点击定位节点'):''"
      @click="p.node_id&&(S.selected=p.node_id)">
-     {{p.severity==='warning'?'⚠':'⛔'}} {{p.message}}<span v-if="p.fix" class="muted"> · {{p.fix}}</span>
+     {{p.severity==='warning'?'⚠':'⛔'}} {{problemText(p)}}
     </button>
     <button class="dismiss-x" :aria-label="t('关闭')" @click="dismissProblem(p)"><span aria-hidden="true">×</span></button>
    </div>
-   <span v-if="visibleProblems.length>6" class="muted small">…共 {{visibleProblems.length}} 条</span>
+   <span v-if="visibleProblems.length>6" class="muted small">{{t('…共 {0} 条',visibleProblems.length)}}</span>
   </div>
   <Canvas v-if="S.view==='canvas'" :nodes="S.nodes" :edges="S.edges" :selected="S.selected"
    :canvas-epoch="canvasEpoch" :subgraph-stack="S.subgraphStack"
    @update:subgraph-stack="v=>S.subgraphStack=v"
    :missing="S.missing" :models="S.models" :demo="S.demo" :side-open="sidePanelOpen" @update:side-open="setSidePanelOpen"
+   :approval-open="S.approvals.length>0"
    :workflow-params="S.workflowParams" @update:workflow-params="v=>S.workflowParams=v"
    @update:nodes="v=>S.nodes=v" @update:edges="v=>S.edges=v" @select="id=>S.selected=id"
    @run="runWorkflow" @toast="toast" @install="installMissing" @make="makeMissing"
@@ -649,7 +712,7 @@ onMounted(async()=>{
   <!-- non-canvas pages: slim pending-approval banner -->
   <button v-if="S.view!=='canvas'&&S.view!=='approvals'&&S.approvals.length"
    class="approval-banner glass-banner" @click="S.view='approvals'">
-   有 {{S.approvals.length}} 张审批卡等你决定 — 点开审批中心</button>
+   {{t('有 {0} 张审批卡等你决定 — 点开审批中心',S.approvals.length)}}</button>
 
   <div v-if="S.view!=='canvas'" class="content">
    <!-- chat -->
@@ -668,12 +731,12 @@ onMounted(async()=>{
    <SystemPage v-else-if="S.view==='system'"/>
   </div>
   <footer class="statusbar">
-   <span><span class="dot"></span>{{t(S.demo?'演示模式':'已连接后端')}}</span>
-   <span>{{t('模型租约：')}}<b class="num">{{lease}}</b></span>
-   <span>{{t('队列：')}}<b class="num">{{queueN}}</b> {{t('个排队/等审批')}}</span>
-   <span>当前节点：{{curNode}}</span>
-   <span>{{t('待审批：')}}<b class="num">{{S.approvals.length}}</b></span>
-   <span>{{t('模型：')}}<span class="num">{{S.settings.model_name||'未配置'}}</span></span>
+   <span class="status-conn"><span class="dot"></span>{{t(S.demo?'演示模式':'已连接后端')}}</span>
+   <span class="status-extra">{{t('模型租约：')}}<b class="num">{{t(lease)}}</b></span>
+   <span class="status-extra">{{t('队列：')}}<b class="num">{{queueN}}</b> {{t('个排队/等审批')}}</span>
+   <span class="status-extra">{{t('当前节点：')}}{{t(curNode)}}</span>
+   <span class="status-extra">{{t('待审批：')}}<b class="num">{{S.approvals.length}}</b></span>
+   <span class="status-model">{{t('模型：')}}<span class="num">{{S.settings.model_name||t('未配置')}}</span></span>
   </footer>
  </div>
 </div>

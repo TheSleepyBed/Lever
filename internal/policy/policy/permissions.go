@@ -2,13 +2,17 @@ package policy
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"lever/internal/infrastructure/jsonstore"
+	"lever/internal/infrastructure/tomledit"
 	"lever/internal/kernel"
 )
 
@@ -34,9 +38,101 @@ type Permissions struct {
 
 func DefaultPermissions() Permissions { return Permissions{Mode: ModeApproval} }
 
+// configPath, when registered by the composition root, makes
+// config.toml [permissions] the single source of truth (A1);
+// permissions.json is then neither read nor written. Without
+// registration (unit tests, partial assemblies) the legacy JSON
+// file in dataDir is used, as before.
+var configPath atomic.Value // string
+
+// UseConfigFile registers the config.toml that owns
+// [permissions]. Called once at startup (main/compose) after
+// legacy migration.
+func UseConfigFile(path string) {
+	if path != "" {
+		configPath.Store(path)
+	}
+}
+
+func registeredConfigPath() string {
+	if v, ok := configPath.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// decodeWhitelist parses config permissions.whitelist
+// ("action|path" entries, ';' separated, URL-escaped parts —
+// app/settings.EncodeWhitelist writes the same format).
+func decodeWhitelist(raw string) []WhitelistRule {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []WhitelistRule
+	for _, entry := range strings.Split(raw, ";") {
+		action, pathPart, _ := strings.Cut(entry, "|")
+		a, err1 := url.QueryUnescape(action)
+		p, err2 := url.QueryUnescape(pathPart)
+		if err1 != nil || err2 != nil {
+			continue // malformed rule never widens access
+		}
+		out = append(out, WhitelistRule{Action: a, Path: p})
+	}
+	return out
+}
+
+func encodeWhitelist(rules []WhitelistRule) string {
+	parts := make([]string, 0, len(rules))
+	for _, r := range rules {
+		parts = append(parts, url.QueryEscape(r.Action)+"|"+url.QueryEscape(r.Path))
+	}
+	return strings.Join(parts, ";")
+}
+
+// loadFromConfig reads [permissions] from the registered
+// config.toml with a minimal section scan (this domain package
+// must not import infrastructure/config; the file was fully
+// validated at startup and on every settings write).
+func loadFromConfig(path string) (Permissions, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return DefaultPermissions(), false
+	}
+	p := DefaultPermissions()
+	section := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			section = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			continue
+		}
+		if section != "permissions" {
+			continue
+		}
+		key, val, found := strings.Cut(trimmed, "=")
+		if !found {
+			continue
+		}
+		unq, err := strconv.Unquote(strings.TrimSpace(val))
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "mode":
+			p.Mode = unq
+		case "whitelist":
+			p.Whitelist = decodeWhitelist(unq)
+		}
+	}
+	return p, true
+}
+
 func LoadPermissions(dataDir string) Permissions {
 	var p Permissions
-	if jsonstore.Read(filepath.Join(dataDir, "permissions.json"), &p) != nil {
+	if cp := registeredConfigPath(); cp != "" {
+		loaded, _ := loadFromConfig(cp)
+		p = loaded
+	} else if jsonstore.Read(filepath.Join(dataDir, "permissions.json"), &p) != nil {
 		return DefaultPermissions()
 	}
 	switch p.Mode {
@@ -92,6 +188,14 @@ func SavePermissions(dataDir string, p Permissions) error {
 	case ModeReadonly, ModeApproval, ModeFull:
 	default:
 		p.Mode = ModeApproval
+	}
+	if cp := registeredConfigPath(); cp != "" {
+		// Comment-preserving line edit; mode/whitelist were
+		// validated above (fail-closed rules kept).
+		return tomledit.UpdateFile(cp, map[string]any{
+			"permissions.mode":      p.Mode,
+			"permissions.whitelist": encodeWhitelist(p.Whitelist),
+		}, nil)
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -447,6 +551,7 @@ func isSecretPath(p string) bool {
 	// Lever's own control files: rewriting permissions or reading
 	// the agent token / auth file is privilege escalation.
 	case base == "permissions.json" || base == "auth.json" ||
+		base == "secrets.json" || base == "config.toml" ||
 		base == "agent-token" || base == "agent-token.txt" ||
 		base == "setup-code.txt":
 		return true
@@ -723,41 +828,49 @@ func decideWithOutsideExempt(n NodeSpec, p Permissions, workspace string, exempt
 	switch p.Mode {
 	case ModeFull:
 		return Decision{Allow: true, Level: dec.Level,
-			Reason: "完全访问模式：已放行（" + action + "）"}
+			Reason:   "完全访问模式：已放行（" + action + "）",
+			ReasonEN: "Full-access mode: allowed (" + action + ")"}
 	case ModeReadonly:
 		if len(unapprovedOutside) > 0 {
 			return Decision{Allow: false, NeedApproval: false, Level: L4,
-				Reason: "denied: 只读模式禁止访问 workspace 外路径 " + unapprovedOutside[0]}
+				Reason:   "denied: 只读模式禁止访问 workspace 外路径 " + unapprovedOutside[0],
+				ReasonEN: "denied: read-only mode forbids paths outside the workspace: " + unapprovedOutside[0]}
 		}
 		if len(secretPaths) > 0 {
 			return Decision{Allow: false, NeedApproval: false, Level: L4,
-				Reason: "denied: 只读模式禁止访问密钥/凭据路径 " + secretPaths[0]}
+				Reason:   "denied: 只读模式禁止访问密钥/凭据路径 " + secretPaths[0],
+				ReasonEN: "denied: read-only mode forbids secret/credential paths: " + secretPaths[0]}
 		}
 		if dec.Level >= L2 || approvalActions[action] {
 			return Decision{Allow: false, NeedApproval: false, Level: L4,
-				Reason: "denied: 只读模式禁止 " + action + " 操作"}
+				Reason:   "denied: 只读模式禁止 " + action + " 操作",
+				ReasonEN: "denied: read-only mode forbids the " + action + " action"}
 		}
-		return Decision{Allow: true, Level: dec.Level, Reason: "只读模式：只读操作放行"}
+		return Decision{Allow: true, Level: dec.Level, Reason: "只读模式：只读操作放行", ReasonEN: "Read-only mode: read-only action allowed"}
 	default: // approval
 		if len(secretPaths) > 0 {
 			return Decision{Allow: false, NeedApproval: true, Level: L3,
-				Reason: "密钥/凭据路径需审批：" + strings.Join(secretPaths, ", ")}
+				Reason:   "密钥/凭据路径需审批：" + strings.Join(secretPaths, ", "),
+				ReasonEN: "Secret/credential path needs approval: " + strings.Join(secretPaths, ", ")}
 		}
 		if len(unapprovedOutside) > 0 {
 			lvl := L2
 			reason := "workspace 外路径需审批：" + strings.Join(unapprovedOutside, ", ")
+			reasonEN := "Path outside the workspace needs approval: " + strings.Join(unapprovedOutside, ", ")
 			if approvalActions[action] {
 				lvl = L3
 				reason += "；且 " + action + " 本身需审批"
+				reasonEN += "; and the " + action + " action itself needs approval"
 			}
-			return Decision{Allow: false, NeedApproval: true, Level: lvl, Reason: reason}
+			return Decision{Allow: false, NeedApproval: true, Level: lvl, Reason: reason, ReasonEN: reasonEN}
 		}
 		// Sensitive/overwrite: only a path-bearing whitelist rule
 		// exempts; action-only rules do not.
 		for _, sp := range sensitivePaths {
 			if !p.whitelistedIn(action, sp, workspace, true) {
 				return Decision{Allow: false, NeedApproval: true, Level: L3,
-					Reason: "敏感目标路径需审批（hooks/CI/shell rc/自启动/.git 配置等）：" + sp}
+					Reason:   "敏感目标路径需审批（hooks/CI/shell rc/自启动/.git 配置等）：" + sp,
+					ReasonEN: "Sensitive target path needs approval (hooks/CI/shell rc/autostart/.git config, etc.): " + sp}
 			}
 		}
 		for _, ow := range overwrites {
@@ -768,12 +881,14 @@ func decideWithOutsideExempt(n NodeSpec, p Permissions, workspace string, exempt
 			}
 			if !p.whitelistedIn(action, ow, workspace, true) {
 				return Decision{Allow: false, NeedApproval: true, Level: L2,
-					Reason: "覆盖已有文件需审批：" + ow}
+					Reason:   "覆盖已有文件需审批：" + ow,
+					ReasonEN: "Overwriting an existing file needs approval: " + ow}
 			}
 		}
 		if p.whitelistedIn(action, path, workspace, false) {
 			return Decision{Allow: true, Level: dec.Level,
-				Reason: "白名单始终允许：" + action + " " + path}
+				Reason:   "白名单始终允许：" + action + " " + path,
+				ReasonEN: "Whitelist always allows: " + action + " " + path}
 		}
 		if approvalActions[action] {
 			lvl := dec.Level
@@ -781,7 +896,8 @@ func decideWithOutsideExempt(n NodeSpec, p Permissions, workspace string, exempt
 				lvl = L2
 			}
 			return Decision{Allow: false, NeedApproval: true, Level: lvl,
-				Reason: "审批模式：" + action + " 需要审批"}
+				Reason:   "审批模式：" + action + " 需要审批",
+				ReasonEN: "Approval mode: " + action + " needs approval"}
 		}
 		if dec.Level >= L4 {
 			return dec // destructive stays forbidden in approval mode
@@ -791,7 +907,8 @@ func decideWithOutsideExempt(n NodeSpec, p Permissions, workspace string, exempt
 		if action == "move" || action == "read" || action == "write_file" ||
 			action == "search" || action == "web_read" {
 			return Decision{Allow: true, Level: dec.Level,
-				Reason: "审批模式免批：" + action}
+				Reason:   "审批模式免批：" + action,
+				ReasonEN: "Approval mode, no approval needed: " + action}
 		}
 		return dec
 	}

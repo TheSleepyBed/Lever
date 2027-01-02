@@ -34,8 +34,9 @@ var Roles = task.Roles
 
 // Envelope status vocabulary for adapters.
 const (
-	EnvelopeOK     = task.EnvelopeOK
-	EnvelopeFailed = task.EnvelopeFailed
+	EnvelopeOK      = task.EnvelopeOK
+	EnvelopePartial = task.EnvelopePartial
+	EnvelopeFailed  = task.EnvelopeFailed
 )
 
 // Failed / OK build dispatch envelopes (adapter error shaping).
@@ -166,6 +167,15 @@ func (s *Service) List(statusFilter string, limit int) (map[string]any, *Error) 
 			}
 		}
 	}
+	// List rows carry thought_chars + folded summary only;
+	// the full reasoning text is detail-only (Bug5 audience
+	// split — the list is also polled from the chat view).
+	for _, it := range items {
+		full := asString(it["reasoning"])
+		it["reasoning"] = ""
+		it["thought_chars"] = len([]rune(full))
+		it["thought_summary"] = thoughtSummary(full)
+	}
 	sortTaskCenterItems(items)
 	if len(items) > limit {
 		items = items[:limit]
@@ -193,6 +203,9 @@ type CreateRequest struct {
 	Source         string `json:"source"`
 	TimeoutMs      int    `json:"timeout_ms"`
 	IdempotencyKey string `json:"idempotency_key"`
+	// ConversationID binds the task to its main-agent
+	// conversation (Phase 1 canonical history).
+	ConversationID string `json:"conversation_id,omitempty"`
 }
 
 // Create submits one dispatch task (also the chat task-mode
@@ -216,6 +229,7 @@ func (s *Service) Create(req CreateRequest) (map[string]any, *Error) {
 		Role: req.Role, Title: title, Objective: objective,
 		Context: req.Context, TimeoutMs: req.TimeoutMs,
 		IdempotencyKey: req.IdempotencyKey,
+		ConversationID: req.ConversationID,
 	})
 	if err != nil {
 		return nil, &Error{400, errcode.SubmitFailed, err.Error()}
@@ -224,10 +238,29 @@ func (s *Service) Create(req CreateRequest) (map[string]any, *Error) {
 	return map[string]any{"task": TaskDTO(t, 0), "id": t.ID}, nil
 }
 
-// Get is the task-detail payload; workflow ids resolve here too
-// (the task center lists workflows, so their detail must be
-// reachable the same way).
+// Get is the task-detail payload for the task centre (full
+// thought stream); workflow ids resolve here too (the task
+// center lists workflows, so their detail must be reachable
+// the same way).
 func (s *Service) Get(id string) (map[string]any, *Error) {
+	return s.GetForAudience(id, AudienceFull, false)
+}
+
+// GetForAudience is Get with an audience split (Bug5):
+// AudienceChat strips the sub-agent thought full text down to
+// thought_chars + a folded thought_summary (hideThought, the
+// thinking switch off, drops even those). Any other audience
+// value is the full task-centre payload.
+func (s *Service) GetForAudience(id, audience string, hideThought bool) (map[string]any, *Error) {
+	out, aerr := s.get(id)
+	if aerr != nil || audience != AudienceChat {
+		return out, aerr
+	}
+	scrubThoughtForChat(out, hideThought)
+	return out, nil
+}
+
+func (s *Service) get(id string) (map[string]any, *Error) {
 	if s.Tasks == nil {
 		return nil, unavailableErr("任务服务")
 	}
@@ -289,8 +322,9 @@ func (s *Service) Get(id string) (map[string]any, *Error) {
 	}
 	for k, v := range stream {
 		if len(v) > 120000 {
-			stream[k] = v[len(v)-120000:]
+			v = v[len(v)-120000:]
 		}
+		stream[k] = kernel.RedactSecrets(v)
 	}
 	return map[string]any{
 		"task": dto, "result": env.Normalize(), "events": events,
@@ -300,6 +334,12 @@ func (s *Service) Get(id string) (map[string]any, *Error) {
 		"reasoning": dto["reasoning"], "content": dto["content"],
 		"output": dto["output"], "error": dto["error"],
 		"error_code": dto["error_code"],
+		// Phase 4 structured detail for the task centre.
+		"body": dto["body"], "findings": dto["findings"],
+		"changed_files": dto["changed_files"], "tests": dto["tests"],
+		"unresolved": dto["unresolved"], "errors": dto["errors"],
+		"artifacts": dto["artifacts"], "result_status": dto["result_status"],
+		"outcome": dto["outcome"], "report": dto["report"],
 	}, nil
 }
 
@@ -367,6 +407,7 @@ func (s *Service) Retry(id string) (map[string]any, *Error) {
 	t, err := s.Tasks.Submit(task.SubmitRequest{
 		Role: old.Role, Title: old.Title, Objective: old.Objective,
 		Context: old.Context, ParentID: old.ID, TimeoutMs: old.TimeoutMs,
+		ConversationID: old.ConversationID,
 	})
 	if err != nil {
 		return nil, &Error{400, errcode.SubmitFailed, err.Error()}
@@ -467,3 +508,122 @@ func (s *Service) ResultEnvelope(id string) (Envelope, string, error) {
 
 // CancelTask cancels one dispatch task.
 func (s *Service) CancelTask(id string) error { return s.Tasks.Cancel(id) }
+
+// TaskOutcome reports a dispatch task's terminal state and
+// conclusion summary for the conversation canonical history
+// (Phase 1): the chat service syncs finished tasks back as
+// final_report entries so later discuss/work rounds see the
+// conclusion. terminal=false means still queued/running/
+// waiting — nothing to sync yet.
+func (s *Service) TaskOutcome(id string) (status, summary string, terminal bool, err error) {
+	if s.Tasks == nil {
+		return "", "", false, nil
+	}
+	env, t, err := s.Tasks.Result(id)
+	if err != nil || t == nil {
+		return "", "", false, err
+	}
+	switch t.Status {
+	case "completed", "succeeded", "failed", "cancelled", "unknown":
+		terminal = true
+	}
+	summary = env.Summary
+	if summary == "" {
+		summary = env.NextHint
+	}
+	return t.Status, summary, terminal, nil
+}
+
+// TaskState is TaskOutcome plus the task's error_code, for the
+// conversation phase machine (Phase 2): timeout/cancel outcomes
+// map to different conversation phases than a plain failure.
+// terminal includes unknown (interrupted, resolves via
+// reviewing), matching TaskOutcome.
+func (s *Service) TaskState(id string) (status, summary, errorCode string, terminal bool, err error) {
+	if s.Tasks == nil {
+		return "", "", "", false, nil
+	}
+	env, t, err := s.Tasks.Result(id)
+	if err != nil || t == nil {
+		return "", "", "", false, err
+	}
+	switch t.Status {
+	case "completed", "succeeded", "failed", "cancelled", "unknown":
+		terminal = true
+	}
+	summary = env.Summary
+	if summary == "" {
+		summary = env.NextHint
+	}
+	return t.Status, summary, t.ErrorCode, terminal, nil
+}
+
+// ResultDetail is the Phase 4 structured view of one task's
+// outcome: task-machine status, envelope status, the
+// structured result the main agent reviews, and the task
+// objective to review against.
+type ResultDetail struct {
+	TaskStatus     string
+	EnvelopeStatus string
+	ErrorCode      string
+	Objective      string
+	Title          string
+	Terminal       bool
+	Result         kernel.StructuredResult
+}
+
+// TaskResultDetail returns the structured outcome for the
+// conversation final-report sync and the task centre.
+// Legacy result_json (raw JSON parked in data.content by the
+// pre-Phase-4 executor) is recovered into body/summary here
+// so no consumer ever renders the raw envelope.
+func (s *Service) TaskResultDetail(id string) (ResultDetail, error) {
+	if s.Tasks == nil {
+		return ResultDetail{}, nil
+	}
+	env, t, err := s.Tasks.Result(id)
+	if err != nil || t == nil {
+		return ResultDetail{}, err
+	}
+	d := ResultDetail{
+		TaskStatus: t.Status, EnvelopeStatus: env.Status,
+		ErrorCode: t.ErrorCode, Objective: t.Objective, Title: t.Title,
+		Result: recoverLegacyResult(env),
+	}
+	switch t.Status {
+	case "completed", "succeeded", "failed", "cancelled", "unknown":
+		d.Terminal = true
+	}
+	return d, nil
+}
+
+// recoverLegacyResult lifts a legacy raw-JSON data.content
+// into structured fields when the typed fields are empty.
+func recoverLegacyResult(env Envelope) kernel.StructuredResult {
+	r := env.Structured()
+	if r.Body != "" || len(r.Findings)+len(r.Tests)+len(r.Unresolved) > 0 {
+		return r
+	}
+	for _, key := range []string{"content", "output", "raw"} {
+		text, _ := env.Data[key].(string)
+		if text == "" {
+			continue
+		}
+		if parsed, ok := kernel.LooksLikeResultEnvelope(text); ok {
+			if r.Summary == "" {
+				r.Summary = parsed.Summary
+			}
+			r.Body = parsed.Body
+			r.Findings = parsed.Findings
+			r.ChangedFiles = parsed.ChangedFiles
+			r.Tests = parsed.Tests
+			r.Unresolved = parsed.Unresolved
+			r.Errors = parsed.Errors
+			if len(r.Artifacts) == 0 {
+				r.Artifacts = parsed.Artifacts
+			}
+			return r.Normalize()
+		}
+	}
+	return r
+}

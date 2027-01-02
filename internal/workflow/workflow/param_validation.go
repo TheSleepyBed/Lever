@@ -36,8 +36,11 @@ type ParamProblem struct {
 	Field    string `json:"field,omitempty"`
 	Code     string `json:"code"`
 	Severity string `json:"severity"` // error | warning
-	Message  string `json:"message"`
-	Fix      string `json:"fix"`
+	// Message/Fix are model-facing (English); UserMessage is the
+	// Chinese wording the canvas banner renders.
+	Message     string `json:"message"`
+	UserMessage string `json:"user_message,omitempty"`
+	Fix         string `json:"fix"`
 }
 
 // Blocking reports whether the problem must stop a run.
@@ -68,10 +71,12 @@ type paramValidator struct {
 	out       []ParamProblem
 }
 
-func (v *paramValidator) add(field, code, severity, msg, fix string) {
+// add records one problem: msg is the English model-facing text,
+// userMsg its Chinese banner wording, fix the English repair hint.
+func (v *paramValidator) add(field, code, severity, msg, userMsg, fix string) {
 	v.out = append(v.out, ParamProblem{
 		NodeID: v.node.ID, Field: field, Code: code,
-		Severity: severity, Message: msg, Fix: fix,
+		Severity: severity, Message: msg, UserMessage: userMsg, Fix: fix,
 	})
 }
 
@@ -151,8 +156,9 @@ func (v *paramValidator) check() {
 	// Role enum (config.role from the canvas form).
 	if role := v.str("role"); role != "" && !hasPlaceholder(role) && !Role(role).Valid() {
 		v.add("role", "invalid_enum", "error",
+			fmt.Sprintf("node %s role=%q is not a valid role", n.ID, role),
 			fmt.Sprintf("节点 %s 的 role=%q 不是合法角色", n.ID, role),
-			"role 只能填 researcher/analyst/coder/reviewer/planner/operator/writer")
+			"role must be one of researcher/analyst/coder/reviewer/planner/operator/writer")
 	}
 	switch n.Type {
 	case NodeFile:
@@ -188,8 +194,9 @@ func (v *paramValidator) check() {
 		case "run_command":
 			if v.str("program") == "" {
 				v.add("program", "missing_param_value", "error",
+					"node "+n.ID+" has no program (the program to run)",
 					"节点 "+n.ID+" 没填 program（要运行的程序）",
-					"在节点参数里填 program，如 go / git / python3（须在白名单内）")
+					"set program in the node parameters, e.g. go / git / python3 (must be allowlisted)")
 			} else {
 				v.naturalLanguage("program", v.str("program"))
 			}
@@ -197,7 +204,9 @@ func (v *paramValidator) check() {
 		case "shell":
 			if v.str("script") == "" {
 				v.add("script", "missing_param_value", "error",
-					"节点 "+n.ID+" 没填 script（脚本内容）", "在节点参数里填脚本")
+					"node "+n.ID+" has no script (script content)",
+					"节点 "+n.ID+" 没填 script（脚本内容）",
+					"set the script in the node parameters")
 			}
 			v.pathField("dir", pathInputDir, false)
 		}
@@ -207,8 +216,9 @@ func (v *paramValidator) check() {
 			ext := strings.ToLower(filepath.Ext(p))
 			if ext != ".txt" && ext != ".md" && ext != ".pdf" {
 				v.add("path", "invalid_param_value", "error",
+					fmt.Sprintf("node %s path=%q is not txt/md/pdf; doc_extract cannot extract it", n.ID, p),
 					fmt.Sprintf("节点 %s 的 path=%q 不是 txt/md/pdf，doc_extract 无法提取", n.ID, p),
-					"换成 .txt / .md / .pdf 文件路径")
+					"use a .txt / .md / .pdf file path")
 			}
 		}
 	case NodeMemory:
@@ -231,22 +241,26 @@ func (v *paramValidator) check() {
 		}
 		if len(urls) == 0 {
 			v.add("url", "missing_param_value", "error",
-				"节点 "+n.ID+" 没填 url（要抓取的网址）", "在节点参数里填 https:// 开头的 URL")
+				"node "+n.ID+" has no url (the URL to fetch)",
+				"节点 "+n.ID+" 没填 url（要抓取的网址）",
+				"set a URL starting with https:// in the node parameters")
 		}
 		for _, u := range urls {
 			v.urlValue("url", u)
 		}
 		if len(urls) > 3 {
 			v.add("urls", "invalid_param_value", "warning",
+				fmt.Sprintf("node %s has %d URLs; fetch fetches at most the first 3", n.ID, len(urls)),
 				fmt.Sprintf("节点 %s 填了 %d 个 URL，fetch 最多抓前 3 个", n.ID, len(urls)),
-				"删到 3 个以内，或拆成多个 fetch 节点")
+				"cut to 3 or fewer, or split into several fetch nodes")
 		}
 	case NodeHTTP:
 		if m := strings.ToUpper(v.str("method")); m != "" && !hasPlaceholder(m) {
 			if !containsStr(FieldOptions(NodeHTTP, "method"), m) {
 				v.add("method", "invalid_enum", "error",
+					fmt.Sprintf("node %s method=%q is not a valid HTTP method", n.ID, m),
 					fmt.Sprintf("节点 %s 的 method=%q 不是合法 HTTP 方法", n.ID, m),
-					"method 只能填 GET/POST/PUT/PATCH/DELETE/HEAD")
+					"method must be one of GET/POST/PUT/PATCH/DELETE/HEAD")
 			}
 		}
 		v.urlField("url", true)
@@ -263,8 +277,9 @@ func (v *paramValidator) check() {
 			if action != "" && !hasPlaceholder(action) {
 				if !containsStr(FieldOptions(NodeBrowser, "action"), action) {
 					v.add("action", "invalid_enum", "error",
+						fmt.Sprintf("node %s action=%q is not a valid browser action", n.ID, action),
 						fmt.Sprintf("节点 %s 的 action=%q 不是合法浏览器动作", n.ID, action),
-						"action 只能填 navigate/snapshot/click/type/press/scroll/wait/screenshot/source/mouse/screenshot_grid")
+						"action must be one of navigate/snapshot/click/type/press/scroll/wait/screenshot/source/mouse/screenshot_grid")
 				}
 			}
 			if args, ok := v.value("args"); ok {
@@ -293,8 +308,9 @@ func (v *paramValidator) check() {
 			if cron := v.str("cron"); cron != "" && !hasPlaceholder(cron) &&
 				len(strings.Fields(cron)) != 5 {
 				v.add("cron", "invalid_param_value", "error",
+					fmt.Sprintf("node %s cron=%q is not a 5-field expression", n.ID, cron),
 					fmt.Sprintf("节点 %s 的 cron=%q 不是 5 段表达式", n.ID, cron),
-					"cron 填 5 段，如 0 9 * * *（每天 9 点）")
+					"cron takes 5 fields, e.g. 0 9 * * * (daily at 9:00)")
 			}
 		}
 	case NodeLoop:
@@ -338,16 +354,18 @@ func (v *paramValidator) conditionOp() {
 	}
 	if !containsStr(FieldOptions(NodeCondition, "op"), op) {
 		v.add("op", "invalid_enum", "error",
+			fmt.Sprintf("node %s condition operator op=%q is invalid", v.node.ID, op),
 			fmt.Sprintf("节点 %s 的条件运算符 op=%q 不合法", v.node.ID, op),
-			"op 只能填 contains/not_contains/equals/gt/lt/gte/lte/status_ok")
+			"op must be one of contains/not_contains/equals/gt/lt/gte/lte/status_ok")
 		return
 	}
 	if op == "gt" || op == "lt" || op == "gte" || op == "lte" {
 		if arg := v.str("arg"); arg != "" && !hasPlaceholder(arg) {
 			if _, err := strconv.ParseFloat(arg, 64); err != nil {
 				v.add("arg", "invalid_param_value", "error",
+					fmt.Sprintf("node %s is a numeric condition (%s) but arg=%q is not a number", v.node.ID, op, arg),
 					fmt.Sprintf("节点 %s 是数值条件（%s），但 arg=%q 不是数字", v.node.ID, op, arg),
-					"arg 填数字，如 100")
+					"arg takes a number, e.g. 100")
 			}
 		}
 	}
@@ -364,8 +382,9 @@ func (v *paramValidator) enumField(field string, allowed ...string) {
 		}
 	}
 	v.add(field, "invalid_enum", "error",
+		fmt.Sprintf("node %s %s=%q is not among the allowed values", v.node.ID, field, val),
 		fmt.Sprintf("节点 %s 的 %s=%q 不在可选值内", v.node.ID, field, val),
-		field+" 只能填："+strings.Join(allowed, " / "))
+		field+" must be one of: "+strings.Join(allowed, " / "))
 }
 
 // numField checks a numeric parameter: present-but-non-numeric and
@@ -404,8 +423,9 @@ func (v *paramValidator) numValue(field string, val any, min, max float64) {
 		f, err := strconv.ParseFloat(s, 64)
 		if err != nil {
 			v.add(field, "invalid_param_value", "error",
+				fmt.Sprintf("node %s %s=%q is not a number", v.node.ID, field, s),
 				fmt.Sprintf("节点 %s 的 %s=%q 不是数字", v.node.ID, field, s),
-				field+" 填数字")
+				field+" takes a number")
 			return
 		}
 		val = f
@@ -413,7 +433,9 @@ func (v *paramValidator) numValue(field string, val any, min, max float64) {
 	f, ok := toFloat(val)
 	if !ok {
 		v.add(field, "invalid_param_value", "error",
-			fmt.Sprintf("节点 %s 的 %s 不是数字", v.node.ID, field), field+" 填数字")
+			fmt.Sprintf("node %s %s is not a number", v.node.ID, field),
+			fmt.Sprintf("节点 %s 的 %s 不是数字", v.node.ID, field),
+			field+" takes a number")
 		return
 	}
 	if f < min || (max > 0 && f > max) {
@@ -422,8 +444,9 @@ func (v *paramValidator) numValue(field string, val any, min, max float64) {
 			rng = fmt.Sprintf("[%g, %g]", min, max)
 		}
 		v.add(field, "invalid_param_value", "error",
+			fmt.Sprintf("node %s %s=%g is out of range %s", v.node.ID, field, f, rng),
 			fmt.Sprintf("节点 %s 的 %s=%g 超出范围 %s", v.node.ID, field, f, rng),
-			field+" 改到范围 "+rng+" 内")
+			"bring "+field+" into range "+rng)
 	}
 }
 
@@ -475,8 +498,9 @@ func (v *paramValidator) urlField(field string, required bool) {
 	if u == "" {
 		if required {
 			v.add(field, "missing_param_value", "error",
+				"node "+v.node.ID+" has no "+field+" (URL)",
 				"节点 "+v.node.ID+" 没填 "+field+"（网址）",
-				"在节点参数里填 https:// 开头的 URL")
+				"set a URL starting with https:// in the node parameters")
 		}
 		return
 	}
@@ -492,8 +516,9 @@ func (v *paramValidator) urlValue(field, u string) {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
 		parsed.Host == "" || strings.ContainsAny(u, " \t\r\n") {
 		v.add(field, "invalid_url", "error",
+			fmt.Sprintf("node %s %s=%q is not a valid http(s) URL", v.node.ID, field, u),
 			fmt.Sprintf("节点 %s 的 %s=%q 不是合法 http(s) URL", v.node.ID, field, u),
-			field+" 填完整网址，如 https://example.com/page（不要填自然语言描述）")
+			field+" takes a full URL, e.g. https://example.com/page (not a natural-language description)")
 	}
 }
 
@@ -518,8 +543,9 @@ func (v *paramValidator) pathValue(field, p string, kind pathKind, required bool
 	if p == "" {
 		if required {
 			v.add(field, "missing_param_value", "error",
+				"node "+v.node.ID+" has no "+field+" (path)",
 				"节点 "+v.node.ID+" 没填 "+field+"（路径）",
-				"在节点参数里填路径，如 docs/report.md（工作区相对路径）")
+				"set a path in the node parameters, e.g. docs/report.md (workspace-relative)")
 		}
 		return
 	}
@@ -531,7 +557,9 @@ func (v *paramValidator) pathValue(field, p string, kind pathKind, required bool
 	}
 	if strings.ContainsRune(p, '\x00') {
 		v.add(field, "invalid_path", "error",
-			"节点 "+v.node.ID+" 的 "+field+" 含非法字符", field+" 填真实文件路径")
+			"node "+v.node.ID+" "+field+" contains illegal characters",
+			"节点 "+v.node.ID+" 的 "+field+" 含非法字符",
+			field+" takes a real file path")
 		return
 	}
 	// Windows-invalid filename characters (drive colon allowed).
@@ -541,8 +569,9 @@ func (v *paramValidator) pathValue(field, p string, kind pathKind, required bool
 	}
 	if strings.ContainsAny(rest, `<>:"|?*`) {
 		v.add(field, "invalid_path", "error",
+			fmt.Sprintf("node %s %s=%q contains illegal path characters < > : \" | ? *", v.node.ID, field, p),
 			fmt.Sprintf("节点 %s 的 %s=%q 含路径非法字符 < > : \" | ? *", v.node.ID, field, p),
-			field+" 填真实文件路径，不要填描述文字")
+			field+" takes a real file path, not descriptive text")
 		return
 	}
 	if v.workspace == "" || kind == pathAny {
@@ -557,19 +586,22 @@ func (v *paramValidator) pathValue(field, p string, kind pathKind, required bool
 		st, err := os.Stat(abs)
 		if err != nil {
 			v.add(field, "path_not_found", "error",
+				fmt.Sprintf("node %s %s=%q does not exist (resolved to %s)", v.node.ID, field, p, abs),
 				fmt.Sprintf("节点 %s 的 %s=%q 不存在（解析为 %s）", v.node.ID, field, p, abs),
-				"改成已存在的路径（相对路径以工作区为根），或先用上游节点生成它")
+				"use an existing path (relative paths root at the workspace), or generate it with an upstream node first")
 			return
 		}
 		if kind == pathInputDir && !st.IsDir() {
 			v.add(field, "path_not_found", "error",
+				fmt.Sprintf("node %s %s=%q is a file, not a directory", v.node.ID, field, p),
 				fmt.Sprintf("节点 %s 的 %s=%q 是文件不是目录", v.node.ID, field, p),
-				field+" 填目录路径")
+				field+" takes a directory path")
 		}
 		if kind == pathInputFile && st.IsDir() {
 			v.add(field, "path_not_found", "error",
+				fmt.Sprintf("node %s %s=%q is a directory, not a file", v.node.ID, field, p),
 				fmt.Sprintf("节点 %s 的 %s=%q 是目录不是文件", v.node.ID, field, p),
-				field+" 填文件路径")
+				field+" takes a file path")
 		}
 	case pathOutput:
 		parent := filepath.Dir(abs)
@@ -577,18 +609,21 @@ func (v *paramValidator) pathValue(field, p string, kind pathKind, required bool
 			// file_write/move/copy MkdirAll the parent, so this
 			// is a heads-up, not a blocker.
 			v.add(field, "path_parent_missing", "warning",
+				fmt.Sprintf("node %s %s=%q parent directory does not exist; it will be created at run time", v.node.ID, field, p),
 				fmt.Sprintf("节点 %s 的 %s=%q 父目录不存在，运行时会自动创建", v.node.ID, field, p),
-				"确认路径没填错；不需要预先建目录")
+				"check the path is right; no need to create the directory first")
 		} else if !st.IsDir() {
 			v.add(field, "invalid_path", "error",
+				fmt.Sprintf("node %s %s=%q parent path is not a directory; cannot write", v.node.ID, field, p),
 				fmt.Sprintf("节点 %s 的 %s=%q 父路径不是目录，无法写入", v.node.ID, field, p),
-				"改目标路径，父路径须是目录")
+				"change the target path; the parent must be a directory")
 		}
 		if _, err := os.Stat(abs); err == nil {
 			if ow, _ := v.value("overwrite"); ow != true {
 				v.add(field, "path_exists", "warning",
+					fmt.Sprintf("node %s %s=%q already exists and overwrite is off; the run will fail", v.node.ID, field, p),
 					fmt.Sprintf("节点 %s 的 %s=%q 已存在且未开 overwrite，运行时会失败", v.node.ID, field, p),
-					"打开 overwrite，或换一个目标路径")
+					"enable overwrite, or pick another target path")
 			}
 		}
 	}
@@ -637,8 +672,9 @@ var naturalMarkers = []string{
 func (v *paramValidator) naturalLanguage(field, p string) bool {
 	hard := func() bool {
 		v.add(field, "path_looks_like_sentence", "error",
+			fmt.Sprintf("node %s %s=%q looks like a natural-language description, not a path", v.node.ID, field, p),
 			fmt.Sprintf("节点 %s 的 %s=%q 看起来是自然语言描述，不是路径", v.node.ID, field, p),
-			field+" 只填路径本身，如 docs/report.md；要做的事写到 objective/目标里")
+			field+" takes only the path itself, e.g. docs/report.md; put the task in objective/goal")
 		return true
 	}
 	if strings.ContainsAny(p, "\r\n") || strings.ContainsAny(p, "。！？；") {
@@ -674,12 +710,14 @@ func (v *paramValidator) naturalLanguage(field, p string) bool {
 	}
 	if len(words) >= 2 && cjk >= 4 && !strings.ContainsAny(p, `/\`) {
 		v.add(field, "path_looks_like_sentence", "warning",
+			fmt.Sprintf("node %s %s=%q looks like a sentence rather than a path; please confirm", v.node.ID, field, p),
 			fmt.Sprintf("节点 %s 的 %s=%q 像一句话而不是路径，请确认", v.node.ID, field, p),
-			"如果是文件名可忽略；否则改成真实路径")
+			"ignore if it is a real file name; otherwise use a real path")
 	} else if cjk > 16 && !strings.ContainsAny(p, `/\.`) {
 		v.add(field, "path_looks_like_sentence", "warning",
+			fmt.Sprintf("node %s %s=%q is a long Chinese string with no extension/separator; confirm it is a path", v.node.ID, field, p),
 			fmt.Sprintf("节点 %s 的 %s=%q 是长中文串且无扩展名/分隔符，请确认是路径", v.node.ID, field, p),
-			"如果是文件名可忽略；否则改成真实路径")
+			"ignore if it is a real file name; otherwise use a real path")
 	}
 	return false
 }

@@ -203,6 +203,11 @@ func openCore(cfg *config.Config, dataDir, workspaceDir string, log obs.Logger, 
 	executor := &scheduler.ACPExecutor{
 		Client: dsh.New(client, nil), WorkspaceDir: workspaceDir,
 		AutoMaxLevel: cfg.Approval.AutoMaxLevel,
+		// Per-task owner injection (stage-1): LEVER_TASK_ID env
+		// + identity file, cleared when the task ends.
+		TaskIdentity: func(taskID string) func() {
+			return injectTaskIdentity(dataDir, taskID, log)
+		},
 		// Sub-agent stream -> durable task events for the task
 		// centre live output box (coalesced upstream).
 		StreamSink: func(taskID, kind, text string) {
@@ -274,6 +279,41 @@ func openCore(cfg *config.Config, dataDir, workspaceDir string, log obs.Logger, 
 	core.Runtime = adapter
 	executor.Client = adapter
 	return core, nil
+}
+
+// injectTaskIdentity publishes the dispatched task's identity
+// for the collaboration MCP: LEVER_TASK_ID/LEVER_COLLAB_DEPTH in
+// this process's environment (inherited by any MCP process dsh
+// (re)spawns during the task, via the profile envAllowlist) and
+// the identity file the resident MCP re-reads per browser call
+// (env alone cannot reach an already-running process). The
+// returned cleanup restores the previous environment and clears
+// the file, so consecutive sub-agents get distinct browser
+// owners and the main agent between tasks keeps its own.
+func injectTaskIdentity(dataDir, taskID string, log obs.Logger) func() {
+	prevTask, hadTask := env.Lookup(env.LeverTaskID)
+	prevDepth, hadDepth := env.Lookup(env.LeverCollabDepth)
+	_ = os.Setenv(env.LeverTaskID, taskID)
+	_ = os.Setenv(env.LeverCollabDepth, "1")
+	if err := env.WriteAgentIdentity(dataDir, env.AgentIdentity{
+		TaskID: taskID, AgentID: "sub-agent", Depth: 1,
+	}); err != nil && log != nil {
+		log.Warn("agent_identity_write_failed", "task", taskID, "err", err.Error(),
+			"detail", "browser owner falls back to shared sub-agent identity for this task")
+	}
+	return func() {
+		if hadTask {
+			_ = os.Setenv(env.LeverTaskID, prevTask)
+		} else {
+			_ = os.Unsetenv(env.LeverTaskID)
+		}
+		if hadDepth {
+			_ = os.Setenv(env.LeverCollabDepth, prevDepth)
+		} else {
+			_ = os.Unsetenv(env.LeverCollabDepth)
+		}
+		env.ClearAgentIdentity(dataDir, taskID)
+	}
 }
 
 // absDir makes p absolute+clean ("" is an error: a daemon with

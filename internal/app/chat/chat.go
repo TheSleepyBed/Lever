@@ -25,8 +25,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
+	"lever/internal/agent/conversation"
+	"lever/internal/app/recipes"
 	apptasks "lever/internal/app/tasks"
 	"lever/internal/infrastructure/errcode"
 	"lever/internal/model/gateway"
@@ -81,6 +84,14 @@ type Request struct {
 	// lost response reuses the key and returns the existing task
 	// instead of creating a duplicate.
 	IdempotencyKey string `json:"idempotency_key"`
+	// ConversationID binds the request to the canonical
+	// conversation history (Phase 1). Empty = legacy stateless
+	// behaviour (request messages replayed / current text
+	// only). Discuss and work mode share the same id.
+	ConversationID string `json:"conversation_id"`
+	// ClientMessageID is the frontend's stable id for this
+	// user message; canonical appends dedup on it.
+	ClientMessageID string `json:"client_message_id"`
 }
 
 // IsTaskMode reports whether the request dispatches a task.
@@ -115,6 +126,24 @@ type Service struct {
 	WorkspaceDir    string
 	SystemWorkspace string
 	ContextWindow   int
+	// Conversations is the canonical history store (Phase 1).
+	// Nil = legacy stateless behaviour (partial assemblies);
+	// production compose always wires it.
+	Conversations conversation.Store
+	// Recipes creates (saves) a workflow definition without
+	// running it — the confirm target of a workflow_create
+	// proposal (Phase 3; creating and running stay separate).
+	// Nil = workflow proposals cannot be validated/confirmed.
+	Recipes *recipes.Service
+	// ProposalTTL bounds how long a pending proposal stays
+	// confirmable. Zero takes the default (24h).
+	ProposalTTL time.Duration
+	// liveRounds counts in-process main-agent rounds
+	// (discuss/dispatch) per conversation (Phase 2): restart
+	// recovery only reclaims a thinking/responding/dispatching
+	// phase when no live round in THIS process owns it.
+	phaseMu    sync.Mutex
+	liveRounds map[string]int
 }
 
 // Error carries the exact HTTP status, error code and message
@@ -316,11 +345,33 @@ func trimHistory(turns []Turn) []Turn {
 	return turns
 }
 
-// CreateTask is task mode: the message becomes a workflow task,
-// conclusion returns to the chat via polling. Disposable
-// sub-agent = fresh memory (user hard rule): never inject
-// conversation history.
-func (s *Service) CreateTask(req Request) (map[string]any, *Error) {
+// CreateTask is task (work) mode. With a conversation_id
+// (Phase 3) the main agent first gives a natural-language
+// plan and a structured Execution Proposal — NO task is
+// created and NO sub-agent dispatched until the user
+// confirms the proposal (ConfirmProposal), which dispatches
+// with an independent Task Context Package distilled from
+// the canonical history (never the full transcript —
+// disposable sub-agent = fresh memory, user hard rule).
+// Without a conversation_id there is no conversation to
+// bind a proposal to, so the legacy direct-dispatch
+// behaviour is preserved for stateless API clients.
+func (s *Service) CreateTask(ctx context.Context, req Request) (map[string]any, *Error) {
+	return s.ProposeTask(ctx, req, nil)
+}
+
+// ProposeTask is CreateTask with streaming events for the
+// main-agent proposal round.
+func (s *Service) ProposeTask(ctx context.Context, req Request, emit func(map[string]any)) (map[string]any, *Error) {
+	if emit == nil {
+		emit = func(map[string]any) {}
+	}
+	if req.ConversationID != "" {
+		if s.Conversations == nil {
+			return nil, s.conversationsUnavailable()
+		}
+		return s.mainRound(ctx, req, emit, conversation.ModeWork)
+	}
 	objective := firstNonEmpty(req.Objective, req.Text, lastUserText(req.Messages))
 	if strings.TrimSpace(objective) == "" && len(req.Attachments) == 0 {
 		return nil, &Error{400, errcode.BadRequest, "objective 不能为空"}
@@ -360,6 +411,12 @@ func (s *Service) CreateTask(req Request) (map[string]any, *Error) {
 func (s *Service) Discuss(ctx context.Context, req Request, emit func(map[string]any)) (map[string]any, *Error) {
 	if emit == nil {
 		emit = func(map[string]any) {}
+	}
+	if req.ConversationID != "" {
+		if s.Conversations == nil {
+			return nil, s.conversationsUnavailable()
+		}
+		return s.mainRound(ctx, req, emit, conversation.ModeDiscuss)
 	}
 	if s.Gateway == nil {
 		return nil, &Error{503, errcode.ProviderUnavailable, "模型客户端未就绪"}
@@ -488,25 +545,10 @@ func (s *Service) Discuss(ctx context.Context, req Request, emit func(map[string
 	// Context overflow is recoverable: halve the history (keeping
 	// the current user turn) and retry, at most twice, instead of
 	// surfacing a hard model error.
+	filter := newStreamContentFilter()
 	convOpts := provider.ConvOptions{Thinking: thinking,
 		OnEvent: func(ev provider.ConvEvent) {
-			out := map[string]any{"type": ev.Type, "phase": ev.Phase,
-				"reasoning_chars": ev.ReasoningChars, "text_chars": ev.TextChars}
-			if ev.ToolName != "" {
-				out["tool_name"] = ev.ToolName
-			}
-			if ev.Attempt > 0 {
-				out["attempt"] = ev.Attempt
-			}
-			if ev.Message != "" {
-				out["message"] = ev.Message
-			}
-			// Deep-think off: never stream reasoning text to the
-			// UI (activity counts still show the model is working).
-			if ev.Delta != "" && !(thinking == "off" && ev.Type == "reasoning_delta") {
-				out["delta"] = ev.Delta
-			}
-			emit(out)
+			emitStreamEvent(emit, ev, thinking, filter)
 		}}
 	res, err := s.Gateway.ChatConversationLeased(ctx, "chat", system, msgs, convOpts)
 	for halvings := 0; err != nil && provider.IsContextTooLong(err) && halvings < 2; halvings++ {
@@ -524,8 +566,12 @@ func (s *Service) Discuss(ctx context.Context, req Request, emit func(map[string
 		return nil, &Error{502, errcode.ModelError, err.Error()}
 	}
 	s.inc("chat_discuss_total", map[string]string{"thinking": thinking})
+	reply, _ := sanitizeMainReply(res.Text, res.Reasoning)
+	// No reasoning in the final payload; it streamed separately
+	// as reasoning_delta to the thinking box.
 	return map[string]any{
-		"mode": "discuss", "reply": res.Text, "reasoning": res.Reasoning,
+		"kind": "final_result",
+		"mode": "discuss", "reply": reply,
 		"thinking": thinking, "model": s.Gateway.Settings().Model,
 		"search_note": searchNote,
 		"usage": map[string]any{

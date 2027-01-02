@@ -12,6 +12,7 @@ import (
 	"lever/internal/agent/runtime"
 	"lever/internal/infrastructure/errcode"
 	"lever/internal/infrastructure/storage"
+	"lever/internal/kernel"
 	"lever/internal/observability/obs"
 	"lever/internal/task/task"
 	"lever/prompt"
@@ -39,6 +40,11 @@ type ACPExecutor struct {
 	// DirectChatStream is DirectChat with a live stream sink
 	// (kind message|thought|tool). Preferred when set.
 	DirectChatStream func(ctx context.Context, system, user string, sink func(kind, text string)) (string, error)
+	// DirectChatResponse is the layered direct fallback
+	// (Phase 4): content/reasoning/tool calls/metadata stay
+	// separate. Preferred over DirectChatStream when set;
+	// the stream sink still receives kind-tagged deltas.
+	DirectChatResponse func(ctx context.Context, system, user string, sink func(kind, text string)) (kernel.ModelResponse, error)
 	// StreamSink receives coalesced sub-agent stream output for
 	// the task centre (kind message|thought|tool). Wired by the
 	// daemon to durable task events; nil disables recording.
@@ -52,6 +58,13 @@ type ACPExecutor struct {
 	// intercept dsh's own HTTP calls, so the executor reports
 	// holder+duration after a dsh run. Nil disables.
 	OnExternalModelUse func(holder string, dur time.Duration)
+	// TaskIdentity, when set, is called with the task id just
+	// before the sub-agent session runs and returns a cleanup
+	// func invoked when the task finishes. The daemon uses it
+	// to inject the per-task owner identity (LEVER_TASK_ID env
+	// + identity file) so consecutive sub-agents never share a
+	// browser session/page/cookie owner. Nil disables.
+	TaskIdentity func(taskID string) func()
 	// Observe, when set, receives one obs.Record per agent
 	// session attempt (ADR-0010): session id, usage tokens,
 	// duration, error code, correlated by ctx's task trace.
@@ -82,33 +95,63 @@ func (e *ACPExecutor) LastUsageJSON() string {
 	return e.lastUsage
 }
 
-// attachSubAgentData records what the sub-agent actually produced
-// on the envelope Data so task detail can show reasoning/content/
-// output and the failure cause, instead of only a truncated
-// summary. Existing Data keys from the model envelope win.
-func attachSubAgentData(env task.Envelope, text, reasoning string) task.Envelope {
+// attachSubAgentData records what the sub-agent produced on
+// the envelope, layered (Phase 4): the readable body/summary
+// are the content, reasoning is its own field, tool activity
+// is names only, and the raw model text is a capped,
+// redacted diagnostic record — never the content. (The
+// pre-Phase-4 version wrote the raw JSON envelope into
+// data.content/output, which is how internal JSON reached
+// the chat window.) Existing Data keys from the model
+// envelope win, except content/output which are always
+// rewritten to readable text.
+func attachSubAgentData(env task.Envelope, resp kernel.ModelResponse) task.Envelope {
 	if env.Data == nil {
 		env.Data = map[string]any{}
 	}
+	readable := env.Body
+	if readable == "" {
+		readable = env.Summary
+	}
+	env.Data["content"] = truncate(kernel.RedactSecrets(readable), 60000)
+	env.Data["output"] = truncate(kernel.RedactSecrets(readable), 60000)
 	set := func(k, v string) {
 		if v == "" {
 			return
 		}
 		if _, ok := env.Data[k]; !ok {
-			env.Data[k] = truncate(v, 60000)
+			env.Data[k] = truncate(kernel.RedactSecrets(v), 60000)
 		}
 	}
-	set("content", text)
-	set("output", text)
-	set("raw", text)
-	set("reasoning", reasoning)
+	set("raw", resp.Raw)
+	if resp.Raw == "" {
+		set("raw", resp.Content)
+	}
+	set("reasoning", resp.Reasoning)
+	if len(resp.ToolCalls) > 0 {
+		names := make([]string, 0, len(resp.ToolCalls))
+		for _, tc := range resp.ToolCalls {
+			if tc.Name != "" {
+				names = append(names, tc.Name)
+			}
+		}
+		if len(names) > 0 {
+			if _, ok := env.Data["tool_calls"]; !ok {
+				env.Data["tool_calls"] = names
+			}
+		}
+	}
+	if resp.Metadata.Degraded {
+		env.Data["degraded"] = true
+		set("degrade_note", resp.Metadata.DegradeNote)
+	}
 	if env.Status == task.EnvelopeFailed {
 		if _, ok := env.Data["error_code"]; !ok {
 			env.Data["error_code"] = errcode.SubagentFailed
 		}
 		set("error", env.Summary)
 	}
-	return env
+	return env.Normalize()
 }
 
 func failedWithCode(code, summary, hint string) task.Envelope {
@@ -153,7 +196,9 @@ func (c *streamCoalescer) flushLocked() {
 	if c.buf.Len() == 0 {
 		return
 	}
-	c.sink(c.kind, c.buf.String())
+	// Redact at the durable-event boundary: streamed text
+	// lands in task events the task centre renders.
+	c.sink(c.kind, kernel.RedactSecrets(c.buf.String()))
 	c.buf.Reset()
 	c.last = time.Now()
 }
@@ -192,6 +237,16 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 	if e.OnExternalModelUse != nil {
 		start := time.Now()
 		defer func() { e.OnExternalModelUse(t.ID, time.Since(start)) }()
+	}
+	// Per-task owner identity for the whole dispatch (including
+	// the one read-only retry: same task, same owner). Cleared
+	// on return so the next task — and the main agent between
+	// tasks — never inherit this task's browser owner.
+	if e.TaskIdentity != nil {
+		done := e.TaskIdentity(t.ID)
+		if done != nil {
+			defer done()
+		}
 	}
 	prompt := buildSubAgentPrompt(t, preset, e.WorkspaceDir)
 	stream := e.coalescerFor(t.ID)
@@ -232,7 +287,7 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 				e.mu.Unlock()
 			}
 			if strings.TrimSpace(res.Text) != "" {
-				return attachSubAgentData(ParseSubAgentEnvelope(res.Text), res.Text, res.Reasoning), nil
+				return attachSubAgentData(ParseSubAgentResponse(res.Response()), res.Response()), nil
 			}
 		}
 		if ctx.Err() != nil {
@@ -262,14 +317,14 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 			if res != nil {
 				reasoning = res.Reasoning
 			}
-			note := "空回复，未自动重试（写角色副作用不确定）"
+			note := "empty reply, not auto-retried (write-role side effects are uncertain)"
 			if readOnlyRole(preset) {
-				note = "空回复，已重试一次"
+				note = "empty reply, already retried once"
 			}
 			env := failedWithCode(errcode.SubagentNoOutput,
-				"子 Agent 已启动但无输出（"+note+"）",
-				"人工核对副作用后可缩小任务重新派发；检查模型是否把预算耗在思考上")
-			return attachSubAgentData(env, "", reasoning), nil
+				"The sub-agent started but produced no output ("+note+")",
+				"Check side effects manually, then re-dispatch a smaller task; check whether the model spent its budget on thinking")
+			return attachSubAgentData(env, kernel.ModelResponse{Reasoning: reasoning}), nil
 		}
 		// Structured ACP errors become failed envelopes with an
 		// actionable hint, not crashes.
@@ -278,18 +333,18 @@ func (e *ACPExecutor) Execute(ctx context.Context, t *storage.Task, preset task.
 		if errors.As(err, &ae) {
 			switch ae.Code {
 			case errcode.RuntimeNotFound:
-				hint = "安装 @deepseek-ai/dsh@0.3.0-rc.5 或在配置中设置 dsh.path"
+				hint = "Install @deepseek-ai/dsh@0.3.0-rc.5 or set dsh.path in the config"
 			case errcode.RuntimeExit:
-				hint = "查看诊断日志中的 dsh stderr"
+				hint = "Check the dsh stderr in the diagnostics log"
 			case errcode.InvalidCwd:
-				hint = "检查 config.toml 的 workspace_dir 是否存在且可写（相对路径会按启动目录解析为绝对路径）"
+				hint = "Check that workspace_dir in config.toml exists and is writable (a relative path is resolved against the launch directory)"
 			}
 		}
 		code := errcode.SubagentError
 		if ae != nil && ae.Code != "" {
 			code = ae.Code
 		}
-		env := failedWithCode(code, "子 Agent 执行失败："+truncate(err.Error(), 4000), hint)
+		env := failedWithCode(code, "Sub-agent execution failed: "+truncate(err.Error(), 4000), hint)
 		return env, nil
 	}
 }
@@ -342,35 +397,42 @@ func isTransientACPError(err error) bool {
 func (e *ACPExecutor) executeDirect(ctx context.Context, t *storage.Task, preset task.RolePreset) (task.Envelope, error) {
 	stream := e.coalescerFor(t.ID)
 	defer stream.close()
-	if e.DirectChat == nil && e.DirectChatStream == nil {
+	if e.DirectChat == nil && e.DirectChatStream == nil && e.DirectChatResponse == nil {
 		return failedWithCode(errcode.SubagentNotStarted,
-			"子 Agent 未启动：dsh 未找到且模型直连未配置",
-			"在设置页填模型 API（base_url/model_name），或在环境检测页填 dsh 路径/下载 dsh"), nil
+			"Sub-agent did not start: dsh not found and direct model access is not configured",
+			"Fill in the model API on the settings page (base_url/model_name), or set the dsh path / download dsh on the environment page"), nil
 	}
 	system := preset.SystemPrompt + "\n\n" + prompt.Get("subagent-direct.md")
 	user := subAgentUserText(t, e.WorkspaceDir)
-	var raw string
+	var resp kernel.ModelResponse
 	var err error
-	if e.DirectChatStream != nil {
-		var sink func(kind, text string)
-		if stream != nil {
-			sink = stream.add
-		}
+	var sink func(kind, text string)
+	if stream != nil {
+		sink = stream.add
+	}
+	switch {
+	case e.DirectChatResponse != nil:
+		resp, err = e.DirectChatResponse(ctx, system, user, sink)
+	case e.DirectChatStream != nil:
+		var raw string
 		raw, err = e.DirectChatStream(ctx, system, user, sink)
-	} else {
+		resp = kernel.ModelResponse{Content: raw, Raw: raw}
+	default:
+		var raw string
 		raw, err = e.DirectChat(ctx, system, user)
+		resp = kernel.ModelResponse{Content: raw, Raw: raw}
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return task.Envelope{}, ctx.Err()
 		}
 		return failedWithCode(errcode.ProviderError,
-			"模型直连调用失败："+truncate(err.Error(), 4000),
-			"检查设置页模型 API 与本地模型/隧道是否开启"), nil
+			"Direct model call failed: "+truncate(err.Error(), 4000),
+			"Check the model API on the settings page and whether the local model/tunnel is up"), nil
 	}
-	env := attachSubAgentData(ParseSubAgentEnvelope(raw), raw, "")
-	if env.Status == task.EnvelopeOK {
-		env.NextHint = strings.TrimSpace("降级直连模式（dsh 未就绪，无工具）；装好/填好 dsh 路径后自动切回子 agent。" + env.NextHint)
+	env := attachSubAgentData(ParseSubAgentResponse(resp), resp)
+	if env.Status == task.EnvelopeOK || env.Status == task.EnvelopePartial {
+		env.NextHint = strings.TrimSpace("Degraded direct mode (dsh not ready, no tools); once dsh is installed/configured it switches back to sub-agents automatically. " + env.NextHint)
 	}
 	return env, nil
 }
@@ -397,43 +459,91 @@ func contextBlock(t *storage.Task) string {
 // the system turn there).
 func subAgentUserText(t *storage.Task, workspace string) string {
 	user := "Workspace absolute path: " + workspace + "\nAlways use absolute paths for files; do not guess the root of a relative path.\n\nTask objective:\n" + t.Objective + contextBlock(t)
-	user += "\nWhen done, output only one JSON object as the final reply and no other text: " +
-		`{"status":"ok|failed|needs_approval","summary":"one-sentence summary","artifacts":[],"next_hint":""}`
+	user += "\n" + resultProtocolPrompt
 	return user
 }
 
-// ParseSubAgentEnvelope extracts the envelope JSON from sub-agent
-// output (tolerant: fenced or embedded JSON). Unparseable output
-// becomes a failed envelope carrying a truncated excerpt — never
-// a fabricated success.
+// resultProtocolPrompt is the sub-agent result contract
+// (Phase 4), shared by the ACP template (prompt/
+// subagent-task.md carries the same text) and the direct
+// fallback. English instructions; the report itself follows
+// the objective's language.
+const resultProtocolPrompt = "Finally, output only one JSON object as the final reply and no other text: " +
+	`{"status":"ok|partial|failed|needs_approval","summary":"one-sentence summary","body":"natural-language report","findings":[],"changed_files":[],"tests":[],"unresolved":[],"errors":[],"artifacts":[],"next_hint":""}` + "\n" +
+	"- status: ok only when the objective is fully done; partial when part landed and part did not; failed when it did not land; needs_approval when blocked on the user. Never round partial up to ok.\n" +
+	"- summary/body: concise natural language in the objective's language, conclusion first. Do not paste internal JSON, tool records, or your reasoning into them, and never include secrets, tokens, or passwords.\n" +
+	"- findings: evidence-backed observations with file paths, numbers, or sources. changed_files: exact paths you touched. artifacts: deliverable paths.\n" +
+	"- tests: only tests you actually ran, as \"command — outcome\". If you did not run a test, say so in unresolved; never claim a test passed that you did not run.\n" +
+	"- unresolved: what is left open or unverified. errors: what went wrong, plainly."
+
+// ParseSubAgentEnvelope extracts the structured result from
+// sub-agent output text. Kept for compatibility; new callers
+// pass the layered ModelResponse to ParseSubAgentResponse.
 func ParseSubAgentEnvelope(text string) task.Envelope {
-	trimmed := strings.TrimSpace(text)
-	if start := strings.Index(trimmed, "{"); start >= 0 {
-		if end := strings.LastIndex(trimmed, "}"); end > start {
-			var env task.Envelope
-			if err := json.Unmarshal([]byte(trimmed[start:end+1]), &env); err == nil {
-				if env.Status == task.EnvelopeOK || env.Status == task.EnvelopeFailed ||
-					env.Status == task.EnvelopeNeedsApproval {
-					return env.Normalize()
-				}
-				// JSON envelope with an invented status: fail
-				// closed, never reinterpret as a plain-text success.
-				return failedWithCode(errcode.SubagentBadEnvelope,
-					"子 Agent 返回了无法识别的结果状态："+truncate(env.Status, 40),
-					"可重新派发并要求严格信封格式")
-			}
+	return ParseSubAgentResponse(kernel.ModelResponse{Content: text, Raw: text})
+}
+
+// ParseSubAgentResponse turns one layered model response
+// into the task envelope. Degradation is explicit, never
+// silent: a valid envelope parses into structured fields
+// (surrounding prose becomes the body); plain text becomes
+// the body with a degraded marker for the main-agent
+// review; an invented status fails closed; empty content
+// with only tool calls is a failure with the tool record
+// kept; malformed JSON with a readable summary/body
+// recovers those fields and marks the result degraded.
+func ParseSubAgentResponse(resp kernel.ModelResponse) task.Envelope {
+	resp = *resp.Normalize()
+	text := strings.TrimSpace(resp.Content)
+	if text == "" {
+		env := failedWithCode(errcode.SubagentNoOutput, "Sub-agent produced no output", "Shrink the task and retry")
+		if len(resp.ToolCalls) > 0 {
+			env.Summary = "The sub-agent only made tool calls and gave no conclusion"
+			env.Unresolved = []string{"No conclusion in the body, only a tool-call record"}
 		}
+		return env
 	}
-	if trimmed == "" {
-		return failedWithCode(errcode.SubagentNoOutput, "子 Agent 无输出", "可缩小任务后重试")
+	if r, _, found := kernel.ParseStructuredResult(text); found {
+		env := task.Envelope{
+			Status: r.Status, Summary: r.Summary, Body: r.Body,
+			Findings: r.Findings, ChangedFiles: r.ChangedFiles,
+			Tests: r.Tests, Unresolved: r.Unresolved, Errors: r.Errors,
+			Artifacts: r.Artifacts, NextHint: r.NextHint,
+		}
+		if env.Status == task.EnvelopeFailed && len(r.Errors) > 0 &&
+			strings.Contains(r.Errors[0], "unrecognised result status") {
+			env.Data = map[string]any{"error_code": errcode.SubagentBadEnvelope}
+			env.NextHint = "Re-dispatch and require the strict envelope format"
+		}
+		return env.Normalize()
 	}
-	// Plain-text answer: treat as summary only if it looks like a
-	// completed report (non-trivial length); short fragments fail.
-	summary := truncate(trimmed, 500)
-	env := task.OK(summary)
-	env.Data = map[string]any{"raw": truncate(trimmed, 20000)}
-	env.NextHint = "子 Agent 未返回结构化信封，summary 为原文摘录"
-	return env
+	// No envelope object. If the text looks like a broken
+	// envelope, recover readable fields and mark degraded;
+	// otherwise it is a plain-text report: body as-is,
+	// summary from its first line, degraded marker so the
+	// review does not mistake it for a structured result.
+	if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "```") {
+		if readable, ok := kernel.ExtractReadableText(text); ok {
+			env := task.OK(truncate(readable, 500))
+			env.Body = truncate(readable, 20000)
+			env.Data = map[string]any{"degraded": true,
+				"degrade_note": "Sub-agent result envelope was damaged; readable body text was extracted"}
+			env.NextHint = "The sub-agent did not return an intact structured envelope; the body is recovered text"
+			env.Unresolved = []string{"structured result fields missing (recovered from a damaged envelope)"}
+			return env.Normalize()
+		}
+		env := failedWithCode(errcode.SubagentBadEnvelope,
+			"The sub-agent returned an unparseable result envelope", "Re-dispatch and require the strict envelope format")
+		env.Errors = []string{"Result envelope unparseable and no readable body; see the raw record in the task centre"}
+		return env
+	}
+	env := task.OK(truncate(text, 500))
+	env.Body = truncate(text, 20000)
+	env.Data = map[string]any{"degraded": true,
+		"degrade_note": "Sub-agent returned no structured envelope; the body is the raw text"}
+	env.NextHint = "The sub-agent returned no structured envelope; summary/body are raw-text excerpts"
+	env.Unresolved = []string{"structured result fields missing (plain-text reply)"}
+	return env.Normalize()
 }
 
 func truncate(s string, max int) string {

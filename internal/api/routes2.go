@@ -133,11 +133,16 @@ func (s *Server) browserSvc() *appbrowser.Service {
 }
 
 func writeBrowserErr(w http.ResponseWriter, err *appbrowser.Error) {
-	writeErr(w, err.Status, err.Code, err.Msg)
+	// Structured flags ride along so the MCP/model side can
+	// decide retry vs stop-and-wait without parsing text.
+	writeJSON(w, err.Status, map[string]any{"error": map[string]any{
+		"code": err.Code, "message": err.Msg,
+		"retryable": err.Retryable, "needs_approval": err.NeedsApproval, "needs_kernel": err.NeedsKernel,
+	}})
 }
 
 func (s *Server) handleBrowserStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.browserSvc().Status())
+	writeJSON(w, http.StatusOK, s.browserSvc().StatusFor(s.isAgentRequest(r)))
 }
 
 func (s *Server) handleBrowserNavigate(w http.ResponseWriter, r *http.Request) {
@@ -169,6 +174,24 @@ func (s *Server) handleBrowserSnapshot(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	out, berr := svc.Snapshot(r.Context(), offset, limit)
+	if berr != nil {
+		writeBrowserErr(w, berr)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleBrowserA11y(w http.ResponseWriter, r *http.Request) {
+	svc := s.browserSvc()
+	if !svc.HasManager() {
+		unavailable(w, "浏览器")
+		return
+	}
+	q := r.URL.Query()
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	out, berr := svc.A11y(r.Context(), q.Get("session_id"), offset, limit,
+		q.Get("query"), q.Get("interactive_only") == "1")
 	if berr != nil {
 		writeBrowserErr(w, berr)
 		return
@@ -225,6 +248,33 @@ func (s *Server) handleBrowserStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleBrowserApprovalDecision(approve bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		out, berr := s.browserSvc().DecideApproval(r.PathValue("id"), approve)
+		if berr != nil {
+			writeBrowserErr(w, berr)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+func (s *Server) handleBrowserHandoff(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SessionID string `json:"session_id"`
+		Action    string `json:"action"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	out, berr := s.browserSvc().ControlAction(body.SessionID, body.Action)
+	if berr != nil {
+		writeBrowserErr(w, berr)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleBrowserLog(w http.ResponseWriter, r *http.Request) {
@@ -711,6 +761,26 @@ func (s *Server) handleIssueConfirm(w http.ResponseWriter, r *http.Request) {
 	out, aerr := svc.IssueConfirmToken(s.sessionID(r), body.Action, body.Resource)
 	if aerr != nil {
 		writeAuthErr(w, aerr)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleBrowserProbe(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Kernel     string `json:"kernel"`
+		Executable string `json:"executable"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.browserSvc().ProbeKernel(r.Context(), body.Kernel, body.Executable))
+}
+
+func (s *Server) handleBrowserKernelInstall(w http.ResponseWriter, r *http.Request) {
+	out, berr := s.browserSvc().StartKernelInstall()
+	if berr != nil {
+		writeBrowserErr(w, berr)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)

@@ -257,7 +257,10 @@ type Definition struct {
 }
 
 // ValidationError carries a stable machine-readable code for the API.
-type ValidationError struct{ Code, Msg string }
+// ValidationError: Msg is English (model-facing; the agent
+// registers custom nodes via the API and self-repairs from these
+// errors), UserMsg is the Chinese wording for the UI.
+type ValidationError struct{ Code, Msg, UserMsg string }
 
 func (e *ValidationError) Error() string { return e.Msg }
 
@@ -266,8 +269,11 @@ var (
 	ErrConflict = errors.New("custom node conflict")
 )
 
-func verr(code, format string, args ...any) error {
-	return &ValidationError{Code: code, Msg: fmt.Sprintf(format, args...)}
+// verr builds a ValidationError from paired English/Chinese
+// formats sharing the same args.
+func verr(code, formatEN, formatZH string, args ...any) error {
+	return &ValidationError{Code: code,
+		Msg: fmt.Sprintf(formatEN, args...), UserMsg: fmt.Sprintf(formatZH, args...)}
 }
 
 var (
@@ -410,60 +416,58 @@ func (d *Definition) Validate() error { return d.validateDepth(0) }
 // crafted package cannot recurse validation unboundedly.
 func (d *Definition) validateDepth(depth int) error {
 	if d.ID != "" && !idPattern.MatchString(d.ID) {
-		return verr(errcode.CustomNodeBadID, "id %q 须匹配 %s（小写字母开头）", d.ID, idPattern)
+		return verr(errcode.CustomNodeBadID, "id %q must match %s (starts with a lowercase letter)", "id %q 须匹配 %s（小写字母开头）", d.ID, idPattern)
 	}
 	if d.Name == "" {
-		return verr(errcode.CustomNodeNameRequired, "自定义节点名称不能为空")
+		return verr(errcode.CustomNodeNameRequired, "custom node name must not be empty", "自定义节点名称不能为空")
 	}
 	if utf8.RuneCountInString(d.Name) > MaxNameRunes {
-		return verr(errcode.CustomNodeNameTooLong, "名称超过 %d 字上限", MaxNameRunes)
+		return verr(errcode.CustomNodeNameTooLong, "name exceeds the %d-character limit", "名称超过 %d 字上限", MaxNameRunes)
 	}
 	if utf8.RuneCountInString(d.Description) > MaxDescRunes {
-		return verr(errcode.CustomNodeDescriptionTooLong, "描述超过 %d 字上限", MaxDescRunes)
+		return verr(errcode.CustomNodeDescriptionTooLong, "description exceeds the %d-character limit", "描述超过 %d 字上限", MaxDescRunes)
 	}
 	if d.Color != "" && !colorPattern.MatchString(d.Color) {
-		return verr(errcode.CustomNodeBadColor, "color %q 须为 #rrggbb", d.Color)
+		return verr(errcode.CustomNodeBadColor, "color %q must be #rrggbb", "color %q 须为 #rrggbb", d.Color)
 	}
 	if d.CreatedBy != "" && d.CreatedBy != "user" && d.CreatedBy != "agent" && d.CreatedBy != "import" {
-		return verr(errcode.CustomNodeBadCreatedBy, "created_by 只能是 user、agent 或 import")
+		return verr(errcode.CustomNodeBadCreatedBy, "created_by must be user, agent or import", "created_by 只能是 user、agent 或 import")
 	}
 	if d.Category != "" && !validCategories[d.Category] {
-		return verr(errcode.CustomNodeBadCategory,
-			"category %q 不支持（trigger/reasoning/control/data/execution/storage/custom）", d.Category)
+		return verr(errcode.CustomNodeBadCategory, "category %q is not supported (trigger/reasoning/control/data/execution/storage/custom)", "category %q 不支持（trigger/reasoning/control/data/execution/storage/custom）", d.Category)
 	}
 	if utf8.RuneCountInString(d.Icon) > MaxIconRunes ||
 		strings.ContainsAny(d.Icon, "<>\"'&") || hasControl(d.Icon) {
-		return verr(errcode.CustomNodeBadIcon, "icon 须为 %d 字以内的短字符串（emoji 或图标名）", MaxIconRunes)
+		return verr(errcode.CustomNodeBadIcon, "icon must be a short string within %d characters (emoji or icon name)", "icon 须为 %d 字以内的短字符串（emoji 或图标名）", MaxIconRunes)
 	}
 	if d.TimeoutMs < 0 || d.TimeoutMs > MaxTimeoutMs {
-		return verr(errcode.CustomNodeBadTimeout, "timeout_ms %d 超出范围 [0,%d]", d.TimeoutMs, MaxTimeoutMs)
+		return verr(errcode.CustomNodeBadTimeout, "timeout_ms %d is out of range [0,%d]", "timeout_ms %d 超出范围 [0,%d]", d.TimeoutMs, MaxTimeoutMs)
 	}
 	if d.Retries < 0 || d.Retries > MaxRetries {
-		return verr(errcode.CustomNodeBadRetries, "retries %d 超出范围 [0,%d]", d.Retries, MaxRetries)
+		return verr(errcode.CustomNodeBadRetries, "retries %d is out of range [0,%d]", "retries %d 超出范围 [0,%d]", d.Retries, MaxRetries)
 	}
 	if len(d.Inputs) > MaxInputs {
-		return verr(errcode.CustomNodeTooManyInputs, "输入字段 %d 个超过上限 %d", len(d.Inputs), MaxInputs)
+		return verr(errcode.CustomNodeTooManyInputs, "%d input fields exceed the limit of %d", "输入字段 %d 个超过上限 %d", len(d.Inputs), MaxInputs)
 	}
 	seen := map[string]bool{}
 	for _, f := range d.Inputs {
 		if !fieldPattern.MatchString(f.Name) {
-			return verr(errcode.CustomNodeBadInput, "输入字段名 %q 须匹配 %s", f.Name, fieldPattern)
+			return verr(errcode.CustomNodeBadInput, "input field name %q must match %s", "输入字段名 %q 须匹配 %s", f.Name, fieldPattern)
 		}
 		if reservedInputNames[f.Name] || strings.HasPrefix(f.Name, "_") {
-			return verr(errcode.CustomNodeReservedInput, "输入字段名 %q 是运行时保留名", f.Name)
+			return verr(errcode.CustomNodeReservedInput, "input field name %q is a runtime-reserved name", "输入字段名 %q 是运行时保留名", f.Name)
 		}
 		if seen[f.Name] {
-			return verr(errcode.CustomNodeDuplicateInput, "输入字段 %q 重复", f.Name)
+			return verr(errcode.CustomNodeDuplicateInput, "duplicate input field %q", "输入字段 %q 重复", f.Name)
 		}
 		seen[f.Name] = true
 		switch f.Type {
 		case InputText, InputNumber, InputBoolean, InputJSON:
 		default:
-			return verr(errcode.CustomNodeBadInputType, "输入字段 %q 类型 %q 不支持（text/number/boolean/json）", f.Name, f.Type)
+			return verr(errcode.CustomNodeBadInputType, "input field %q type %q is not supported (text/number/boolean/json)", "输入字段 %q 类型 %q 不支持（text/number/boolean/json）", f.Name, f.Type)
 		}
 		if f.Kind != "" && !validPortKinds[f.Kind] {
-			return verr(errcode.CustomNodeBadInputKind,
-				"输入字段 %q 端口类型 kind %q 不支持（envelope/text/image/file/url/json/code/approval/tool）", f.Name, f.Kind)
+			return verr(errcode.CustomNodeBadInputKind, "input field %q port kind %q is not supported (envelope/text/image/file/url/json/code/approval/tool)", "输入字段 %q 端口类型 kind %q 不支持（envelope/text/image/file/url/json/code/approval/tool）", f.Name, f.Kind)
 		}
 		if f.Default != nil {
 			if _, err := CoerceValue(f, f.Default); err != nil {
@@ -472,28 +476,27 @@ func (d *Definition) validateDepth(depth int) error {
 		}
 	}
 	if len(d.Outputs) == 0 {
-		return verr(errcode.CustomNodeNoOutputs, "至少声明 1 个输出端口（outputs）")
+		return verr(errcode.CustomNodeNoOutputs, "declare at least 1 output port (outputs)", "至少声明 1 个输出端口（outputs）")
 	}
 	if len(d.Outputs) > MaxOutputs {
-		return verr(errcode.CustomNodeTooManyOutputs, "输出端口 %d 个超过上限 %d", len(d.Outputs), MaxOutputs)
+		return verr(errcode.CustomNodeTooManyOutputs, "%d output ports exceed the limit of %d", "输出端口 %d 个超过上限 %d", len(d.Outputs), MaxOutputs)
 	}
 	seen = map[string]bool{}
 	for _, p := range d.Outputs {
 		if !fieldPattern.MatchString(p.Name) {
-			return verr(errcode.CustomNodeBadOutput, "输出端口名 %q 须匹配 %s", p.Name, fieldPattern)
+			return verr(errcode.CustomNodeBadOutput, "output port name %q must match %s", "输出端口名 %q 须匹配 %s", p.Name, fieldPattern)
 		}
 		if seen[p.Name] {
-			return verr(errcode.CustomNodeDuplicateOutput, "输出端口 %q 重复", p.Name)
+			return verr(errcode.CustomNodeDuplicateOutput, "duplicate output port %q", "输出端口 %q 重复", p.Name)
 		}
 		seen[p.Name] = true
 		switch p.Type {
 		case InputText, InputNumber, InputBoolean, InputJSON:
 		default:
-			return verr(errcode.CustomNodeBadOutputType, "输出端口 %q 类型 %q 不支持（text/number/boolean/json）", p.Name, p.Type)
+			return verr(errcode.CustomNodeBadOutputType, "output port %q type %q is not supported (text/number/boolean/json)", "输出端口 %q 类型 %q 不支持（text/number/boolean/json）", p.Name, p.Type)
 		}
 		if p.Kind != "" && !validPortKinds[p.Kind] {
-			return verr(errcode.CustomNodeBadOutputKind,
-				"输出端口 %q 端口类型 kind %q 不支持（envelope/text/image/file/url/json/code/approval/tool）", p.Name, p.Kind)
+			return verr(errcode.CustomNodeBadOutputKind, "output port %q port kind %q is not supported (envelope/text/image/file/url/json/code/approval/tool)", "输出端口 %q 端口类型 kind %q 不支持（envelope/text/image/file/url/json/code/approval/tool）", p.Name, p.Kind)
 		}
 	}
 	if err := d.validateParams(); err != nil {
@@ -516,7 +519,7 @@ func hasControl(s string) bool {
 // delegates/subgraphs, so a collision would be ambiguous.
 func (d *Definition) validateParams() error {
 	if len(d.Params) > MaxParams {
-		return verr(errcode.CustomNodeTooManyParams, "参数 %d 个超过上限 %d", len(d.Params), MaxParams)
+		return verr(errcode.CustomNodeTooManyParams, "%d params exceed the limit of %d", "参数 %d 个超过上限 %d", len(d.Params), MaxParams)
 	}
 	inputNames := map[string]bool{}
 	for _, f := range d.Inputs {
@@ -525,52 +528,46 @@ func (d *Definition) validateParams() error {
 	seen := map[string]bool{}
 	for _, p := range d.Params {
 		if !fieldPattern.MatchString(p.Name) {
-			return verr(errcode.CustomNodeBadParam, "参数名 %q 须匹配 %s", p.Name, fieldPattern)
+			return verr(errcode.CustomNodeBadParam, "param name %q must match %s", "参数名 %q 须匹配 %s", p.Name, fieldPattern)
 		}
 		if reservedInputNames[p.Name] || strings.HasPrefix(p.Name, "_") {
-			return verr(errcode.CustomNodeReservedParam, "参数名 %q 是运行时保留名", p.Name)
+			return verr(errcode.CustomNodeReservedParam, "param name %q is a runtime-reserved name", "参数名 %q 是运行时保留名", p.Name)
 		}
 		if seen[p.Name] {
-			return verr(errcode.CustomNodeDuplicateParam, "参数 %q 重复", p.Name)
+			return verr(errcode.CustomNodeDuplicateParam, "duplicate param %q", "参数 %q 重复", p.Name)
 		}
 		seen[p.Name] = true
 		if inputNames[p.Name] {
-			return verr(errcode.CustomNodeParamInputCollision, "参数 %q 与输入字段同名", p.Name)
+			return verr(errcode.CustomNodeParamInputCollision, "param %q collides with an input field name", "参数 %q 与输入字段同名", p.Name)
 		}
 		if utf8.RuneCountInString(p.Label) > MaxNameRunes ||
 			utf8.RuneCountInString(p.Description) > MaxDescRunes {
-			return verr(errcode.CustomNodeParamTextTooLong, "参数 %q 的 label/description 超过长度上限", p.Name)
+			return verr(errcode.CustomNodeParamTextTooLong, "param %q label/description exceeds the length limit", "参数 %q 的 label/description 超过长度上限", p.Name)
 		}
 		switch p.Type {
 		case ParamText, ParamNumber, ParamBoolean:
 			if len(p.Options) > 0 {
-				return verr(errcode.CustomNodeParamOptionsNotAllowed,
-					"参数 %q 类型 %s 不能带 options（仅 select）", p.Name, p.Type)
+				return verr(errcode.CustomNodeParamOptionsNotAllowed, "param %q of type %s must not carry options (select only)", "参数 %q 类型 %s 不能带 options（仅 select）", p.Name, p.Type)
 			}
 		case ParamSelect:
 			if len(p.Options) == 0 {
-				return verr(errcode.CustomNodeParamOptionsRequired,
-					"select 参数 %q 须声明非空 options", p.Name)
+				return verr(errcode.CustomNodeParamOptionsRequired, "select param %q must declare non-empty options", "select 参数 %q 须声明非空 options", p.Name)
 			}
 			if len(p.Options) > MaxParamOptions {
-				return verr(errcode.CustomNodeParamTooManyOptions,
-					"select 参数 %q 的 options 超过上限 %d", p.Name, MaxParamOptions)
+				return verr(errcode.CustomNodeParamTooManyOptions, "select param %q options exceed the limit of %d", "select 参数 %q 的 options 超过上限 %d", p.Name, MaxParamOptions)
 			}
 			optSeen := map[string]bool{}
 			for _, o := range p.Options {
 				if strings.TrimSpace(o) == "" || utf8.RuneCountInString(o) > 200 {
-					return verr(errcode.CustomNodeBadParamOption,
-						"select 参数 %q 的选项 %q 不合法（非空、200 字以内）", p.Name, o)
+					return verr(errcode.CustomNodeBadParamOption, "select param %q option %q is invalid (non-empty, within 200 characters)", "select 参数 %q 的选项 %q 不合法（非空、200 字以内）", p.Name, o)
 				}
 				if optSeen[o] {
-					return verr(errcode.CustomNodeDuplicateParamOption,
-						"select 参数 %q 的选项 %q 重复", p.Name, o)
+					return verr(errcode.CustomNodeDuplicateParamOption, "duplicate option %q for select param %q", "select 参数 %q 的选项 %q 重复", p.Name, o)
 				}
 				optSeen[o] = true
 			}
 		default:
-			return verr(errcode.CustomNodeBadParamType,
-				"参数 %q 类型 %q 不支持（text/number/boolean/select）", p.Name, p.Type)
+			return verr(errcode.CustomNodeBadParamType, "param %q type %q is not supported (text/number/boolean/select)", "参数 %q 类型 %q 不支持（text/number/boolean/select）", p.Name, p.Type)
 		}
 		if p.Default != nil {
 			if _, err := CoerceParamValue(p, p.Default); err != nil {
@@ -589,16 +586,15 @@ func (ex *Execution) validateDepth(depth int) error {
 	// inert legacy fields stay tolerated so old library entries do
 	// not brick on load. New kinds are strict.
 	mixed := func(kind string) error {
-		return verr(errcode.CustomNodeMixedExecution,
-			"%s 节点只能带自己的 execution 字段（防夹带其它执行方式）", kind)
+		return verr(errcode.CustomNodeMixedExecution, "a %s node may only carry its own execution fields (no smuggled second execution mode)", "%s 节点只能带自己的 execution 字段（防夹带其它执行方式）", kind)
 	}
 	switch ex.Kind {
 	case KindPrompt, KindAgent, KindTemplate:
 		if strings.TrimSpace(ex.Prompt) == "" {
-			return verr(errcode.CustomNodeMissingPrompt, "%s 执行方式须填写 execution.prompt", ex.Kind)
+			return verr(errcode.CustomNodeMissingPrompt, "%s execution requires execution.prompt", "%s 执行方式须填写 execution.prompt", ex.Kind)
 		}
 		if len(ex.Prompt) > MaxPromptBytes {
-			return verr(errcode.CustomNodePromptTooLarge, "prompt 超过 %d 字节上限", MaxPromptBytes)
+			return verr(errcode.CustomNodePromptTooLarge, "prompt exceeds the %d-byte limit", "prompt 超过 %d 字节上限", MaxPromptBytes)
 		}
 		if ex.Kind == KindTemplate {
 			if ex.Role != "" || ex.Language != "" || ex.Code != "" || ex.Method != "" ||
@@ -608,7 +604,7 @@ func (ex *Execution) validateDepth(depth int) error {
 			return nil
 		}
 		if ex.Role != "" && !validRoles[ex.Role] {
-			return verr(errcode.CustomNodeBadRole, "role %q 不是已注册角色", ex.Role)
+			return verr(errcode.CustomNodeBadRole, "role %q is not a registered role", "role %q 不是已注册角色", ex.Role)
 		}
 		if ex.Kind == KindAgent {
 			if ex.Language != "" || ex.Code != "" || ex.Method != "" || ex.URL != "" ||
@@ -616,49 +612,48 @@ func (ex *Execution) validateDepth(depth int) error {
 				return mixed(ex.Kind)
 			}
 		} else if ex.Code != "" || ex.URL != "" || ex.Workflow != nil {
-			return verr(errcode.CustomNodeMixedExecution, "prompt 节点不能同时带 code/url/workflow")
+			return verr(errcode.CustomNodeMixedExecution, "a prompt node must not also carry code/url/workflow", "prompt 节点不能同时带 code/url/workflow")
 		}
 	case KindCode:
 		if ex.Language != "python" && ex.Language != "javascript" {
-			return verr(errcode.CustomNodeBadLanguage, "code 执行方式 language 只能是 python 或 javascript")
+			return verr(errcode.CustomNodeBadLanguage, "code execution language must be python or javascript", "code 执行方式 language 只能是 python 或 javascript")
 		}
 		if strings.TrimSpace(ex.Code) == "" {
-			return verr(errcode.CustomNodeMissingCode, "code 执行方式须填写 execution.code")
+			return verr(errcode.CustomNodeMissingCode, "code execution requires execution.code", "code 执行方式须填写 execution.code")
 		}
 		if len(ex.Code) > MaxCodeBytes {
-			return verr(errcode.CustomNodeCodeTooLarge, "code 超过 %d 字节上限", MaxCodeBytes)
+			return verr(errcode.CustomNodeCodeTooLarge, "code exceeds the %d-byte limit", "code 超过 %d 字节上限", MaxCodeBytes)
 		}
 		if ex.Prompt != "" || ex.URL != "" || ex.Workflow != nil {
-			return verr(errcode.CustomNodeMixedExecution, "code 节点不能同时带 prompt/url/workflow")
+			return verr(errcode.CustomNodeMixedExecution, "a code node must not also carry prompt/url/workflow", "code 节点不能同时带 prompt/url/workflow")
 		}
 	case KindHTTP:
 		if !validMethods[ex.Method] {
-			return verr(errcode.CustomNodeBadMethod, "http method %q 不支持（GET/POST/PUT/PATCH/DELETE/HEAD）", ex.Method)
+			return verr(errcode.CustomNodeBadMethod, "http method %q is not supported (GET/POST/PUT/PATCH/DELETE/HEAD)", "http method %q 不支持（GET/POST/PUT/PATCH/DELETE/HEAD）", ex.Method)
 		}
 		u, err := url.Parse(strings.TrimSpace(ex.URL))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return verr(errcode.CustomNodeBadURL, "http 执行方式须填写合法的 http/https execution.url")
+			return verr(errcode.CustomNodeBadURL, "http execution requires a valid http/https execution.url", "http 执行方式须填写合法的 http/https execution.url")
 		}
 		if u.User != nil {
-			return verr(errcode.CustomNodeURLCredentials, "url 内嵌凭据不允许")
+			return verr(errcode.CustomNodeURLCredentials, "credentials embedded in the url are not allowed", "url 内嵌凭据不允许")
 		}
 		if len(ex.Body) > MaxBodyBytes {
-			return verr(errcode.CustomNodeBodyTooLarge, "body 超过 %d 字节上限", MaxBodyBytes)
+			return verr(errcode.CustomNodeBodyTooLarge, "body exceeds the %d-byte limit", "body 超过 %d 字节上限", MaxBodyBytes)
 		}
 		if len(ex.Headers) > MaxHeaderCount {
-			return verr(errcode.CustomNodeTooManyHeaders, "headers 超过 %d 个上限", MaxHeaderCount)
+			return verr(errcode.CustomNodeTooManyHeaders, "headers exceed the limit of %d", "headers 超过 %d 个上限", MaxHeaderCount)
 		}
 		for k := range ex.Headers {
 			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, " \t\r\n:") {
-				return verr(errcode.CustomNodeBadHeader, "header 名 %q 不合法", k)
+				return verr(errcode.CustomNodeBadHeader, "header name %q is invalid", "header 名 %q 不合法", k)
 			}
 			if secretHeaderRE.MatchString(k) {
-				return verr(errcode.CustomNodeSecretHeader,
-					"header %q 疑似凭据：自定义节点定义会持久化并快照进配方，不能内嵌密钥", k)
+				return verr(errcode.CustomNodeSecretHeader, "header %q looks like a credential: custom node definitions persist and snapshot into recipes, so embedded secrets are not allowed", "header %q 疑似凭据：自定义节点定义会持久化并快照进配方，不能内嵌密钥", k)
 			}
 		}
 		if ex.Prompt != "" || ex.Code != "" || ex.Workflow != nil {
-			return verr(errcode.CustomNodeMixedExecution, "http 节点不能同时带 prompt/code/workflow")
+			return verr(errcode.CustomNodeMixedExecution, "an http node must not also carry prompt/code/workflow", "http 节点不能同时带 prompt/code/workflow")
 		}
 	case KindSubgraph:
 		if ex.Prompt != "" || ex.Role != "" || ex.Language != "" || ex.Code != "" ||
@@ -666,13 +661,11 @@ func (ex *Execution) validateDepth(depth int) error {
 			return mixed(ex.Kind)
 		}
 		if depth >= MaxSubgraphDepth {
-			return verr(errcode.CustomNodeSubgraphTooDeep,
-				"package 节点嵌套超过 %d 层", MaxSubgraphDepth)
+			return verr(errcode.CustomNodeSubgraphTooDeep, "package node nesting exceeds %d levels", "package 节点嵌套超过 %d 层", MaxSubgraphDepth)
 		}
 		return ex.Workflow.validate(depth)
 	default:
-		return verr(errcode.CustomNodeBadKind,
-			"execution.kind 只能是 prompt、code、http、agent、template 或 subgraph，收到 %q", ex.Kind)
+		return verr(errcode.CustomNodeBadKind, "execution.kind must be prompt, code, http, agent, template or subgraph, got %q", "execution.kind 只能是 prompt、code、http、agent、template 或 subgraph，收到 %q", ex.Kind)
 	}
 	return nil
 }
@@ -699,47 +692,40 @@ var innerNodeIDPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
 // custom definition inside it (recursively, depth-capped).
 func (w *SubWorkflow) validate(depth int) error {
 	if w == nil {
-		return verr(errcode.CustomNodeMissingWorkflow, "subgraph 执行方式须填写 execution.workflow")
+		return verr(errcode.CustomNodeMissingWorkflow, "subgraph execution requires execution.workflow", "subgraph 执行方式须填写 execution.workflow")
 	}
 	if len(w.Nodes) == 0 {
-		return verr(errcode.CustomNodeEmptyWorkflow, "execution.workflow.nodes 不能为空")
+		return verr(errcode.CustomNodeEmptyWorkflow, "execution.workflow.nodes must not be empty", "execution.workflow.nodes 不能为空")
 	}
 	if len(w.Nodes) > MaxWorkflowNodes {
-		return verr(errcode.CustomNodeWorkflowTooManyNodes,
-			"execution.workflow 节点 %d 个超过上限 %d", len(w.Nodes), MaxWorkflowNodes)
+		return verr(errcode.CustomNodeWorkflowTooManyNodes, "execution.workflow has %d nodes, over the limit of %d", "execution.workflow 节点 %d 个超过上限 %d", len(w.Nodes), MaxWorkflowNodes)
 	}
 	if len(w.Edges) > MaxWorkflowEdges {
-		return verr(errcode.CustomNodeWorkflowTooManyEdges,
-			"execution.workflow 边 %d 条超过上限 %d", len(w.Edges), MaxWorkflowEdges)
+		return verr(errcode.CustomNodeWorkflowTooManyEdges, "execution.workflow has %d edges, over the limit of %d", "execution.workflow 边 %d 条超过上限 %d", len(w.Edges), MaxWorkflowEdges)
 	}
 	if len(w.CustomNodes) > MaxWorkflowDefs {
-		return verr(errcode.CustomNodeWorkflowTooManyDefs,
-			"execution.workflow.custom_nodes %d 个超过上限 %d", len(w.CustomNodes), MaxWorkflowDefs)
+		return verr(errcode.CustomNodeWorkflowTooManyDefs, "execution.workflow.custom_nodes has %d entries, over the limit of %d", "execution.workflow.custom_nodes %d 个超过上限 %d", len(w.CustomNodes), MaxWorkflowDefs)
 	}
 	raw, err := json.Marshal(w)
 	if err != nil {
-		return verr(errcode.CustomNodeBadWorkflow, "execution.workflow 无法序列化：%v", err)
+		return verr(errcode.CustomNodeBadWorkflow, "execution.workflow cannot be serialised: %v", "execution.workflow 无法序列化：%v", err)
 	}
 	if len(raw) > MaxWorkflowBytes {
-		return verr(errcode.CustomNodeWorkflowTooLarge,
-			"execution.workflow 超过 %d 字节上限", MaxWorkflowBytes)
+		return verr(errcode.CustomNodeWorkflowTooLarge, "execution.workflow exceeds the %d-byte limit", "execution.workflow 超过 %d 字节上限", MaxWorkflowBytes)
 	}
 	ids := map[string]bool{}
 	for i, n := range w.Nodes {
 		id, _ := n["id"].(string)
 		typ, _ := n["type"].(string)
 		if !innerNodeIDPattern.MatchString(id) {
-			return verr(errcode.CustomNodeBadWorkflowNode,
-				"execution.workflow.nodes[%d] id %q 不合法", i, id)
+			return verr(errcode.CustomNodeBadWorkflowNode, "execution.workflow.nodes[%d] id %q is invalid", "execution.workflow.nodes[%d] id %q 不合法", i, id)
 		}
 		if ids[id] {
-			return verr(errcode.CustomNodeDuplicateWorkflowNode,
-				"execution.workflow 节点 id %q 重复", id)
+			return verr(errcode.CustomNodeDuplicateWorkflowNode, "duplicate execution.workflow node id %q", "execution.workflow 节点 id %q 重复", id)
 		}
 		ids[id] = true
 		if !knownInnerNodeTypes[typ] {
-			return verr(errcode.CustomNodeBadWorkflowNodeType,
-				"execution.workflow 节点 %q type %q 不是已知节点类型", id, typ)
+			return verr(errcode.CustomNodeBadWorkflowNodeType, "execution.workflow node %q type %q is not a known node type", "execution.workflow 节点 %q type %q 不是已知节点类型", id, typ)
 		}
 	}
 	for i, e := range w.Edges {
@@ -752,19 +738,16 @@ func (w *SubWorkflow) validate(depth int) error {
 			to, _ = e["target"].(string)
 		}
 		if !ids[from] || !ids[to] {
-			return verr(errcode.CustomNodeBadWorkflowEdge,
-				"execution.workflow.edges[%d] %q -> %q 指向未知节点", i, from, to)
+			return verr(errcode.CustomNodeBadWorkflowEdge, "execution.workflow.edges[%d] %q -> %q points at an unknown node", "execution.workflow.edges[%d] %q -> %q 指向未知节点", i, from, to)
 		}
 		if from == to {
-			return verr(errcode.CustomNodeBadWorkflowEdge,
-				"execution.workflow 节点 %q 不能自环", from)
+			return verr(errcode.CustomNodeBadWorkflowEdge, "execution.workflow node %q must not self-loop", "execution.workflow 节点 %q 不能自环", from)
 		}
 	}
 	for i := range w.CustomNodes {
 		d := &w.CustomNodes[i]
 		if d.ID == "" {
-			return verr(errcode.CustomNodeBadWorkflowDef,
-				"execution.workflow.custom_nodes[%d] 缺少 id（内层引用靠 id）", i)
+			return verr(errcode.CustomNodeBadWorkflowDef, "execution.workflow.custom_nodes[%d] has no id (inner references use id)", "execution.workflow.custom_nodes[%d] 缺少 id（内层引用靠 id）", i)
 		}
 		if err := d.validateDepth(depth + 1); err != nil {
 			return err
@@ -982,7 +965,7 @@ func (d *Definition) Snapshot() map[string]any {
 // map) back into a Definition, normalized and validated.
 func FromSnapshot(v any) (*Definition, error) {
 	if v == nil {
-		return nil, verr(errcode.CustomNodeNoSnapshot, "节点缺少 custom_definition 快照")
+		return nil, verr(errcode.CustomNodeNoSnapshot, "node has no custom_definition snapshot", "节点缺少 custom_definition 快照")
 	}
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -990,14 +973,14 @@ func FromSnapshot(v any) (*Definition, error) {
 	}
 	var d Definition
 	if err := json.Unmarshal(raw, &d); err != nil {
-		return nil, verr(errcode.CustomNodeBadSnapshot, "custom_definition 快照无法解析：%v", err)
+		return nil, verr(errcode.CustomNodeBadSnapshot, "custom_definition snapshot cannot be parsed: %v", "custom_definition 快照无法解析：%v", err)
 	}
 	d.Normalize()
 	if err := d.Validate(); err != nil {
 		return nil, err
 	}
 	if d.ID == "" {
-		return nil, verr(errcode.CustomNodeBadSnapshot, "custom_definition 快照缺少 id")
+		return nil, verr(errcode.CustomNodeBadSnapshot, "custom_definition snapshot has no id", "custom_definition 快照缺少 id")
 	}
 	return &d, nil
 }
@@ -1090,7 +1073,7 @@ func CoerceValue(f Field, v any) (any, error) {
 				return n, nil
 			}
 		}
-		return nil, verr(errcode.CustomNodeBadInputValue, "输入字段 %q 须为数字，收到 %v", f.Name, v)
+		return nil, verr(errcode.CustomNodeBadInputValue, "input field %q must be a number, got %v", "输入字段 %q 须为数字，收到 %v", f.Name, v)
 	case InputBoolean:
 		switch t := v.(type) {
 		case bool:
@@ -1103,7 +1086,7 @@ func CoerceValue(f Field, v any) (any, error) {
 				return false, nil
 			}
 		}
-		return nil, verr(errcode.CustomNodeBadInputValue, "输入字段 %q 须为布尔值，收到 %v", f.Name, v)
+		return nil, verr(errcode.CustomNodeBadInputValue, "input field %q must be a boolean, got %v", "输入字段 %q 须为布尔值，收到 %v", f.Name, v)
 	case InputJSON:
 		if s, ok := v.(string); ok {
 			if strings.TrimSpace(s) == "" {
@@ -1111,7 +1094,7 @@ func CoerceValue(f Field, v any) (any, error) {
 			}
 			var parsed any
 			if err := json.Unmarshal([]byte(s), &parsed); err != nil {
-				return nil, verr(errcode.CustomNodeBadInputValue, "输入字段 %q 不是合法 JSON：%v", f.Name, err)
+				return nil, verr(errcode.CustomNodeBadInputValue, "input field %q is not valid JSON: %v", "输入字段 %q 不是合法 JSON：%v", f.Name, err)
 			}
 			return parsed, nil
 		}
@@ -1133,8 +1116,7 @@ func CoerceParamValue(p Param, v any) (any, error) {
 			case float64, int, int64, bool, json.Number:
 				s = fmt.Sprint(v)
 			default:
-				return nil, verr(errcode.CustomNodeBadParamValue,
-					"参数 %q 须为选项之一（%s），收到 %v", p.Name, strings.Join(p.Options, "/"), v)
+				return nil, verr(errcode.CustomNodeBadParamValue, "param %q must be one of the options (%s), got %v", "参数 %q 须为选项之一（%s），收到 %v", p.Name, strings.Join(p.Options, "/"), v)
 			}
 		}
 		for _, o := range p.Options {
@@ -1142,15 +1124,20 @@ func CoerceParamValue(p Param, v any) (any, error) {
 				return s, nil
 			}
 		}
-		return nil, verr(errcode.CustomNodeBadParamValue,
-			"参数 %q 的值 %q 不在选项内（%s）", p.Name, s, strings.Join(p.Options, "/"))
+		return nil, verr(errcode.CustomNodeBadParamValue, "param %q value %q is not among the options (%s)", "参数 %q 的值 %q 不在选项内（%s）", p.Name, s, strings.Join(p.Options, "/"))
 	case ParamNumber, ParamBoolean, ParamText, "":
 		// Reuse the input-field coercion; only the wording differs.
 		coerced, err := CoerceValue(Field{Name: p.Name, Type: p.Type}, v)
 		if err != nil {
-			return nil, verr(errcode.CustomNodeBadParamValue,
-				"参数 %q 的值不合法：%s", p.Name, strings.TrimPrefix(err.Error(),
-					fmt.Sprintf("输入字段 %q ", p.Name)))
+			innerEN, innerZH := err.Error(), err.Error()
+			if ve, ok := err.(*ValidationError); ok {
+				innerEN, innerZH = ve.Msg, ve.UserMsg
+			}
+			return nil, &ValidationError{Code: errcode.CustomNodeBadParamValue,
+				Msg: fmt.Sprintf("param %q value is invalid: %s", p.Name,
+					strings.TrimPrefix(innerEN, fmt.Sprintf("input field %q ", p.Name))),
+				UserMsg: fmt.Sprintf("参数 %q 的值不合法：%s", p.Name,
+					strings.TrimPrefix(innerZH, fmt.Sprintf("输入字段 %q ", p.Name)))}
 		}
 		return coerced, nil
 	}
@@ -1344,7 +1331,7 @@ func Create(dataDir string, d *Definition) (*Definition, error) {
 // Canvas snapshots taken earlier keep their pinned hash/content.
 func Update(dataDir, id string, d *Definition) (*Definition, error) {
 	if d.ID != "" && d.ID != id {
-		return nil, verr(errcode.CustomNodeIDMismatch, "body id %q 与路径 id %q 不一致（id 不可改）", d.ID, id)
+		return nil, verr(errcode.CustomNodeIDMismatch, "body id %q does not match path id %q (id is immutable)", "body id %q 与路径 id %q 不一致（id 不可改）", d.ID, id)
 	}
 	d.ID = id
 	d.Normalize()

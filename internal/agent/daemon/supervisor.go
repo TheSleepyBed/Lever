@@ -35,8 +35,12 @@ type dshProcess interface {
 	Close() error
 }
 
-// DSHSettings persists the user's auto-start choice and the
-// download-decline decision across restarts (data/dsh-settings.json).
+// DSHSettings is the user's auto-start choice, download-decline
+// decision and manual path. Since the settings unification (A1)
+// these persist to config.toml (dsh.auto_start /
+// dsh.declined_download / dsh.path) when the config source path
+// is known; data/dsh-settings.json remains only as the legacy
+// fallback for partial assemblies/tests without a config file.
 type DSHSettings struct {
 	AutoStart *bool  `json:"auto_start,omitempty"`
 	Declined  bool   `json:"declined_download,omitempty"`
@@ -49,8 +53,35 @@ func loadDSHSettings(dataDir string) DSHSettings {
 	return s
 }
 
-func saveDSHSettings(dataDir string, s DSHSettings) error {
-	return jsonstore.Write(filepath.Join(dataDir, "dsh-settings.json"), s, jsonstore.Indented)
+// loadDSHSettingsFor prefers config.toml (single source of
+// truth) when its path is known.
+func loadDSHSettingsFor(cfg *config.Config, dataDir string) DSHSettings {
+	if cfg != nil && cfg.SourcePath != "" {
+		auto := cfg.DSH.AutoStart
+		return DSHSettings{AutoStart: &auto, Declined: cfg.DSH.DeclinedDownload, Path: cfg.DSH.Path}
+	}
+	return loadDSHSettings(dataDir)
+}
+
+func (s *DSHSupervisor) saveSettings(settings DSHSettings) error {
+	if s.cfg != nil && s.cfg.SourcePath != "" {
+		auto := s.cfg.DSH.AutoStart
+		if settings.AutoStart != nil {
+			auto = *settings.AutoStart
+		}
+		if _, err := config.UpdateFile(s.cfg.SourcePath, map[string]any{
+			"dsh.auto_start":        auto,
+			"dsh.declined_download": settings.Declined,
+			"dsh.path":              settings.Path,
+		}); err != nil {
+			return err
+		}
+		s.cfg.DSH.AutoStart = auto
+		s.cfg.DSH.DeclinedDownload = settings.Declined
+		s.cfg.DSH.Path = settings.Path
+		return nil
+	}
+	return jsonstore.Write(filepath.Join(s.dataDir, "dsh-settings.json"), settings, jsonstore.Indented)
 }
 
 // Supervisor states.
@@ -124,7 +155,7 @@ func NewDSHSupervisor(cfg *config.Config, dataDir string, proc dshProcess, logPa
 	*s = DSHSupervisor{
 		cfg: cfg, dataDir: dataDir, proc: proc, logPath: logPath,
 		log: obs.OrNop(log), state: DSHStopped,
-		settings: loadDSHSettings(dataDir),
+		settings: loadDSHSettingsFor(cfg, dataDir),
 		discover: func(explicit string) string {
 			// Manually entered path wins over config + auto-detection.
 			if mp, _ := s.manualPath.Load().(string); mp != "" {
@@ -305,7 +336,7 @@ func (s *DSHSupervisor) SetAutoStart(ctx context.Context, on bool) error {
 	}
 	settings := s.settings
 	s.mu.Unlock()
-	if err := saveDSHSettings(s.dataDir, settings); err != nil {
+	if err := s.saveSettings(settings); err != nil {
 		return err
 	}
 	s.lifecycleMu.Lock()
@@ -337,7 +368,7 @@ func (s *DSHSupervisor) DeclineDownload() error {
 		s.state = DSHDirect
 	}
 	s.mu.Unlock()
-	return saveDSHSettings(s.dataDir, settings)
+	return s.saveSettings(settings)
 }
 
 // RestartAndWait restarts dsh so it reloads cordis.patch.yml
@@ -398,7 +429,7 @@ func (s *DSHSupervisor) Relaunch(ctx context.Context) {
 	running := s.cancel != nil
 	s.discCached = false
 	s.mu.Unlock()
-	_ = saveDSHSettings(s.dataDir, settings)
+	_ = s.saveSettings(settings)
 	if running {
 		s.stopLocked()
 	}
@@ -600,7 +631,7 @@ func (s *DSHSupervisor) SetManualPath(ctx context.Context, raw string) (string, 
 	settings := s.settings
 	s.mu.Unlock()
 	s.manualPath.Store(raw)
-	if err := saveDSHSettings(s.dataDir, settings); err != nil {
+	if err := s.saveSettings(settings); err != nil {
 		return "", "", err
 	}
 	if sp, ok := s.proc.(interface{ SetPath(string) }); ok {

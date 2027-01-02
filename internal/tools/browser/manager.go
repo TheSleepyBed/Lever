@@ -1,41 +1,50 @@
-// Package browser is the headed agent browser (P2-05..P2-08): it
-// launches the user's Edge/Chromium on demand with an isolated
-// profile, drives it over CDP bound to 127.0.0.1 only, exposes
-// numbered-element snapshots so a small model replies with a number
-// instead of a selector, and closes the browser when idle so it
-// holds no resident resources. Screenshots are single on-demand
-// frames for the user; there is deliberately no streaming/screencast.
+// Package browser is the built-in agent browser (Browser 2.0,
+// A0 hand-written CDP evolution): it launches the user's
+// Edge/Chromium on demand with an isolated persistent profile,
+// drives it over CDP bound to 127.0.0.1 only, and exposes
+// numbered-element snapshots so a small model replies with a
+// number instead of a selector.
 //
-// Playwright MCP was the original plan (P2-04); this Go-direct CDP
-// implementation is the P2-10 fallback built as the primary path —
-// see deploy/playwright-mcp/README.md for the mount snippet and the
-// reasoning. The 11 model-facing tools are listed by Tools().
+// Browser 2.0 Phase 2+3 shape:
+//   - Screenshot chain: capture -> ScreenshotResult (real PNG
+//     bytes + MIME + actual dimensions, size-capped with explicit
+//     truncation) -> DTO -> MCP image content block. Text models
+//     keep using the DOM snapshot; no streaming/screencast.
+//   - Multi-session: one process, a persistent main session
+//     (login state) plus isolated browser-context sessions per
+//     owner, server-side ownership leases, lifecycle state
+//     machine (session.go). Sessions coexist; execution remains
+//     serial under the single-model lease.
+//   - The whole module can be switched off (config browser.enabled,
+//     default on): tools unregister and entry points answer with a
+//     structured browser_disabled error, never a stack trace.
 package browser
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"lever/internal/infrastructure/errcode"
 	"lever/internal/observability/obs"
-	"net"
-	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Config configures a Manager.
 type Config struct {
+	// Enabled: the independent MCP-module switch. Nil = enabled
+	// (built-in default); false = browser_* tools unregistered
+	// and every entry point refuses with browser_disabled.
+	Enabled *bool
 	// Executable: explicit Edge/Chromium path. Empty = auto-detect
 	// (LEVER_BROWSER env (legacy PRIVATE_AGENT_BROWSER accepted), then PATH, then OS install dirs).
 	Executable string
+	// Kernel: auto|edge|chrome|chromium family filter for
+	// auto-detection (explicit Executable wins). "" = auto.
+	Kernel string
 	// ProfileDir: isolated user-data-dir (created 0700). Required in
 	// production so agent browsing never touches the user's profile
 	// or cookies. Empty = a temp dir removed on Stop.
@@ -43,14 +52,25 @@ type Config struct {
 	// DownloadDir: isolated download directory. Empty =
 	// ProfileDir/downloads.
 	DownloadDir string
-	// Headless defaults to false: the user asked for a headed
-	// browser they can see and take over. Tests/CI set true.
+	// UploadRoot bounds browser_upload: only regular files
+	// inside this directory (symlinks resolved) may be sent to
+	// a page, and only after human approval. Empty disables
+	// uploads entirely (fail closed).
+	UploadRoot string
+	// Headless: agent browsing defaults to headless in the
+	// shipped config (browser.headless=true) so autonomous work
+	// never spams windows; a headed window appears only when
+	// the user explicitly configured headless=false or confirms
+	// a handoff (ControlAction restarts headed). The zero value
+	// here stays headed for direct/test construction.
 	Headless bool
 	// NoSandbox adds --no-sandbox (required when running as root in
 	// a container/VM; leave off on a normal desktop for safety).
 	NoSandbox bool
-	// ProxyURL, when set, is passed as --proxy-server (e.g. a local
-	// egress proxy). Empty = direct / system settings.
+	// ProxyURL, when set, is the egress proxy (e.g.
+	// http://user:pass@host:port). Only scheme://host:port reaches
+	// --proxy-server; credentials are answered over CDP Fetch auth
+	// and never enter argv/logs (proxy.go). Empty = direct.
 	ProxyURL string
 	// IdleTimeout closes the browser after inactivity. Default 5m.
 	// Negative disables idle close (not recommended).
@@ -75,6 +95,15 @@ type Config struct {
 	// Log/Network CDP domains stay disabled). The sink must not
 	// block: it is called from the CDP readLoop.
 	ErrorSink func(obs.Record)
+	// Runtime: "playwright" (Lifecycle Manager worker) or "cdp"
+	// (legacy hand-written CDP). Empty = cdp for direct/test
+	// construction; shipped config defaults to playwright.
+	Runtime string
+	// WorkerDir: where the embedded Playwright worker is
+	// extracted. Empty = sibling of the profile root.
+	WorkerDir string
+	// NodePath: explicit Node.js binary for the worker.
+	NodePath string
 	// Candidates, when non-empty, is the exact executable list to
 	// try in order (tests / advanced pinning). Empty = auto-detect.
 	Candidates []string
@@ -84,25 +113,44 @@ type Config struct {
 // It contains no cookies, no page content beyond URL/title, and no
 // filesystem paths beyond the browser binary name.
 type Status struct {
-	Running        bool   `json:"running"`
-	Headless       bool   `json:"headless"`
-	Executable     string `json:"executable,omitempty"`
-	ExecutablePath string `json:"executable_path,omitempty"` // full path actually launched
-	// AllowPrivateHosts / AllowFakeIP mirror the live navigation
-	// policy so the settings page shows what is really in effect.
-	AllowPrivateHosts []string  `json:"allow_private_hosts,omitempty"`
-	AllowFakeIP       bool      `json:"allow_fake_ip"`
-	PID               int       `json:"pid,omitempty"`
-	CDPAddress        string    `json:"cdp_address,omitempty"` // always 127.0.0.1:port
-	StartedAt         time.Time `json:"started_at,omitempty"`
-	LastUsedAt        time.Time `json:"last_used_at,omitempty"`
-	IdleTimeoutSec    int       `json:"idle_timeout_sec"`
-	ProfileDir        string    `json:"profile_dir,omitempty"` // persistent: cookies/login survive restart
-	UserAgent         string    `json:"user_agent,omitempty"`  // browser's real default UA (no spoofing)
-	CurrentURL        string    `json:"current_url,omitempty"`
-	CurrentTitle      string    `json:"current_title,omitempty"`
-	SnapshotID        string    `json:"snapshot_id,omitempty"`
-	Note              string    `json:"note"`
+	Enabled  bool `json:"enabled"`
+	Running  bool `json:"running"`
+	Headless bool `json:"headless"`
+	// Sessions is the live session table (main + isolated).
+	Sessions       []SessionInfo `json:"sessions,omitempty"`
+	Executable     string        `json:"executable,omitempty"`
+	ExecutablePath string        `json:"executable_path,omitempty"`
+	// Kernel is the configured choice; ActualKernel/Name/Path
+	// report what detection resolves to right now.
+	Kernel       string `json:"kernel,omitempty"`
+	ActualKernel string `json:"actual_kernel,omitempty"`
+	KernelName   string `json:"kernel_name,omitempty"`
+	KernelPath   string `json:"kernel_path,omitempty"`
+	KernelError  string `json:"kernel_error,omitempty"`
+	// KernelAvailability: launchability + install state for
+	// the mini-browser page install card (kernel_install.go).
+	KernelAvailability *KernelAvailability `json:"kernel_availability,omitempty"`
+	AllowPrivateHosts  []string            `json:"allow_private_hosts,omitempty"`
+	AllowFakeIP        bool                `json:"allow_fake_ip"`
+	PID                int                 `json:"pid,omitempty"`
+	CDPAddress         string              `json:"cdp_address,omitempty"`
+	StartedAt          time.Time           `json:"started_at,omitempty"`
+	LastUsedAt         time.Time           `json:"last_used_at,omitempty"`
+	IdleTimeoutSec     int                 `json:"idle_timeout_sec"`
+	ProfileDir         string              `json:"profile_dir,omitempty"`
+	// ProfileFallback: the persistent profile was occupied by an
+	// orphan instance, so this run uses a throwaway temp profile
+	// (login state not carried over). Surfaced, never silent.
+	ProfileFallback bool   `json:"profile_fallback,omitempty"`
+	UserAgent       string `json:"user_agent,omitempty"`
+	CurrentURL      string `json:"current_url,omitempty"`
+	CurrentTitle    string `json:"current_title,omitempty"`
+	SnapshotID      string `json:"snapshot_id,omitempty"`
+	// Approvals/Downloads: Phase 5 structured records. The app
+	// layer withholds Approvals from agent-token callers.
+	Approvals []PendingApproval `json:"approvals,omitempty"`
+	Downloads []DownloadRecord  `json:"downloads,omitempty"`
+	Note      string            `json:"note"`
 }
 
 // ActionLogEntry records one browser action. Typed text, passwords
@@ -110,6 +158,7 @@ type Status struct {
 type ActionLogEntry struct {
 	At            time.Time `json:"at"`
 	Action        string    `json:"action"`
+	SessionID     string    `json:"session_id,omitempty"`
 	Ref           int       `json:"ref,omitempty"`
 	URL           string    `json:"url,omitempty"` // query/fragment stripped
 	OK            bool      `json:"ok"`
@@ -120,42 +169,121 @@ type ActionLogEntry struct {
 
 const maxActionLog = 200
 
-// Manager owns at most one browser process (the resource budget
-// allows exactly one). Safe for concurrent use; actions serialise.
+// procStatus is the lock-free Status cache: updated whenever the
+// process lifecycle changes so Status never waits behind a long
+// page operation (navigate/wait) or a launch.
+type procStatus struct {
+	running         bool
+	headless        bool
+	exePath         string
+	userAgent       string
+	profileDir      string
+	profileFallback bool
+	port            int
+	pid             int
+	startedAt       time.Time
+}
+
+// Manager owns at most one browser process hosting many sessions.
+// Safe for concurrent use. Locking discipline (never reversed):
+// sessionsMu (table, brief) -> session sem (one page operation)
+// -> procSem (process launch/stop). Status takes none of them.
 type Manager struct {
-	cfg Config
+	cfg     Config
+	enabled atomic.Bool
 
-	mu           sync.Mutex
-	policyMu     sync.RWMutex // guards cfg.Policy hot updates
-	cmd          *exec.Cmd
-	cmdDone      chan struct{} // closed when cmd.Wait returns
-	cmdWaitErr   error
-	cdp          *cdpClient
-	sessionID    string
-	cdpEndpoint  string
-	launchStderr *tailBuffer
-	targetID     string
-	port         int
-	exePath      string
-	userAgent    string
-	profileDir   string
-	ownProfile   bool
-	startedAt    time.Time
-	lastUsedAt   time.Time
-	idleTimer    *time.Timer
+	policyMu sync.RWMutex // guards cfg hot-updated fields + Policy
 
-	snapshot *Snapshot
-	snapSeq  int
-	// logMu guards log separately from mu: the CDP download-event
-	// callback runs on the readLoop goroutine and must append
-	// without taking mu (mu is held across CDP calls whose replies
-	// that same readLoop delivers — taking mu there would stall
-	// every in-flight call until its timeout, R04-15).
-	logMu sync.Mutex
-	log   []ActionLogEntry
-	// errors collects page errors into observability records
-	// (error_collect.go); own mutex, never Manager.mu.
+	procSem chan struct{} // process lifecycle serialisation
+	cdpPtr  atomic.Pointer[cdpClient]
+	// stopping distinguishes intentional Stop/kill from a real
+	// process crash in onProcessExit.
+	stopping atomic.Bool
+	// network tracks in-flight requests per CDP session for
+	// networkidle waits (wait.go).
+	network   *networkTracker
+	activeOps atomic.Int32
+	procDead  atomic.Bool
+	// launching: a launch grace window is open; launcher exit
+	// must not mark sessions dead until grace resolves.
+	launching atomic.Bool
+	lastUsed  atomic.Int64 // unix nano
+	idleMu    sync.Mutex
+	idleTimer *time.Timer
+
+	// Process fields: only touched while procSem is held.
+	cmd             *exec.Cmd
+	cmdDone         chan struct{}
+	cmdWaitErr      error
+	cdpEndpoint     string
+	launchStderr    *tailBuffer
+	port            int
+	exePath         string
+	userAgent       string
+	profileDir      string
+	profileRoot     string // parent of profileDir/<kernel>; temp cleanup removes this
+	ownProfile      bool
+	profileFallback bool
+	startedAt       time.Time
+	statusCache     atomic.Value // procStatus
+	// adopted: the Windows launcher process exited (singleton
+	// forwarding / integrity-level self-restart) but the CDP
+	// endpoint came up inside the grace window, so the real
+	// browser process is not our child. Liveness then follows
+	// the CDP socket, and teardown goes through Browser.close.
+	adopted bool
+	// forceHeaded: handoff confirmed while running headless;
+	// the relaunched process is headed until it stops, whatever
+	// cfg.Headless says. Cleared on kill.
+	forceHeaded bool
+	// Launch budget/cooldown: one candidate per launch round;
+	// after a failure the next round (after cooldown) rotates
+	// to the next candidate instead of opening one window per
+	// candidate per navigate (Windows window-spam report).
+	nextCandidate      int
+	launchCooldownTil  time.Time
+	lastLaunchFailure  string
+	pendingTempProfile bool
+	// Test hooks (zero = production defaults).
+	launchGrace    time.Duration
+	launchCooldown time.Duration
+
+	sessionsMu   sync.Mutex
+	sessions     map[string]*browserSession
+	sessSeq      int
+	mainTargetID string // last target we created/claimed for main
+	// lastMainURL/Owner/Cause: remembered across Stop so a
+	// same-owner reopen restores the page instead of landing
+	// on about:blank and re-navigating (2027-01-02 report).
+	// Guarded by sessionsMu; a different owner never sees it.
+	lastMainURL   string
+	lastMainOwner string
+	lastMainCause string
+
+	logMu  sync.Mutex
+	log    []ActionLogEntry
 	errors *errorCollector
+
+	// approvals: Phase 5 pending-approval records (approval.go).
+	// kernelInstall: on-demand Chromium install progress
+	// (kernel_install.go), polled by the mini-browser page.
+	kernelInstallMu sync.Mutex
+	kernelInstall   KernelInstallState
+
+	approvals *approvalStore
+	// downloads: structured download records (transfer.go).
+	downloads *downloadStore
+	// netGuard caches per-host request-policy decisions for the
+	// Fetch interception layer (netguard.go).
+	netGuard *netGuard
+
+	// proxyAuth is the running browser's proxy credentials (nil =
+	// none configured); set at launch/connect, read on the CDP
+	// readLoop for Fetch.authRequired. authAttempts caps answers
+	// per requestId (proxy.go).
+	proxyAuth    atomic.Pointer[proxyConfig]
+	authMu       sync.Mutex
+	authAttempts map[string]int
 }
 
 // New applies defaults. It does not launch anything.
@@ -164,14 +292,72 @@ func New(cfg Config) *Manager {
 		cfg.IdleTimeout = 5 * time.Minute
 	}
 	if cfg.StartupTimeout <= 0 {
-		// Generous: first headed launch creates the profile, and a
-		// failed candidate falls through to the next browser.
 		cfg.StartupTimeout = 40 * time.Second
 	}
 	if cfg.MaxDownloadBytes <= 0 {
 		cfg.MaxDownloadBytes = 50 << 20
 	}
-	return &Manager{cfg: cfg, errors: newErrorCollector(cfg.ErrorSink)}
+	m := &Manager{
+		cfg: cfg, procSem: make(chan struct{}, 1),
+		sessions:  map[string]*browserSession{},
+		errors:    newErrorCollector(cfg.ErrorSink),
+		network:   newNetworkTracker(),
+		approvals: newApprovalStore(),
+		downloads: newDownloadStore(),
+		netGuard:  newNetGuard(),
+	}
+	m.enabled.Store(cfg.Enabled == nil || *cfg.Enabled)
+	m.statusCache.Store(procStatus{})
+	return m
+}
+
+// NoSandbox reports the launch sandbox setting (probe reuse).
+func (m *Manager) NoSandbox() bool { return m.cfgSnapshot().NoSandbox }
+
+// Enabled reports the module switch.
+func (m *Manager) Enabled() bool { return m.enabled.Load() }
+
+// SetEnabled flips the module switch. Disabling stops the browser
+// and closes every session immediately; enabling only re-arms the
+// entry points (the browser still starts on demand). Already
+// running dsh sessions refresh their tool list on next session;
+// calls in between get the structured disabled error.
+func (m *Manager) SetEnabled(ctx context.Context, on bool) error {
+	was := m.enabled.Swap(on)
+	if was && !on {
+		m.appendLog(ActionLogEntry{Action: "browser_module_disabled", OK: true,
+			Detail: "agent browser module switched off in settings; browser_* tools unregistered"})
+		return m.stopWithCause(ctx, "module_disabled")
+	}
+	if !was && on {
+		m.appendLog(ActionLogEntry{Action: "browser_module_enabled", OK: true,
+			Detail: "agent browser module switched on in settings"})
+	}
+	return nil
+}
+
+func disabledError() *Error {
+	return &Error{Code: errcode.BrowserDisabled,
+		Message: "The agent browser module is off (Settings -> Mini browser -> enable agent browser); browser_* tools register again once enabled"}
+}
+
+func (m *Manager) checkEnabled() error {
+	if !m.enabled.Load() {
+		return disabledError()
+	}
+	return nil
+}
+
+// cfgSnapshot copies cfg under policyMu so launch/status readers
+// never race SetBrowserSettings/ApplyNextLaunch writers.
+func (m *Manager) cfgSnapshot() Config {
+	m.policyMu.RLock()
+	defer m.policyMu.RUnlock()
+	c := m.cfg
+	c.ExtraArgs = append([]string(nil), c.ExtraArgs...)
+	c.Candidates = append([]string(nil), c.Candidates...)
+	c.Policy.AllowPrivateHosts = append([]string(nil), c.Policy.AllowPrivateHosts...)
+	return c
 }
 
 // Policy returns a copy of the live navigation policy.
@@ -187,13 +373,12 @@ func (m *Manager) Policy() Policy {
 func (m *Manager) BrowserSettings() Settings {
 	p := m.Policy()
 	m.policyMu.RLock()
-	exe := m.cfg.Executable
+	exe, kernel := m.cfg.Executable, m.cfg.Kernel
 	m.policyMu.RUnlock()
-	return Settings{AllowPrivateHosts: p.AllowPrivateHosts, AllowFakeIP: p.FakeIPAllowed(), ExecutablePath: exe}
+	return Settings{AllowPrivateHosts: p.AllowPrivateHosts, AllowFakeIP: p.FakeIPAllowed(), ExecutablePath: exe, Kernel: kernel}
 }
 
-// SetBrowserSettings hot-applies settings-page values; the next
-// navigation uses them without a restart.
+// SetBrowserSettings hot-applies settings-page values.
 func (m *Manager) SetBrowserSettings(s Settings) {
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
@@ -201,441 +386,153 @@ func (m *Manager) SetBrowserSettings(s Settings) {
 	allow := s.AllowFakeIP
 	m.cfg.Policy.AllowFakeIP = &allow
 	m.cfg.Executable = strings.TrimSpace(s.ExecutablePath)
+	if s.Kernel != "" {
+		m.cfg.Kernel = s.Kernel
+	}
 }
 
-// EnsureStarted launches the browser if needed (on-demand start).
+// ApplyNextLaunch hot-applies launch-time config; a running
+// browser keeps its launch parameters, the next launch uses
+// these. ProfileDir stays restart-only.
+func (m *Manager) ApplyNextLaunch(headless, noSandbox bool, proxyURL string, extraArgs []string, idleTimeout time.Duration, downloadDir string, runtimeKind string, nodePath string) {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	m.cfg.Headless = headless
+	m.cfg.NoSandbox = noSandbox
+	m.cfg.ProxyURL = proxyURL
+	m.cfg.ExtraArgs = append([]string(nil), extraArgs...)
+	if idleTimeout > 0 {
+		m.cfg.IdleTimeout = idleTimeout
+	}
+	if downloadDir != "" {
+		m.cfg.DownloadDir = downloadDir
+	}
+	if runtimeKind != "" {
+		m.cfg.Runtime = runtimeKind
+	}
+	m.cfg.NodePath = nodePath
+}
+
+// ---- process lifecycle ----
+
+func (m *Manager) acquireProc(ctx context.Context) (func(), error) {
+	select {
+	case m.procSem <- struct{}{}:
+		return func() { <-m.procSem }, nil
+	case <-ctx.Done():
+		return nil, &Error{Code: errcode.BrowserTimeout, Retryable: true,
+			Message: "waiting for browser process lifecycle was cancelled"}
+	}
+}
+
+func (m *Manager) cdp() *cdpClient { return m.cdpPtr.Load() }
+
+// EnsureStarted launches the browser process if needed and makes
+// sure the main session has a target. Concurrent callers share
+// one launch (procSem + double-check), never two processes.
 func (m *Manager) EnsureStarted(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.ensureStartedLocked(ctx)
-}
-
-func (m *Manager) ensureStartedLocked(ctx context.Context) error {
-	// Stamp this action's trace for async page-error events
-	// (error_collect.go); every action funnels through here.
-	m.errors.noteTrace(ctx)
-	if m.cdp != nil {
-		// Self-heal: user closed the window / browser exited /
-		// CDP dropped. Never hand back a dead session that then
-		// fails every call with browser_cdp_closed.
-		dead := m.cdp.isClosed() || !m.processAliveLocked()
-		if dead {
-			m.killLocked()
-		} else {
-			// Window closed but process alive: target gone.
-			probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			raw, err := m.cdp.call(probeCtx, "", "Target.getTargets", nil)
-			cancel()
-			if err != nil {
-				m.killLocked()
-			} else {
-				var list struct {
-					TargetInfos []struct {
-						TargetID string `json:"targetId"`
-					} `json:"targetInfos"`
-				}
-				// found starts false (R04-15): an empty target list
-				// (user closed every window) or an unparseable reply
-				// means our target is gone and must be reopened —
-				// never judged healthy.
-				found := false
-				if json.Unmarshal(raw, &list) == nil {
-					for _, t := range list.TargetInfos {
-						if t.TargetID == m.targetID {
-							found = true
-						}
-					}
-				}
-				if !found {
-					m.sessionID = ""
-					m.targetID = ""
-					m.snapshot = nil
-					if err := m.openTargetLocked(ctx); err != nil {
-						m.killLocked()
-					} else {
-						m.touchLocked()
-						return nil
-					}
-				} else {
-					m.touchLocked()
-					return nil
-				}
-			}
-		}
-	}
-	startCtx, cancel := context.WithTimeout(ctx, m.cfg.StartupTimeout)
-	defer cancel()
-
-	endpoint := m.cfg.CDPEndpoint
-	if endpoint == "" {
-		if err := m.launchLocked(startCtx); err != nil {
-			return err
-		}
-		endpoint = m.cdpEndpoint
-	}
-	ws, err := dialWS(startCtx, endpoint)
-	if err != nil {
-		m.killLocked()
+	if err := m.checkEnabled(); err != nil {
 		return err
 	}
-	m.cdp = newCDPClient(ws)
-	m.cdp.onEvent = func(method string, params json.RawMessage) {
-		if strings.HasPrefix(method, "Browser.download") {
-			m.appendLog(ActionLogEntry{Action: "download_event", OK: true, Detail: method})
-		}
-		m.errors.handleEvent(method, params)
-	}
-	if err := m.openTargetLocked(startCtx); err != nil {
-		m.killLocked()
-		return err
-	}
-	// Downloads: isolated dir, events on so the log sees them.
-	if dir := m.downloadDirLocked(); dir != "" {
-		_, _ = m.cdp.call(startCtx, "", "Browser.setDownloadBehavior", map[string]any{
-			"behavior": "allow", "downloadPath": dir, "eventsEnabled": true,
-		})
-	}
-	// Record the browser's real default UA for status display.
-	// We never override it (no fingerprint spoofing); headed mode
-	// therefore carries no HeadlessChrome marker.
-	if raw, err := m.cdp.call(startCtx, "", "Browser.getVersion", nil); err == nil {
-		var v struct {
-			UserAgent string `json:"userAgent"`
-		}
-		if json.Unmarshal(raw, &v) == nil {
-			m.userAgent = v.UserAgent
-		}
-	}
-	m.startedAt = time.Now()
-	m.touchLocked()
-	m.appendLog(ActionLogEntry{Action: "browser_start", OK: true,
-		Detail: fmt.Sprintf("headless=%v", m.cfg.Headless)})
-	return nil
-}
-
-// cdpEndpoint is set by launchLocked.
-//
-// launchLocked tries every detected browser candidate in order
-// (registry App Paths, known install dirs, PATH). A candidate that
-// exits during startup — broken install, missing desktop session,
-// singleton handoff to an already-running instance — no longer
-// kills the feature if another browser works; when all fail, the
-// error names every path tried with its exit status and stderr
-// tail so the failure is diagnosable from the UI alone.
-func (m *Manager) launchLocked(ctx context.Context) error {
-	profile, err := resolveProfileDir(m.cfg.ProfileDir)
+	cdp, err := m.ensureProcess(ctx)
 	if err != nil {
 		return err
 	}
-	m.ownProfile = m.cfg.ProfileDir == ""
-	m.profileDir = profile
-	if dir := m.downloadDirLocked(); dir != "" {
-		_ = os.MkdirAll(dir, 0o700)
-	}
-	candidates := m.cfg.Candidates
-	var searched []string
-	if len(candidates) == 0 {
-		var err error
-		candidates, searched, err = FindBrowserCandidates(m.cfg.Executable)
-		if err != nil {
-			return err
-		}
-	}
-	var attempts []string
-	for _, exe := range candidates {
-		if ctx.Err() != nil {
-			break
-		}
-		endpoint, attemptErr := m.launchOneLocked(ctx, exe, profile)
-		if attemptErr == nil {
-			m.exePath = exe
-			m.cdpEndpoint = endpoint
-			if err := m.verifyIsolatedProfileLocked(profile); err != nil {
-				m.killLocked()
-				return err
-			}
-			return nil
-		}
-		attempts = append(attempts, attemptErr.Error())
-		m.killLocked()
-	}
-	msg := "浏览器启动失败（headed 有头模式需要桌面会话）：已尝试 " +
-		strings.Join(attempts, " | ")
-	if len(searched) > 0 {
-		msg += "；搜索过的路径: " + strings.Join(searched, ", ")
-	}
-	msg += "。提示：确认 Edge/Chrome 能手动打开；或在 config.toml 设置 browser.executable 指向 msedge.exe/chrome.exe；" +
-		"若提示 profile 被占用，先关闭极简浏览器窗口再重试（不会接管日常浏览器）"
-	return &Error{Code: errcode.BrowserLaunchFailed, Message: msg, Retryable: true}
-}
-
-// launchOneLocked starts one candidate and waits for its CDP
-// endpoint. On failure the returned error is a one-line diagnostic
-// (path, exit status, stderr tail); the caller kills any remains.
-func (m *Manager) launchOneLocked(ctx context.Context, exe, profile string) (string, error) {
-	port, err := freeLoopbackPort()
-	if err != nil {
-		return "", fmt.Errorf("%s: cannot allocate a loopback CDP port", exe)
-	}
-	m.port = port
-	args := buildLaunchArgs(profile, port, m.cfg)
-	cmd := exec.Command(exe, args...)
-	setProcessGroup(cmd)
-	cmd.Stdout = io.Discard
-	stderr := &tailBuffer{max: 4096}
-	cmd.Stderr = stderr
-	m.launchStderr = stderr
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("%s: start failed: %v", exe, err)
-	}
-	m.cmd = cmd
-	done := make(chan struct{})
-	m.cmdDone = done
-	go func() {
-		m.cmdWaitErr = cmd.Wait()
-		close(done)
-	}()
-	versionURL := fmt.Sprintf("http://127.0.0.1:%d/json/version", port)
-	client := &http.Client{Timeout: 2 * time.Second}
-	for {
-		select {
-		case <-ctx.Done():
-			return "", fmt.Errorf("%s: CDP 未在时限内就绪（进程仍在运行，已终止）%s", exe, stderrSuffix(stderr))
-		case <-done:
-			waitErr := m.cmdWaitErr
-			detail := "exit ok (code 0)"
-			if waitErr != nil {
-				detail = waitErr.Error()
-			}
-			hint := ""
-			if waitErr == nil {
-				// Clean instant exit with no CDP is the Chromium
-				// singleton handoff: the request was passed to an
-				// already-running instance for this profile.
-				hint = "；疑似把窗口交给了已运行的同 profile 实例（日常浏览器或残留的极简浏览器进程），未真正启动独立窗口"
-			}
-			return "", fmt.Errorf("%s: exited during startup (%s)%s%s", exe, detail, hint, stderrSuffix(stderr))
-		default:
-		}
-		resp, err := client.Get(versionURL)
-		if err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			resp.Body.Close()
-			var v struct {
-				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
-			}
-			if json.Unmarshal(body, &v) == nil && v.WebSocketDebuggerURL != "" {
-				return v.WebSocketDebuggerURL, nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-		case <-done:
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
-func stderrSuffix(stderr *tailBuffer) string {
-	tail := strings.TrimSpace(stderr.String())
-	if tail == "" {
-		return "；stderr 为空"
-	}
-	return "；stderr 尾部: " + truncateStr(strings.ReplaceAll(tail, "\n", " / "), 300)
-}
-
-// verifyIsolatedProfileLocked confirms the browser that answered
-// CDP is really running on our isolated profile: Chromium writes
-// DevToolsActivePort (first line = CDP port) into its user-data-dir.
-// A mismatch means some other instance/profile is in play and we
-// refuse rather than drive the user's daily browser. A missing
-// file is not fatal (some builds write it late); the CDP port was
-// freshly allocated by us, so an answer there is our process.
-func (m *Manager) verifyIsolatedProfileLocked(profile string) error {
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		raw, err := os.ReadFile(filepath.Join(profile, "DevToolsActivePort"))
-		if err == nil {
-			first := strings.TrimSpace(strings.SplitN(string(raw), "\n", 2)[0])
-			if first == fmt.Sprintf("%d", m.port) {
-				return nil
-			}
-			if first != "" {
-				return &Error{Code: errcode.BrowserProfileReused,
-					Message:   fmt.Sprintf("检测到浏览器复用了其他实例/profile（独立目录 %q 里的 DevToolsActivePort=%s，与本次 CDP 端口 %d 不符），已拒绝接管。请关闭残留的极简浏览器窗口后重试；日常 Edge/Chrome 不受影响", profile, first, m.port),
-					Retryable: true}
-			}
-		}
-		if time.Now().After(deadline) {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func (m *Manager) openTargetLocked(ctx context.Context) error {
-	// Reuse the launch window (--new-window about:blank) instead
-	// of createTarget stacking a second window every start.
-	targetID := ""
-	if raw, err := m.cdp.call(ctx, "", "Target.getTargets", nil); err == nil {
-		var list struct {
-			TargetInfos []struct {
-				TargetID string `json:"targetId"`
-				Type     string `json:"type"`
-			} `json:"targetInfos"`
-		}
-		if json.Unmarshal(raw, &list) == nil {
-			for _, t := range list.TargetInfos {
-				if t.Type == "page" {
-					targetID = t.TargetID
-					break
-				}
-			}
-		}
-	}
-	if targetID == "" {
-		raw, err := m.cdp.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"})
-		if err != nil {
-			return err
-		}
-		var created struct {
-			TargetID string `json:"targetId"`
-		}
-		if json.Unmarshal(raw, &created) != nil || created.TargetID == "" {
-			return &Error{Code: errcode.BrowserCDPError, Message: "Target.createTarget returned no targetId"}
-		}
-		targetID = created.TargetID
-	}
-	m.targetID = targetID
-	raw, err := m.cdp.call(ctx, "", "Target.attachToTarget", map[string]any{
-		"targetId": targetID, "flatten": true,
-	})
+	sess, err := m.mainSessionRecord(OwnerSystem)
 	if err != nil {
 		return err
 	}
-	var attached struct {
-		SessionID string `json:"sessionId"`
+	if err := sess.lock(ctx); err != nil {
+		return err
 	}
-	if err := json.Unmarshal(raw, &attached); err != nil || attached.SessionID == "" {
-		return &Error{Code: errcode.BrowserCDPError, Message: "Target.attachToTarget returned no sessionId"}
-	}
-	m.sessionID = attached.SessionID
-	for _, domain := range []string{"Page.enable", "Runtime.enable"} {
-		if _, err := m.cdp.call(ctx, m.sessionID, domain, nil); err != nil {
-			return err
-		}
-	}
-	if m.errors.enabled() {
-		// Page-error collection (error_collect.go): Log +
-		// Network feed console/network errors. Best-effort —
-		// a browser without a domain must not fail startup —
-		// and Network buffers are capped small since response
-		// bodies are never read.
-		_, _ = m.cdp.call(ctx, m.sessionID, "Log.enable", nil)
-		_, _ = m.cdp.call(ctx, m.sessionID, "Network.enable", map[string]any{
-			"maxTotalBufferSize": 1 << 20, "maxResourceBufferSize": 256 << 10,
-		})
-	}
-	return nil
+	defer sess.unlock()
+	return m.ensureSessionTarget(ctx, cdp, sess)
 }
 
-func freeLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port, nil
-}
+// ---- status / log ----
 
-func (m *Manager) downloadDirLocked() string {
-	if m.cfg.DownloadDir != "" {
-		return m.cfg.DownloadDir
-	}
-	if m.profileDir != "" {
-		return filepath.Join(m.profileDir, "downloads")
-	}
-	if m.cfg.ProfileDir != "" {
-		return filepath.Join(m.cfg.ProfileDir, "downloads")
-	}
-	return ""
-}
-
-// touchLocked records activity and re-arms the idle-close timer.
-func (m *Manager) touchLocked() {
-	m.lastUsedAt = time.Now()
-	if m.idleTimer != nil {
-		m.idleTimer.Stop()
-		m.idleTimer = nil
-	}
-	if m.cfg.IdleTimeout > 0 && m.cdp != nil {
-		m.idleTimer = time.AfterFunc(m.cfg.IdleTimeout, func() {
-			_ = m.Stop(context.Background())
-		})
-	}
-}
-
-// Status returns the structured state without touching CDP.
+// Status returns structured state without taking any operation
+// lock: a long navigate/wait never blocks the status endpoint.
 func (m *Manager) Status() Status {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	cfg := m.cfgSnapshot()
+	ps, _ := m.statusCache.Load().(procStatus)
+	running := ps.running && m.cdp() != nil && !m.cdp().isClosed() && !m.procDead.Load()
+	headless := cfg.Headless
+	if running {
+		headless = ps.headless // actual launch mode (handoff may force headed)
+	}
 	st := Status{
-		// Running requires a live CDP connection AND (when we
-		// launched the process) a live process: cdp != nil alone
-		// reported a dead browser as running until the next
-		// EnsureStarted self-heal (R04-15).
-		Running:        m.cdp != nil && !m.cdp.isClosed() && m.processAliveLocked(),
-		Headless:       m.cfg.Headless,
-		IdleTimeoutSec: int(m.cfg.IdleTimeout / time.Second),
-		Note:           "headed Edge/Chromium, persistent isolated profile (cookies/login survive restart), real default UA, CDP on 127.0.0.1 only, on-demand start + idle close, screenshot on demand (no streaming)",
+		Enabled:        m.enabled.Load(),
+		Running:        running,
+		Headless:       headless,
+		IdleTimeoutSec: int(cfg.IdleTimeout / time.Second),
+		Note:           "agent 浏览器（独立 MCP 模块，默认开）：持久主 session（登录态）+ 按 owner 隔离的 session；编号 snapshot + 单帧截图回图，不推流；按需启动、空闲关闭",
 	}
-	if m.exePath != "" {
-		st.Executable = filepath.Base(m.exePath)
-		st.ExecutablePath = m.exePath
+	if !st.Enabled {
+		st.Note = "agent 浏览器模块已关闭：browser_* 工具未注册；在「设置 → 极简浏览器」开启后恢复"
 	}
+	st.Sessions = m.ListSessions(OwnerFrontend)
 	bs := m.BrowserSettings()
 	st.AllowPrivateHosts = bs.AllowPrivateHosts
 	st.AllowFakeIP = bs.AllowFakeIP
-	if m.cmd != nil && m.cmd.Process != nil {
-		st.PID = m.cmd.Process.Pid
+	st.Kernel = bs.Kernel
+	if st.Kernel == "" {
+		st.Kernel = KernelAuto
 	}
-	st.ProfileDir = m.profileDir
-	if st.ProfileDir == "" && m.cfg.ProfileDir != "" {
-		if abs, err := filepath.Abs(m.cfg.ProfileDir); err == nil {
+	if ps.exePath != "" {
+		st.Executable = filepath.Base(ps.exePath)
+		st.ExecutablePath = ps.exePath
+		st.ActualKernel = ClassifyKernel(ps.exePath)
+		st.KernelPath = ps.exePath
+	} else {
+		det := DetectKernel(st.Kernel, bs.ExecutablePath)
+		st.ActualKernel, st.KernelPath, st.KernelError = det.Actual, det.Path, det.Error
+	}
+	st.KernelName = KernelDisplayName(st.ActualKernel)
+	ka := m.KernelAvailability()
+	st.KernelAvailability = &ka
+	st.PID = ps.pid
+	st.ProfileDir = ps.profileDir
+	st.ProfileFallback = ps.profileFallback && running
+	if st.ProfileFallback {
+		st.Note += "；注意：持久 profile 被残留实例占用，本次使用临时 profile（登录态未带入，下次启动会重试持久 profile；关闭残留窗口可恢复）"
+	}
+	if st.ProfileDir == "" && cfg.ProfileDir != "" {
+		if abs, err := filepath.Abs(cfg.ProfileDir); err == nil {
 			st.ProfileDir = abs
 		} else {
-			st.ProfileDir = m.cfg.ProfileDir
+			st.ProfileDir = cfg.ProfileDir
 		}
 	}
-	st.UserAgent = m.userAgent
-	if m.port != 0 && st.Running {
-		st.CDPAddress = fmt.Sprintf("127.0.0.1:%d", m.port)
+	st.UserAgent = ps.userAgent
+	if running {
+		// The CDP endpoint is a capability (full browser
+		// control for any local process that learns it): report
+		// only that it is loopback-bound, never the port/path.
+		st.CDPAddress = "127.0.0.1 (loopback only, port withheld)"
 	}
-	if st.Running {
-		st.StartedAt = m.startedAt
-		st.LastUsedAt = m.lastUsedAt
+	st.Approvals = m.PendingApprovals()
+	st.Downloads = m.Downloads()
+	if running {
+		st.StartedAt = ps.startedAt
+		if lu := m.lastUsed.Load(); lu > 0 {
+			st.LastUsedAt = time.Unix(0, lu)
+		}
 	}
-	if m.snapshot != nil {
-		st.CurrentURL = sanitizeHref(m.snapshot.URL)
-		st.CurrentTitle = m.snapshot.Title
-		st.SnapshotID = m.snapshot.ID
+	for _, s := range st.Sessions {
+		if s.ID == MainSessionID {
+			st.CurrentURL = s.URL
+			st.CurrentTitle = s.Title
+		}
 	}
+	m.sessionsMu.Lock()
+	if main, ok := m.sessions[MainSessionID]; ok {
+		main.infoMu.RLock()
+		st.SnapshotID = main.lastSnapshotID
+		main.infoMu.RUnlock()
+	}
+	m.sessionsMu.Unlock()
 	return st
-}
-
-// processAliveLocked reports whether the launched browser process
-// is still running. Attach mode (no cmd) counts as alive; CDP
-// liveness is checked separately. Caller holds mu.
-func (m *Manager) processAliveLocked() bool {
-	if m.cmd == nil || m.cmdDone == nil {
-		return true
-	}
-	select {
-	case <-m.cmdDone:
-		return false
-	default:
-		return true
-	}
 }
 
 // ActionLog returns a copy of the recent action log.
@@ -647,14 +544,12 @@ func (m *Manager) ActionLog() []ActionLogEntry {
 	return out
 }
 
-// appendLog records one action. Safe from any goroutine (including
-// the CDP readLoop download callback): it takes only logMu, never
-// mu, so it cannot stall in-flight CDP calls (R04-15).
 func (m *Manager) appendLog(e ActionLogEntry) {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
 	e.URL = sanitizeHref(e.URL)
+	e.Detail = redactDetail(e.Detail, 300)
 	m.logMu.Lock()
 	defer m.logMu.Unlock()
 	m.log = append(m.log, e)
@@ -663,178 +558,10 @@ func (m *Manager) appendLog(e ActionLogEntry) {
 	}
 }
 
-// Stop closes the browser (idle close, shutdown, user request).
-// With CDPEndpoint attach mode it only disconnects.
-func (m *Manager) Stop(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.cdp == nil && m.cmd == nil {
-		return nil
-	}
-	if m.cdp != nil && m.cfg.CDPEndpoint == "" {
-		closeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, _ = m.cdp.call(closeCtx, "", "Browser.close", nil)
-		cancel()
-	}
-	m.killLocked()
-	m.appendLog(ActionLogEntry{Action: "browser_stop", OK: true})
-	return nil
-}
-
-// killLocked tears down CDP + process. Caller holds mu.
-func (m *Manager) killLocked() {
-	if m.idleTimer != nil {
-		m.idleTimer.Stop()
-		m.idleTimer = nil
-	}
-	if m.cdp != nil {
-		m.cdp.close()
-		m.cdp = nil
-	}
-	if m.cmd != nil && m.cmd.Process != nil {
-		// Give Browser.close a moment, then kill the tree.
-		done := m.cmdDone
-		if done == nil {
-			done = make(chan struct{})
-			close(done)
-		}
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			killProcessTree(m.cmd)
-			<-done
-		}
-		m.cmd = nil
-		m.cmdDone = nil
-	}
-	m.sessionID = ""
-	m.targetID = ""
-	m.port = 0
-	m.snapshot = nil
-	if m.ownProfile && m.profileDir != "" {
-		os.RemoveAll(m.profileDir)
-		m.profileDir = ""
-		m.ownProfile = false
-	}
-}
-
-// ScreenshotMeta describes one on-demand screenshot.
-type ScreenshotMeta struct {
-	URL       string    `json:"url"`
-	Title     string    `json:"title"`
-	Bytes     int       `json:"bytes"`
-	Format    string    `json:"format"`
-	Captured  time.Time `json:"captured_at"`
-	Streaming bool      `json:"streaming"` // always false
-	Grid      bool      `json:"grid,omitempty"`
-	GridStep  int       `json:"grid_step,omitempty"`
-	ViewportW int       `json:"viewport_width,omitempty"`
-	ViewportH int       `json:"viewport_height,omitempty"`
-}
-
-// Screenshot captures exactly one PNG frame on explicit request.
-// There is no screencast/streaming path in this package.
-func (m *Manager) Screenshot(ctx context.Context) ([]byte, ScreenshotMeta, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.ensureStartedLocked(ctx); err != nil {
-		return nil, ScreenshotMeta{}, err
-	}
-	png, meta, err := m.screenshotLocked(ctx)
-	if err != nil {
-		return nil, meta, err
-	}
-	m.touchLocked()
-	m.appendLog(ActionLogEntry{Action: "screenshot", OK: true, URL: meta.URL,
-		Detail: fmt.Sprintf("%d bytes png, single frame", len(png))})
-	return png, meta, nil
-}
-
-// screenshotLocked captures one frame; caller holds mu and has
-// ensured the browser is started. No logging/touch here.
-func (m *Manager) screenshotLocked(ctx context.Context) ([]byte, ScreenshotMeta, error) {
-	// A frame of a private page is private content too (R04-02).
-	if err := m.enforceCurrentURLLocked(ctx, "screenshot"); err != nil {
-		return nil, ScreenshotMeta{}, err
-	}
-	raw, err := m.cdp.call(ctx, m.sessionID, "Page.captureScreenshot", map[string]any{
-		"format": "png", "captureBeyondViewport": false,
-	})
-	if err != nil {
-		m.appendLog(ActionLogEntry{Action: "screenshot", OK: false, Code: errCode(err)})
-		return nil, ScreenshotMeta{}, err
-	}
-	var res struct {
-		Data string `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil || res.Data == "" {
-		return nil, ScreenshotMeta{}, &Error{Code: errcode.BrowserCDPError, Message: "screenshot returned no data"}
-	}
-	png, err := base64.StdEncoding.DecodeString(res.Data)
-	if err != nil {
-		return nil, ScreenshotMeta{}, &Error{Code: errcode.BrowserCDPError, Message: "screenshot data is not base64"}
-	}
-	const maxScreenshot = 10 << 20
-	if len(png) > maxScreenshot {
-		return nil, ScreenshotMeta{}, &Error{Code: errcode.BrowserScreenshotTooLarge, Message: fmt.Sprintf("screenshot exceeds %d bytes", maxScreenshot)}
-	}
-	meta := ScreenshotMeta{Bytes: len(png), Format: "png", Captured: time.Now(), Streaming: false}
-	if m.snapshot != nil {
-		meta.URL = sanitizeHref(m.snapshot.URL)
-		meta.Title = m.snapshot.Title
-	}
-	return png, meta, nil
-}
-
-// SaveScreenshot writes one screenshot under dir (0600) and returns
-// the path, for the API layer to serve as a single image response.
-func (m *Manager) SaveScreenshot(ctx context.Context, dir string) (string, ScreenshotMeta, error) {
-	png, meta, err := m.Screenshot(ctx)
-	if err != nil {
-		return "", meta, err
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", meta, err
-	}
-	name := "browser-" + meta.Captured.Format("20060102-150405") + ".png"
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, png, 0o600); err != nil {
-		return "", meta, err
-	}
-	return path, meta, nil
-}
-
 func errCode(err error) string {
 	var be *Error
 	if errors.As(err, &be) {
 		return be.Code
 	}
 	return "browser_failed"
-}
-
-// tailBuffer keeps the last max bytes of browser stderr for launch
-// diagnostics (paths/flags only; page content never goes to stderr).
-type tailBuffer struct {
-	mu  sync.Mutex
-	buf []byte
-	max int
-}
-
-func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > t.max {
-		t.buf = t.buf[len(t.buf)-t.max:]
-	}
-	return len(p), nil
-}
-
-func (t *tailBuffer) String() string {
-	if t == nil {
-		return ""
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return string(t.buf)
 }

@@ -96,6 +96,16 @@ type Result struct {
 	Reasoning  string
 	StopReason string
 	Usage      Usage
+	// ToolCalls records tool activity (title/kind/status)
+	// separately from Text/Reasoning (Phase 4).
+	ToolCalls []ToolActivity
+}
+
+// ToolActivity is one ACP tool_call/tool_call_update record.
+type ToolActivity struct {
+	Title  string
+	Kind   string
+	Status string
 }
 
 type Client struct {
@@ -122,6 +132,7 @@ type Client struct {
 	sessions  map[string]*strings.Builder
 	observers map[string]func(kind, text string)
 	thoughts  map[string]*strings.Builder
+	tools     map[string][]ToolActivity
 	usage     map[string]Usage
 	closed    bool
 	// ready is true only after initialize completed for the
@@ -202,6 +213,7 @@ func New(opts Options) *Client {
 		pending: map[int64]chan rpcMessage{}, sessions: map[string]*strings.Builder{},
 		poisoned: map[string]bool{},
 		thoughts: map[string]*strings.Builder{},
+		tools:    map[string][]ToolActivity{},
 		usage:    map[string]Usage{}}
 }
 
@@ -269,6 +281,17 @@ func (c *Client) Start(ctx context.Context) error {
 	return err
 }
 
+// envHas reports whether env (KEY=value entries) sets name.
+func envHas(env []string, name string) bool {
+	prefix := name + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // startLocked is the leader's spawn+initialize. Caller holds c.mu
 // and gets it back held (callLocked releases it while waiting for
 // the initialize response, which is exactly when concurrent Start
@@ -317,6 +340,16 @@ func (c *Client) startLocked(ctx context.Context) error {
 		env = append(env, "DSH_HOME="+c.opts.Home)
 	}
 	env = append(env, c.opts.Env...)
+	// Node (dsh) does not read the OS cert store by default, so a
+	// local TLS-intercepting proxy/accelerator whose CA is
+	// installed in Windows breaks dsh's web_fetch with
+	// UNABLE_TO_VERIFY_LEAF_SIGNATURE while the browser and Go
+	// fetch work fine. NODE_USE_SYSTEM_CA=1 (Node >= 22.15) makes
+	// Node trust the system pool too; older Node ignores the
+	// unknown variable. An explicit user value always wins.
+	if !envHas(env, "NODE_USE_SYSTEM_CA") {
+		env = append(env, "NODE_USE_SYSTEM_CA=1")
+	}
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -564,7 +597,7 @@ func advertisedValues(models []advertisedModel) string {
 		values = append(values, m.Value)
 	}
 	if len(values) == 0 {
-		return "（无）"
+		return "(none)"
 	}
 	return strings.Join(values, ", ")
 }
@@ -594,7 +627,7 @@ func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
 		// (deepseek-official): that surfaces as a confusing
 		// "llm-deepseek: no API key" deep inside a sub-agent.
 		return "", errCode(errcode.ModelNotConfigured,
-			"本地模型未配置（provider=%q model=%q）：先在设置页填 base_url 与模型名并保存，子 agent 才会走本地模型而不是 dsh 官方路由",
+			"local model not configured (provider=%q model=%q): fill in base_url and the model name on the settings page and save, so sub-agents use the local model instead of the official dsh route",
 			provider, model)
 	}
 	for attempt := 0; ; attempt++ {
@@ -608,7 +641,7 @@ func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
 		}
 		if attempt > 0 || restart == nil {
 			return "", errCode(errcode.ModelOptionUnknown,
-				"dsh 不认识模型选项 %s：运行中的 dsh 模型目录里只有 %s。cordis.patch.yml 只在 dsh 启动时加载——模型刚改过或 patch 被改过时需重启 dsh；也请核对设置页模型名与端点 /v1/models 的 id 一致",
+				"dsh does not recognise model option %s: the running dsh model catalogue only has %s. cordis.patch.yml loads only at dsh start — restart dsh after changing the model or the patch; also check the settings-page model name matches an id from the endpoint /v1/models",
 				modelOptionValue(provider, model), advertisedValues(advertised))
 		}
 		c.log.Warn("acp_model_option_stale_restarting_dsh",
@@ -616,7 +649,7 @@ func (c *Client) NewSession(ctx context.Context, cwd string) (string, error) {
 			"advertised", advertisedValues(advertised))
 		if rerr := restart(ctx); rerr != nil {
 			return "", errCode(errcode.ModelOptionUnknown,
-				"dsh 不认识模型选项 %s（目录里只有 %s），自动重启 dsh 重新加载 cordis.patch.yml 失败：%v",
+				"dsh does not recognise model option %s (catalogue only has %s); auto-restarting dsh to reload cordis.patch.yml failed: %v",
 				modelOptionValue(provider, model), advertisedValues(advertised), rerr)
 		}
 	}
@@ -657,6 +690,7 @@ func (c *Client) newSessionOnce(ctx context.Context, cwd, provider, model string
 		c.mu.Lock()
 		delete(c.sessions, res.SessionID)
 		delete(c.thoughts, res.SessionID)
+		delete(c.tools, res.SessionID)
 		if c.poisoned == nil {
 			c.poisoned = map[string]bool{}
 		}
@@ -791,6 +825,7 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*Result, e
 	if b := c.thoughts[sessionID]; b != nil {
 		reasoningOut = b.String()
 	}
+	toolCalls := append([]ToolActivity(nil), c.tools[sessionID]...)
 	usage := parseUsage(res.Usage)
 	if u, ok := c.usage[sessionID]; ok {
 		// dsh reports context occupancy via usage_update
@@ -808,7 +843,7 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text string) (*Result, e
 	c.mu.Unlock()
 	return &Result{
 		SessionID: sessionID, Text: textOut, Reasoning: reasoningOut,
-		StopReason: res.StopReason, Usage: usage,
+		StopReason: res.StopReason, Usage: usage, ToolCalls: toolCalls,
 	}, nil
 }
 
@@ -844,6 +879,7 @@ func (c *Client) RunTaskObserved(ctx context.Context, cwd, prompt string, observ
 		delete(c.thoughts, sid)
 		delete(c.usage, sid)
 		delete(c.observers, sid)
+		delete(c.tools, sid)
 		if c.poisoned == nil {
 			c.poisoned = map[string]bool{}
 		}
@@ -1260,10 +1296,39 @@ func (c *Client) handleUpdate(params json.RawMessage) {
 		c.mu.Unlock()
 		return
 	}
+	// Compaction events (dsh compaction-basic): diagnostics
+	// only — record that the sub-agent context was compacted
+	// (log + task stream) instead of silently dropping the
+	// unknown update kind. Exact sessionUpdate spelling is
+	// dsh-version dependent, hence the substring match.
+	if strings.Contains(u.Update.SessionUpdate, "compact") {
+		c.log.Info("acp_compaction", "session", u.SessionID,
+			"update", u.Update.SessionUpdate)
+		c.mu.Lock()
+		observe := c.observers[u.SessionID]
+		c.mu.Unlock()
+		if observe != nil {
+			observe("tool", "Context compacted ("+u.Update.SessionUpdate+")\n")
+		}
+		return
+	}
 	// Tool/plan updates: surface what the sub-agent is doing to
 	// the stream observer as human-readable lines.
 	if u.Update.SessionUpdate == "tool_call" || u.Update.SessionUpdate == "tool_call_update" ||
 		u.Update.SessionUpdate == "plan" {
+		if u.Update.SessionUpdate != "plan" {
+			if act, ok := toolActivityOf(params); ok {
+				c.mu.Lock()
+				if c.tools == nil {
+					c.tools = map[string][]ToolActivity{}
+				}
+				list := c.tools[u.SessionID]
+				if len(list) < 200 && (len(list) == 0 || list[len(list)-1] != act) {
+					c.tools[u.SessionID] = append(list, act)
+				}
+				c.mu.Unlock()
+			}
+		}
 		c.mu.Lock()
 		observe := c.observers[u.SessionID]
 		c.mu.Unlock()
@@ -1308,6 +1373,23 @@ func (c *Client) handleUpdate(params json.RawMessage) {
 		}
 		observe(kind, u.Update.Content.Text)
 	}
+}
+
+// toolActivityOf extracts the structured tool record from an
+// ACP tool_call update (title/kind/status; no arguments).
+func toolActivityOf(params json.RawMessage) (ToolActivity, bool) {
+	var u struct {
+		Update struct {
+			Title  string `json:"title"`
+			Kind   string `json:"kind"`
+			Status string `json:"status"`
+		} `json:"update"`
+	}
+	if err := json.Unmarshal(params, &u); err != nil {
+		return ToolActivity{}, false
+	}
+	act := ToolActivity{Title: u.Update.Title, Kind: u.Update.Kind, Status: u.Update.Status}
+	return act, act.Title != "" || act.Kind != ""
 }
 
 // toolUpdateLine renders an ACP tool_call / tool_call_update /

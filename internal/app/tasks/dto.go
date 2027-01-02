@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"lever/internal/agent/conversation"
 	"lever/internal/infrastructure/errcode"
 	"lever/internal/infrastructure/storage"
 	"lever/internal/kernel"
@@ -33,7 +34,8 @@ func TaskDTO(t *storage.Task, queuePos int) map[string]any {
 	dto := map[string]any{
 		"id": t.ID, "title": t.Title, "objective": t.Objective, "role": t.Role,
 		"status": t.Status, "workflow_id": t.WorkflowID, "parent_id": t.ParentID,
-		"queue": queuePos, "error_code": t.ErrorCode,
+		"conversation_id": t.ConversationID,
+		"queue":           queuePos, "error_code": t.ErrorCode,
 		"created_at": t.CreatedAt.Format(time.RFC3339),
 		"updated_at": t.UpdatedAt.Format(time.RFC3339),
 	}
@@ -162,6 +164,59 @@ func dataString(data map[string]any, keys ...string) string {
 	return ""
 }
 
+// readableResultText is the only text a content/output field
+// may carry (Phase 4): the structured body, else the
+// summary, else a legacy plain-text data.content — never a
+// raw JSON envelope/object. Legacy raw envelopes are parsed
+// back into their body/summary.
+func readableResultText(r kernel.StructuredResult, data map[string]any) string {
+	if r.Body != "" {
+		return r.Body
+	}
+	// Plain-text node/task output in Data is legitimate
+	// display text (template/code nodes); only JSON-shaped
+	// values are withheld below.
+	for _, key := range []string{"content", "output", "raw"} {
+		text := dataString(data, key)
+		if text == "" {
+			continue
+		}
+		if parsed, ok := kernel.LooksLikeResultEnvelope(text); ok {
+			if parsed.Body != "" {
+				return parsed.Body
+			}
+			return parsed.Summary
+		}
+		if strings.HasPrefix(strings.TrimSpace(text), "{") ||
+			strings.HasPrefix(strings.TrimSpace(text), "[") {
+			continue // internal JSON object: not display text
+		}
+		return kernel.RedactSecrets(text)
+	}
+	return r.Summary
+}
+
+// structuredDTOFields renders the Phase 4 structured result
+// for the task centre detail (chat only ever shows the
+// natural-language report/body).
+func structuredDTOFields(dto map[string]any, r kernel.StructuredResult) {
+	dto["result_status"] = r.Status
+	dto["body"] = r.Body
+	dto["findings"] = orEmptyList(r.Findings)
+	dto["changed_files"] = orEmptyList(r.ChangedFiles)
+	dto["tests"] = orEmptyList(r.Tests)
+	dto["unresolved"] = orEmptyList(r.Unresolved)
+	dto["errors"] = orEmptyList(r.Errors)
+	dto["artifacts"] = orEmptyList(r.Artifacts)
+}
+
+func orEmptyList(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
 func rfc3339OrEmpty(t *time.Time) string {
 	if t == nil || t.IsZero() {
 		return ""
@@ -223,13 +278,10 @@ func enrichTaskDTO(dto map[string]any, t *storage.Task, queuePos int) {
 			env = env.Normalize()
 		}
 	}
-	output := dataString(env.Data, "output", "content", "raw")
-	content := dataString(env.Data, "content", "output", "raw")
-	reasoning := dataString(env.Data, "reasoning", "thinking")
-	if output == "" && t.Status == string(task.StatusCompleted) && hasEnv {
-		output = env.Summary
-		content = env.Summary
-	}
+	result := recoverLegacyResult(env)
+	content := readableResultText(result, env.Data)
+	output := content
+	reasoning := kernel.RedactSecrets(dataString(env.Data, "reasoning", "thinking"))
 	errorCode := t.ErrorCode
 	if errorCode == "" {
 		errorCode = dataString(env.Data, "error_code")
@@ -244,7 +296,7 @@ func enrichTaskDTO(dto map[string]any, t *storage.Task, queuePos int) {
 				string(task.StatusUnknown):   "interrupted",
 			}[t.Status]
 		}
-		errText = dataString(env.Data, "error")
+		errText = kernel.RedactSecrets(dataString(env.Data, "error"))
 		if errText == "" && hasEnv {
 			errText = env.Summary
 		}
@@ -259,18 +311,39 @@ func enrichTaskDTO(dto map[string]any, t *storage.Task, queuePos int) {
 	dto["kind"] = "task"
 	dto["progress"] = progress
 	dto["progress_label"] = label
+	// DTO boundary redaction (legacy persisted envelopes may
+	// predate write-side normalization): user-visible
+	// summary/content/error fields never carry query tokens
+	// or labelled credentials.
+	errText = kernel.RedactSecrets(errText)
 	dto["error"] = errText
 	dto["error_code"] = errorCode
 	dto["error_message"] = errText
-	dto["next_hint"] = env.NextHint
-	dto["output"] = output
-	dto["content"] = content
+	dto["next_hint"] = kernel.RedactSecrets(env.NextHint)
+	dto["output"] = kernel.RedactSecrets(output)
+	dto["content"] = kernel.RedactSecrets(content)
 	dto["reasoning"] = reasoning
-	dto["summary"] = summary
+	dto["summary"] = kernel.RedactSecrets(summary)
 	dto["started_at"] = rfc3339OrEmpty(t.StartedAt)
 	dto["finished_at"] = rfc3339OrEmpty(t.FinishedAt)
 	dto["duration_ms"] = durationMs(t.StartedAt, t.FinishedAt)
 	dto["tokens_used"] = usageTokensUsed(t.UsageJSON)
+	structuredDTOFields(dto, result)
+	// Main-agent review outcome + natural-language report
+	// (objective-level audit here; the conversation sync
+	// reviews against the confirmed acceptance criteria).
+	if hasEnv {
+		review := conversation.ReviewResult(conversation.ReviewInput{
+			Objective: t.Objective, TaskStatus: t.Status,
+			ErrorCode: errorCode, Result: result,
+		})
+		dto["outcome"] = review.Outcome
+		dto["report"] = review.Report
+		if review.Outcome == conversation.OutcomePartial &&
+			t.Status == string(task.StatusCompleted) {
+			dto["progress_label"] = "部分完成"
+		}
+	}
 }
 
 // workflowTaskStatus maps workflow status onto the task-center
@@ -382,14 +455,20 @@ func WorkflowTaskDTO(wf *workflow.WorkflowRun, runs []*workflow.NodeRun) map[str
 		label = status
 	}
 	output, content, reasoning, summary := "", "", "", ""
+	var wfResult kernel.StructuredResult
+	partialNode := false
+	for _, run := range latest {
+		if run.Output != nil &&
+			kernel.NormalizeEnvelopeStatus(run.Output.Status) == kernel.EnvelopePartial {
+			partialNode = true
+		}
+	}
 	if lastOK != nil && lastOK.Output != nil {
 		summary = lastOK.Output.Summary
-		output = dataString(lastOK.Output.Data, "output", "content", "raw")
-		content = dataString(lastOK.Output.Data, "content", "output", "raw")
-		reasoning = dataString(lastOK.Output.Data, "reasoning", "thinking")
-		if output == "" {
-			output, content = summary, summary
-		}
+		wfResult = lastOK.Output.Structured()
+		content = readableResultText(wfResult, lastOK.Output.Data)
+		output = content
+		reasoning = kernel.RedactSecrets(dataString(lastOK.Output.Data, "reasoning", "thinking"))
 	}
 	errText, errorCode, nextHint := "", "", ""
 	if firstFailed != nil {
@@ -409,7 +488,7 @@ func WorkflowTaskDTO(wf *workflow.WorkflowRun, runs []*workflow.NodeRun) map[str
 				errText = firstFailed.Output.Summary
 			}
 			if reasoning == "" {
-				reasoning = dataString(firstFailed.Output.Data, "reasoning", "thinking")
+				reasoning = kernel.RedactSecrets(dataString(firstFailed.Output.Data, "reasoning", "thinking"))
 			}
 		}
 		if errText == "" {
@@ -432,7 +511,13 @@ func WorkflowTaskDTO(wf *workflow.WorkflowRun, runs []*workflow.NodeRun) map[str
 	if title == "" {
 		title = "未命名工作流"
 	}
-	return map[string]any{
+	// DTO boundary redaction, as in the task DTO above.
+	summary = kernel.RedactSecrets(summary)
+	errText = kernel.RedactSecrets(errText)
+	nextHint = kernel.RedactSecrets(nextHint)
+	output = kernel.RedactSecrets(output)
+	content = kernel.RedactSecrets(content)
+	dto := map[string]any{
 		"id": wf.ID, "kind": "workflow", "workflow_id": wf.ID,
 		"title": title, "objective": title, "role": "",
 		"status": status, "workflow_status": string(wf.Status),
@@ -453,6 +538,16 @@ func WorkflowTaskDTO(wf *workflow.WorkflowRun, runs []*workflow.NodeRun) map[str
 		"tokens":       fmt.Sprint(tokens),
 		"elapsed":      elapsedString(started, finished),
 	}
+	structuredDTOFields(dto, wfResult)
+	dto["outcome"] = map[string]string{
+		"completed": conversation.OutcomeSuccess, "failed": conversation.OutcomeFailed,
+		"cancelled": conversation.OutcomeCancelled,
+	}[status]
+	if partialNode && status == "completed" {
+		dto["outcome"] = conversation.OutcomePartial
+		dto["progress_label"] = label + " · 部分完成"
+	}
+	return dto
 }
 
 func elapsedString(started, finished *time.Time) string {
@@ -547,21 +642,24 @@ func WorkflowDTOWithRuns(wf *workflow.WorkflowRun, runs []*workflow.NodeRun) map
 			nodeDTO["next_hint"] = run.Output.NextHint
 			if run.Output.Error != nil {
 				nodeDTO["error_code"] = run.Output.Error.Code
-				nodeDTO["error_message"] = run.Output.Error.Message
+				nodeDTO["error_message"] = kernel.RedactSecrets(run.Output.Error.Message)
 			}
 			if nodeDTO["error_code"] == "" {
 				nodeDTO["error_code"] = dataString(run.Output.Data, "error_code")
 			}
 			if nodeDTO["error_message"] == "" {
-				nodeDTO["error_message"] = dataString(run.Output.Data, "error")
+				nodeDTO["error_message"] = kernel.RedactSecrets(dataString(run.Output.Data, "error"))
 			}
 			if nodeDTO["error_message"] == "" &&
 				(run.Status == kernel.NodeStatusFailed || run.Status == kernel.NodeStatusUnknown) {
-				nodeDTO["error_message"] = run.Output.Summary
+				nodeDTO["error_message"] = kernel.RedactSecrets(run.Output.Summary)
 			}
-			nodeDTO["reasoning"] = dataString(run.Output.Data, "reasoning", "thinking")
-			nodeDTO["content"] = dataString(run.Output.Data, "content", "output", "raw")
-			nodeDTO["output"] = dataString(run.Output.Data, "output", "content", "raw")
+			nodeDTO["reasoning"] = kernel.RedactSecrets(dataString(run.Output.Data, "reasoning", "thinking"))
+			nodeContent := readableResultText(run.Output.Structured(), run.Output.Data)
+			nodeDTO["content"] = nodeContent
+			nodeDTO["output"] = nodeContent
+			nodeDTO["body"] = run.Output.Body
+			nodeDTO["result_status"] = kernel.NormalizeEnvelopeStatus(run.Output.Status)
 		}
 		if run := latestRun[n.ID]; run != nil && nodeDTO["error_code"] == "" && run.ErrorCode != "" {
 			nodeDTO["error_code"] = run.ErrorCode
@@ -629,7 +727,12 @@ func NodeRunDTO(run *workflow.NodeRun) map[string]any {
 	if run.Output != nil {
 		out := map[string]any{
 			"status": kernel.NormalizeEnvelopeStatus(run.Output.Status), "summary": run.Output.Summary,
-			"artifacts": run.Output.Artifacts, "data": run.Output.Data,
+			"body": run.Output.Body, "findings": orEmptyList(run.Output.Findings),
+			"changed_files": orEmptyList(run.Output.ChangedFiles),
+			"tests":         orEmptyList(run.Output.Tests),
+			"unresolved":    orEmptyList(run.Output.Unresolved),
+			"errors":        orEmptyList(run.Output.Errors),
+			"artifacts":     run.Output.Artifacts, "data": kernel.RedactData(run.Output.Data),
 			"next_hint": run.Output.NextHint,
 		}
 		if run.Output.Error != nil {
@@ -637,18 +740,19 @@ func NodeRunDTO(run *workflow.NodeRun) map[string]any {
 			if dto["error_code"] == "" {
 				dto["error_code"] = run.Output.Error.Code
 			}
-			dto["error_message"] = run.Output.Error.Message
+			dto["error_message"] = kernel.RedactSecrets(run.Output.Error.Message)
 		}
 		if dto["error_code"] == "" {
 			dto["error_code"] = dataString(run.Output.Data, "error_code")
 		}
 		if dto["error_message"] == "" {
-			dto["error_message"] = dataString(run.Output.Data, "error")
+			dto["error_message"] = kernel.RedactSecrets(dataString(run.Output.Data, "error"))
 		}
 		dto["next_hint"] = run.Output.NextHint
-		dto["reasoning"] = dataString(run.Output.Data, "reasoning", "thinking")
-		dto["content"] = dataString(run.Output.Data, "content", "output", "raw")
-		dto["output_text"] = dataString(run.Output.Data, "output", "content", "raw")
+		dto["reasoning"] = kernel.RedactSecrets(dataString(run.Output.Data, "reasoning", "thinking"))
+		nodeContent := readableResultText(run.Output.Structured(), run.Output.Data)
+		dto["content"] = nodeContent
+		dto["output_text"] = nodeContent
 		dto["tokens_used"] = tokensFromData(run.Output.Data)
 		dto["output"] = out
 	}
